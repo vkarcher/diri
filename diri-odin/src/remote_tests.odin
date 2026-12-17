@@ -799,6 +799,7 @@ test_remote_checkout_menu_layout :: proc(t: ^testing.T) {
 	// No hosts: This Mac, Connect a host…, Local, New worktree, 3 branches.
 	L := ckm_layout(app)
 	testing.expect_value(t, L.count, 7)
+	testing.expect(t, !L.search, "three branches need no search")
 	testing.expect_value(t, L.rows[0].kind, Ckm_Kind.Machine)
 	testing.expect_value(t, L.rows[1].kind, Ckm_Kind.Connect_Host)
 	testing.expect_value(t, L.rows[2].kind, Ckm_Kind.Checkout)
