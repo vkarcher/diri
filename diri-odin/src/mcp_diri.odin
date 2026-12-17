@@ -771,6 +771,13 @@ mcp_tool_open_session :: proc(srv: ^Mcp_Server, args: json.Object, allocator: me
 	if proj := path_expand_home(strings.trim_space(json_obj_str(args, "project", ""))); len(cwd) == 0 && path_abs(proj) do cwd = proj
 	title := strings.trim_space(json_obj_str(args, "title", ""))
 	prompt := strings.trim_space(json_obj_str(args, "prompt", ""))
+	resume := strings.trim_space(json_obj_str(args, "resume", "")) // a terminal agent continues this conversation
+	if len(resume) > 0 {
+		if _, is_term := fam_terminal_kind(kind); !is_term do return strings.clone("resume works with terminal agents such as claude; pass kind.", allocator), true
+		if json_obj_bool(args, "worktree", false) do return strings.clone("resume continues a conversation where it was started; it can't open in a new worktree.", allocator), true
+		if len(cwd) == 0 do return strings.clone("resume needs cwd: the folder the conversation was started in.", allocator), true
+		if !os.is_dir(cwd) do return strings.clone("that folder doesn't exist anymore, so the conversation can't continue there.", allocator), true
+	}
 	req_effort_raw := strings.trim_space(json_obj_str(args, "effort", ""))
 	req_effort_lvl, ok_eff := effort_parse_or_default(req_effort_raw)
 	if len(req_effort_raw) > 0 && !ok_eff {
@@ -877,6 +884,10 @@ mcp_tool_open_session :: proc(srv: ^Mcp_Server, args: json.Object, allocator: me
 	json_write_str(&op_sb, title)
 	strings.write_string(&op_sb, ",\"prompt\":")
 	json_write_str(&op_sb, prompt)
+	if len(resume) > 0 {
+		strings.write_string(&op_sb, ",\"resume\":")
+		json_write_str(&op_sb, resume)
+	}
 	strings.write_string(&op_sb, ",\"parent_id\":")
 	json_write_str(&op_sb, parent_sid)
 	strings.write_string(&op_sb, ",\"caller_session_id\":")
@@ -2361,11 +2372,11 @@ mcp_build_initialize_result_json :: proc(client_version: string, allocator := co
 mcp_build_tools_list_json :: proc(allocator := context.allocator) -> string {
 	TOOLS_JSON :: `{"tools":[` +
 		`{"name":"diri_list_sessions","description":"List projects and their chats and terminals: parents, models, folders, running or not.","inputSchema":{"type":"object","properties":{"include_archived":{"type":"boolean"},"running_only":{"type":"boolean"},"project":{"type":"string","description":"Project name or path substring."},"parent_session_id":{"type":"string","description":"Only direct children of this session."}}}},` +
-		`{"name":"diri_open_session","description":"Open a chat, terminal agent, browser or note tab, with optional prompt, worktree, host or split.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["chat","claude","codex","gemini","agy","pi","opencode","cursor","amp","terminal","shell","browser","note"]},"url":{"type":"string"},"note_id":{"type":"string"},"model_id":{"type":"string","description":"Model ID, @alias, <agent>:default, or agent/model."},"effort":{"type":"string"},"extra_args":{"description":"Extra CLI flags."},"cwd":{"type":"string"},"project":{"type":"string"},"group_idx":{"type":"integer"},"title":{"type":"string"},"prompt":{"type":"string"},"parent_session_id":{"type":"string"},"worktree":{"type":"boolean"},"branch":{"type":"string"},"base":{"type":"string"},"split":{"type":"string","enum":["none","left","right","bottom"]},"host":{"type":"string","description":"SSH host from diri_list_hosts (chat only)."}}}},` +
+		`{"name":"diri_open_session","description":"Open a chat, terminal agent, browser or note tab, with optional prompt, worktree, host or split.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["chat","claude","codex","gemini","agy","pi","opencode","cursor","amp","hermes","terminal","shell","browser","note"]},"url":{"type":"string"},"note_id":{"type":"string"},"model_id":{"type":"string","description":"Model ID, @alias, <agent>:default, or agent/model."},"effort":{"type":"string"},"extra_args":{"description":"Extra CLI flags."},"cwd":{"type":"string"},"project":{"type":"string"},"group_idx":{"type":"integer"},"title":{"type":"string"},"prompt":{"type":"string"},"resume":{"type":"string","description":"Conversation id to continue (terminal agents)."},"parent_session_id":{"type":"string"},"worktree":{"type":"boolean"},"branch":{"type":"string"},"base":{"type":"string"},"split":{"type":"string","enum":["none","left","right","bottom"]},"host":{"type":"string","description":"SSH host from diri_list_hosts (chat only)."}}}},` +
 		`{"name":"diri_list_hosts","description":"List connected SSH hosts and how many chats run on each.","inputSchema":{"type":"object","properties":{}}},` +
 		`{"name":"diri_open_sessions","description":"Open several chats nested under this one. Pass sessions or count + shared args ({shared}, {n}).","inputSchema":{"type":"object","properties":{"sessions":{"type":"array","items":{"type":"object"}},"count":{"type":"integer"},"host":{"type":"string"},"model_id":{"type":"string"},"effort":{"type":"string"},"extra_args":{},"prompt":{"type":"string"},"title":{"type":"string"},"cwd":{"type":"string"},"parent_session_id":{"type":"string"}}}},` +
 		`{"name":"diri_close_session","description":"Stop and close a session. Not the calling one.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"force":{"type":"boolean"}},"required":["session_id"]}},` +
-		`{"name":"diri_split_pane","description":"Show an existing or new session in a split pane.","inputSchema":{"type":"object","properties":{"direction":{"type":"string","enum":["left","right","bottom"]},"session_id":{"type":"string"},"target_session_id":{"type":"string"},"kind":{"type":"string","enum":["chat","claude","codex","gemini","agy","pi","opencode","cursor","amp","terminal","shell"]},"model_id":{"type":"string"},"effort":{"type":"string"},"extra_args":{},"cwd":{"type":"string"},"prompt":{"type":"string"}},"required":["direction"]}},` +
+		`{"name":"diri_split_pane","description":"Show an existing or new session in a split pane.","inputSchema":{"type":"object","properties":{"direction":{"type":"string","enum":["left","right","bottom"]},"session_id":{"type":"string"},"target_session_id":{"type":"string"},"kind":{"type":"string","enum":["chat","claude","codex","gemini","agy","pi","opencode","cursor","amp","hermes","terminal","shell"]},"model_id":{"type":"string"},"effort":{"type":"string"},"extra_args":{},"cwd":{"type":"string"},"prompt":{"type":"string"}},"required":["direction"]}},` +
 		`{"name":"diri_send_message","description":"Send a prompt to an existing session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"prompt":{"type":"string"},"model_id":{"type":"string"},"effort":{"type":"string"},"extra_args":{},"post_to_parent":{"type":"boolean"},"reply_to_preview":{"type":"string"}},"required":["session_id","prompt"]}},` +
 		`{"name":"diri_tag_agent","description":"Ask another model (@Fast, @Claude, @Opus, @Haiku, @Codex, @Gemini, @Neon): opens a child session and posts its reply in the parent chat.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"prompt":{"type":"string"},"effort":{"type":"string"},"extra_args":{},"parent_session_id":{"type":"string"},"cwd":{"type":"string"},"split":{"type":"string","enum":["none","left","right","bottom"]},"wait":{"type":"boolean"},"timeout_s":{"type":"number"}},"required":["agent","prompt"]}},` +
 		`{"name":"diri_read_session","description":"Read a session's latest messages, status and final reply.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"last_n":{"type":"integer","description":"Messages to return (default 10)."},"include_steps":{"type":"boolean","description":"Include tool steps."},"max_chars":{"type":"integer","description":"Default 16000."}},"required":["session_id"]}},` +

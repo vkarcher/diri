@@ -99,6 +99,7 @@ fam_terminal_kind :: proc(kind: string) -> (Tui_Agent_Kind, bool) {
 	case "opencode":          return .OpenCode, true
 	case "cursor":            return .Cursor, true
 	case "amp":               return .Amp, true
+	case "hermes":            return .Hermes, true
 	}
 	return .Shell, false
 }
@@ -113,6 +114,7 @@ fam_open_terminal_op :: proc(d: ^Daemon, client_fd: i32, obj: json.Object) -> bo
 	cwd := strings.trim_space(json_obj_str(obj, "cwd", ""))
 	title := strings.trim_space(json_obj_str(obj, "title", ""))
 	prompt := strings.trim_space(json_obj_str(obj, "prompt", ""))
+	resume := strings.trim_space(json_obj_str(obj, "resume", ""))
 	gidx := -1
 	if pi := store_find_thread(&d.state, parent); pi >= 0 {
 		gidx = d.state.threads[pi].group_idx
@@ -137,8 +139,8 @@ fam_open_terminal_op :: proc(d: ^Daemon, client_fd: i32, obj: json.Object) -> bo
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, `{"op":"term_open","agent":`)
 	json_write_str(&sb, fmt.tprint(agent))
-	for kv in ([][2]string{{"cwd", cwd}, {"parent", parent}, {"prompt", prompt}, {"meta", strings.to_string(meta)}, {"model_id", mid}, {"effort", eff}, {"extra_args", extra}}) {
-		if len(kv[1]) == 0 && (kv[0] == "model_id" || kv[0] == "effort" || kv[0] == "extra_args") do continue
+	for kv in ([][2]string{{"cwd", cwd}, {"parent", parent}, {"prompt", prompt}, {"meta", strings.to_string(meta)}, {"model_id", mid}, {"effort", eff}, {"extra_args", extra}, {"resume", resume}}) {
+		if len(kv[1]) == 0 do continue // the daemon reads each key with a "" default
 		fmt.sbprintf(&sb, `,"%s":`, kv[0])
 		json_write_str(&sb, kv[1])
 	}

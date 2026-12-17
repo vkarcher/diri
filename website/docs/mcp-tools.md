@@ -12,7 +12,7 @@ Opens a session: a chat, an agent in a terminal, a plain terminal, a browser pag
 
 | Argument | Type | Notes |
 | --- | --- | --- |
-| `kind` | `chat`, `claude`, `codex`, `gemini`, `agy`, `pi`, `opencode`, `cursor`, `amp`, `terminal`, `shell`, `browser`, `note` | Session kind (defaults to chat). |
+| `kind` | `chat`, `claude`, `codex`, `gemini`, `agy`, `pi`, `opencode`, `cursor`, `amp`, `hermes`, `terminal`, `shell`, `browser`, `note` | Session kind (defaults to chat). |
 | `url` | string | Initial URL when kind is browser. |
 | `note_id` | string | Existing note ID to open when kind is note. |
 | `model_id` | string | Model ID or a name such as `@Opus` or `@Codex`. |
@@ -21,6 +21,7 @@ Opens a session: a chat, an agent in a terminal, a plain terminal, a browser pag
 | `group_idx` | integer | Explicit sidebar project group index. |
 | `title` | string | Optional initial session title. |
 | `prompt` | string | Optional initial prompt to run immediately. |
+| `resume` | string | Conversation id to continue (terminal agents). |
 | `parent_session_id` | string | Parent session ID to indent this child session under. |
 | `worktree` | boolean | Not working yet: the session opens in the project folder. Make the worktree first and pass it as `cwd`. |
 | `branch` | string | Not working yet, like `worktree`. |

@@ -11,7 +11,7 @@ import "core:strings"
 //
 //   diri-odin --agent-defaults [--agent claude|codex|gemini] [--model <id|default>] [--effort <level|default>] [--extra-args <flags>] [--sock <path>]
 //   diri-odin --schedule [--list | --delete <id> | --prompt <text> (--when <words> | --cron <expr> | --in-minutes <n>) [--model <id>] [--effort <level>] [--extra-args <flags>] [--name <name>] [--cwd <dir>] [--host <host>] [--id <id>] [--paused true|false]] [--sock <path>]
-//   diri-odin --open-session [--kind chat|claude|codex|...] [--model <id>] [--effort <level>] [--extra-args <flags>] [--cwd <dir>] [--title <title>] [--prompt <text>] [--host <host>] [--sock <path>]
+//   diri-odin --open-session [--kind chat|claude|codex|...] [--model <id>] [--effort <level>] [--extra-args <flags>] [--cwd <dir>] [--title <title>] [--prompt <text>] [--resume-id <conversation id>] [--host <host>] [--sock <path>]
 
 @(private = "file")
 cli_default_sock :: proc(custom: string) -> string {
@@ -169,11 +169,14 @@ open_session_cli_run :: proc(args: []string) -> (out: string, is_err: bool) {
 		case "--prompt":
 			v, ok := next(args, &i); if !ok do return "Missing value for --prompt", true
 			obj["prompt"] = json.String(v)
+		case "--resume-id": // not --resume: dup_resume.odin would take this command for a process running the conversation
+			v, ok := next(args, &i); if !ok do return "Missing value for --resume-id", true
+			obj["resume"] = json.String(v)
 		case "--host":
 			v, ok := next(args, &i); if !ok do return "Missing value for --host", true
 			obj["host"] = json.String(v)
 		case "-h", "--help":
-			return "Usage: diri-odin --open-session [--kind chat|claude|codex|...] [--model <id>] [--effort <level>] [--extra-args <flags>] [--cwd <dir>] [--title <title>] [--prompt <text>] [--host <host>] [--sock <path>]", false
+			return "Usage: diri-odin --open-session [--kind chat|claude|codex|...] [--model <id>] [--effort <level>] [--extra-args <flags>] [--cwd <dir>] [--title <title>] [--prompt <text>] [--resume-id <conversation id>] [--host <host>] [--sock <path>]", false
 		case:
 			return fmt.tprintf("Unknown flag: %s", a), true
 		}

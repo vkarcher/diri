@@ -568,6 +568,12 @@ Drag projects or sessions to put them in your own order. To go back, right-click
 
 The filter button beside **New** shows one project at a time.
 
+## Sections
+
+Sections are named shelves of projects, such as Work and Personal. Right-click a project and choose **New section** to start one, named after the folder the project sits in. **Move to** puts a project in another section, and **Remove from section** takes it out. Click a section's name to fold it. A folded section still shows a dot when a session inside it needs you.
+
+Projects in no section stay below the sections. To rename a section, edit `~/.diri-odin/sections.json` while Diri is closed.
+
 ## Usage
 
 The bottom of the sidebar shows what today's work would cost at API prices. This is an estimate, and it isn't what your plan charges. Click it for your Claude and Codex limits. Settings › Usage has the last 7 and 30 days.
@@ -1234,7 +1240,7 @@ Opens a session: a chat, an agent in a terminal, a plain terminal, a browser pag
 
 | Argument | Type | Notes |
 | --- | --- | --- |
-| `kind` | `chat`, `claude`, `codex`, `gemini`, `agy`, `pi`, `opencode`, `cursor`, `amp`, `terminal`, `shell`, `browser`, `note` | Session kind (defaults to chat). |
+| `kind` | `chat`, `claude`, `codex`, `gemini`, `agy`, `pi`, `opencode`, `cursor`, `amp`, `hermes`, `terminal`, `shell`, `browser`, `note` | Session kind (defaults to chat). |
 | `url` | string | Initial URL when kind is browser. |
 | `note_id` | string | Existing note ID to open when kind is note. |
 | `model_id` | string | Model ID or a name such as `@Opus` or `@Codex`. |
@@ -1243,6 +1249,7 @@ Opens a session: a chat, an agent in a terminal, a plain terminal, a browser pag
 | `group_idx` | integer | Explicit sidebar project group index. |
 | `title` | string | Optional initial session title. |
 | `prompt` | string | Optional initial prompt to run immediately. |
+| `resume` | string | Conversation id to continue (terminal agents). |
 | `parent_session_id` | string | Parent session ID to indent this child session under. |
 | `worktree` | boolean | Not working yet: the session opens in the project folder. Make the worktree first and pass it as `cwd`. |
 | `branch` | string | Not working yet, like `worktree`. |

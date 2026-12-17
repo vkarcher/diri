@@ -870,7 +870,18 @@ fam_request :: proc(o: json.Object) -> string {
 		t_model := json_obj_str(o, "model_id", "")
 		t_eff, _ := effort_parse(json_obj_str(o, "effort", ""))
 		t_extra := json_obj_str(o, "extra_args", "")
-		t, why := dterm_int_create(nid, agent, json_obj_str(o, "cwd", ""), json_obj_str(o, "meta", ""), model_id = t_model, effort = t_eff, extra_args = t_extra)
+		resume := strings.trim_space(json_obj_str(o, "resume", ""))
+		if len(resume) > 0 {
+			args := make([dynamic]string, context.temp_allocator)
+			if !d1_resume_args(agent, resume, &args) do return fam_err("this agent can't continue that conversation") // the table diri1_launch.odin resumes with
+			if agent == .Claude && !dterm_claude_transcript_exists(resume) do return fam_err("no Claude conversation has that id") // dt_spawn would start a new one
+			// dup_resume.odin: one live process per conversation, or its transcript forks.
+			if live := dup_scan_live(resume); live.odin_pid > 0 || live.other_pid > 0 {
+				if live.app_len > 0 do return fam_err(fmt.tprintf("that conversation is already running in %s", string(live.app_buf[:live.app_len])))
+				return fam_err("that conversation is already running")
+			}
+		}
+		t, why := dterm_int_create(nid, agent, json_obj_str(o, "cwd", ""), json_obj_str(o, "meta", ""), model_id = t_model, effort = t_eff, extra_args = t_extra, resume = resume)
 		if t == nil do return fam_err(why)
 		t.fam.opened = true
 		t.fam.parent = strings.clone(json_obj_str(o, "parent", ""))
