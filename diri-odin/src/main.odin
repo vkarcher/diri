@@ -243,6 +243,7 @@ Ctx_Target_Kind :: enum {
 	Message, // transcript message (message_actions.odin); target_idx = message index
 	Island,  // canvas_menu.odin: a project's island on the canvas; target_idx = its group (-1: no project)
 	Split,   // toolbar's split button (toolbar.odin); target_idx = the split
+	Section, // project_sections.odin: a section header; target_idx = the section
 }
 
 Ctx_Action :: enum {
@@ -275,6 +276,9 @@ Ctx_Action :: enum {
 	Collapse_Island,    // canvas_menu.odin
 	Unsplit_All,        // split menu: keep only the focused pane
 	Swap_Panes,         // split menu: two panes trade places
+	Move_To_Section,    // project_sections.odin: arg = the section, -1 = out of any
+	New_Section,        // project_sections.odin
+	Remove_Section,     // project_sections.odin
 }
 
 CTX_MENU_MAX :: 12
@@ -3101,11 +3105,11 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 		n += 1
 		out[n] = Ctx_Menu_Item{.New_Terminal, tr(app.locale, .Ctx_New_Terminal), false, 0}
 		n += 1
-		if gidx > 0 {
+		if psec_neighbor(app, gidx, -1) >= 0 {
 			out[n] = Ctx_Menu_Item{.Move_Up, tr(app.locale, .Ctx_Move_Up), false, 0}
 			n += 1
 		}
-		if gidx < app.group_count - 1 {
+		if psec_neighbor(app, gidx, 1) >= 0 {
 			out[n] = Ctx_Menu_Item{.Move_Down, tr(app.locale, .Ctx_Move_Down), false, 0}
 			n += 1
 		}
@@ -3124,10 +3128,30 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Sort_By_Latest, SBO_RESET_LABEL[app.locale], false, 0}
 			n += 1
 		}
-		if app.group_count > 1 {
+		// Sections (project_sections.odin): the others to move to, then out of this one or a new one.
+		cur := psec_of_group(app, gidx)
+		ps := &PSEC_STRINGS[app.locale]
+		for si in 0 ..< len(g_psec) {
+			if si == cur do continue
+			if n >= CTX_MENU_MAX - 2 do break // shortcut: sections past the menu's room are left out; upgrade to a submenu when people keep more than four
+			out[n] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], g_psec[si].name), false, si}
+			n += 1
+		}
+		if cur >= 0 {
+			out[n] = Ctx_Menu_Item{.Move_To_Section, ps[.Out_Of_Section], false, -1}
+			n += 1
+		} else if len(g_psec) < PSEC_MAX && n < CTX_MENU_MAX - 1 {
+			out[n] = Ctx_Menu_Item{.New_Section, ps[.New_Section], false, 0}
+			n += 1
+		}
+		if app.group_count > 1 && n < CTX_MENU_MAX {
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
 			n += 1
 		}
+	case .Section:
+		if app.ctx_menu.target_idx < 0 || app.ctx_menu.target_idx >= len(g_psec) do return 0
+		out[n] = Ctx_Menu_Item{.Remove_Section, PSEC_STRINGS[app.locale][.Remove_Section], false, 0}
+		n += 1
 	}
 	return n
 }
@@ -3163,13 +3187,13 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 		if app.ctx_menu.target_kind == .Agent {
 			move_session_in_project(app, app.ctx_menu.target_idx, -1)
 		} else if app.ctx_menu.target_kind == .Group {
-			reorder_project_group(app, app.ctx_menu.target_idx, app.ctx_menu.target_idx - 1)
+			reorder_project_group(app, app.ctx_menu.target_idx, psec_neighbor(app, app.ctx_menu.target_idx, -1))
 		}
 	case .Move_Down:
 		if app.ctx_menu.target_kind == .Agent {
 			move_session_in_project(app, app.ctx_menu.target_idx, 1)
 		} else if app.ctx_menu.target_kind == .Group {
-			reorder_project_group(app, app.ctx_menu.target_idx, app.ctx_menu.target_idx + 1)
+			reorder_project_group(app, app.ctx_menu.target_idx, psec_neighbor(app, app.ctx_menu.target_idx, 1))
 		}
 	case .Mark_Unread:
 		if app.ctx_menu.target_kind == .Agent {
@@ -3222,6 +3246,12 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 			remove_project_group(app, app.ctx_menu.target_idx)
 		}
 	case .Settle_Done, .Collapse_Island: // islands only, above
+	case .Move_To_Section:
+		if app.ctx_menu.target_kind == .Group do psec_move(app, app.ctx_menu.target_idx, arg)
+	case .New_Section:
+		if app.ctx_menu.target_kind == .Group do psec_new(app, app.ctx_menu.target_idx)
+	case .Remove_Section:
+		if app.ctx_menu.target_kind == .Section do psec_remove(app, app.ctx_menu.target_idx)
 	}
 	app.ctx_menu.target_kind = .None
 }
@@ -3765,6 +3795,10 @@ sidebar_drag_update_position :: proc(
 		if sbo_drag(app, sg) { // sidebar_order.odin: the others made room
 			sg^ = app.sidebar_open ? compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r) : compute_sidebar_geom_in_box(app, peek_r.x, peek_r.y + 12, peek_r.w, peek_r.y, peek_r.h, peek_r)
 		}
+	} else if app.sb_drag.kind == .Group && sg.group_count > 0 && len(g_psec) > 0 {
+		// shortcut: with sections the folders aren't drawn in index order, so dragging only lifts the
+		// folder; Move up/down reorders within a section. Upgrade: swap by psec_group_order.
+		app.sb_drag.cur_y = rubber_band_axis(raw_y, sg.group_lbl_y[app.sb_drag.src_idx], sg.group_lbl_y[app.sb_drag.src_idx], 0.22)
 	} else if app.sb_drag.kind == .Group && sg.group_count > 0 {
 		min_y := sg.group_lbl_y[0]
 		max_y := max(min_y, sg.group_end_y[sg.group_count - 1] - app.sb_drag.block_h)
@@ -5003,6 +5037,15 @@ app_frame :: proc "c" (
 						}
 						opened_ctx = true
 						break
+					}
+				}
+				if !opened_ctx {
+					for si in 0 ..< len(g_psec) {
+						if rect_contains(sg.sbg.psec_r[si], ev.x, ev.y) {
+							g_app.ctx_menu = Ctx_Menu_State{target_kind = .Section, target_idx = si, pos_x = ev.x, pos_y = ev.y}
+							opened_ctx = true
+							break
+						}
 					}
 				}
 				if !opened_ctx {
@@ -9124,6 +9167,7 @@ main :: proc() {
 	update_note_init() // update_ready.odin: are we back from "Restart"?
 	feature_tips_init() // feature_tips.odin: load used/dismissed tips
 	project_collapse_load() // project_collapse.odin: which projects are collapsed
+	psec_load()             // project_sections.odin: the sidebar's sections
 	diri1_rest_seed_window() // diri1_import_rest.odin: Diri 1.0's window frame, once, before the window opens
 	defer destroy_all_terminals(&g_app)
 	defer destroy_all_browsers(&g_app)

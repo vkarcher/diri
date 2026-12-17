@@ -68,6 +68,12 @@ Drag projects or sessions to put them in your own order. To go back, right-click
 
 The filter button beside **New** shows one project at a time.
 
+## Sections
+
+Sections are named shelves of projects, such as Work and Personal. Right-click a project and choose **New section** to start one, named after the folder the project sits in. **Move to** puts a project in another section, and **Remove from section** takes it out. Click a section's name to fold it. A folded section still shows a dot when a session inside it needs you.
+
+Projects in no section stay below the sections. To rename a section, edit `~/.diri-odin/sections.json` while Diri is closed.
+
 ## Usage
 
 The bottom of the sidebar shows what today's work would cost at API prices. This is an estimate, and it isn't what your plan charges. Click it for your Claude and Codex limits. Settings › Usage has the last 7 and 30 days.
