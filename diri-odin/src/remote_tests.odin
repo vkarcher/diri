@@ -794,7 +794,8 @@ test_remote_checkout_menu_layout :: proc(t: ^testing.T) {
 		delete(g_remote.hosts)
 		delete(g_remote.conns)
 	}
-	app.checkout.branch_count = 3
+	defer delete(app.checkout.branches)
+	append(&app.checkout.branches, "main", "fix/a", "fix/b")
 	// No hosts: This Mac, Connect a host…, Local, New worktree, 3 branches.
 	L := ckm_layout(app)
 	testing.expect_value(t, L.count, 7)
@@ -802,7 +803,7 @@ test_remote_checkout_menu_layout :: proc(t: ^testing.T) {
 	testing.expect_value(t, L.rows[1].kind, Ckm_Kind.Connect_Host)
 	testing.expect_value(t, L.rows[2].kind, Ckm_Kind.Checkout)
 	testing.expect_value(t, ckm_initial_index(app, &L), 2)
-	for i in 1 ..< L.count do testing.expect(t, L.rows[i].y >= L.rows[i - 1].y + CKM_ROW_H)
+	for i in 1 ..< L.count do testing.expect(t, ckm_row(&L, i).y >= ckm_row(&L, i - 1).y + CKM_ROW_H)
 
 	append(&g_remote.hosts, Remote_Host_Entry{name = "forge"}, Remote_Host_Entry{name = "gpu-box"})
 	append(&g_remote.conns, nil, nil)

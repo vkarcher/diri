@@ -38,7 +38,7 @@ Home_Draft :: struct {
 	model_buf:  [96]u8,
 	model_len:  int,
 	worktree:   bool,
-	branch_buf: [96]u8,
+	branch_buf: [CHECKOUT_BRANCH_CAP]u8,
 	branch_len: int,
 }
 
@@ -206,7 +206,9 @@ hd_apply :: proc(app: ^App_State, i: int) {
 	if p := hd_group_path(app, d.group); len(p) > 0 {
 		app.checkout.mode = d.worktree ? .New_Worktree : .Local
 		checkout_sync_for_path(&app.checkout, p)
-		if d.branch_len > 0 {
+		if checkout_apply_remembered(&app.checkout) {
+			// the project's last pick wins over what this draft was left with
+		} else if d.branch_len > 0 {
 			checkout_set_selected_branch(&app.checkout, string(d.branch_buf[:d.branch_len]), d.worktree)
 		} else if d.worktree {
 			checkout_set_selected_branch(&app.checkout, checkout_default_worktree_base(&app.checkout), false)
