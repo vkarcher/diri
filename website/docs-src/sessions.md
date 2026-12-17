@@ -68,11 +68,11 @@ Drag projects or sessions to put them in your own order. To go back, right-click
 
 The filter button beside **New** shows one project at a time.
 
-## Sections
+## Folders
 
-Sections are named shelves of projects, such as Work and Personal. Right-click a project and choose **New section** to start one, named after the folder the project sits in. **Move to** puts a project in another section, and **Remove from section** takes it out. Click a section's name to fold it. A folded section still shows a dot when a session inside it needs you.
+Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose **New folder** to start one, or **Move to** to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other.
 
-Projects in no section stay below the sections. To rename a section, edit `~/.diri-odin/sections.json` while Diri is closed.
+Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to give it a tint or remove it. To rename a folder, edit `~/.diri-odin/sections.json` while Diri is closed.
 
 ## Usage
 

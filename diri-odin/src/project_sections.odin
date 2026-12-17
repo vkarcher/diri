@@ -8,20 +8,50 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 
-// Sections: named shelves of projects in the sidebar ("Work", "Personal"), each folded on its own.
-// Kept in ~/.diri-odin/sections.json, by project folder:
-//   {"version":1,"sections":[{"name":"Work","collapsed":false,"projects":["/path", …]}, …]}
-// The file can be written by hand or by a script while Diri is closed; it is read once at startup
-// and written off the main thread after a change. Projects in no section keep their place below
-// the sections. A project belongs to one section at most; a path listed twice stays in the first.
+// Folders: named groups of sessions in the sidebar ("Work", "Personal"), like a terminal's tab
+// groups, each folded on its own and optionally tinted. Kept in ~/.diri-odin/sections.json:
+//   {"version":1,"sections":[{"name":"Work","collapsed":false,"tint":"sage",
+//     "projects":["/path", …],"sessions":["<session id>", …]}, …]}
+// A session sits in the folder that lists its id, else in the folder that lists its project folder;
+// a folder lists its sessions flat, with no project rows. The file can be written by hand or by a
+// script while Diri is closed; it is read once at startup and written off the main thread after a
+// change. Projects in no folder keep their place below the folders. A path or id listed twice
+// stays in the first folder.
 
 PSEC_MAX :: 16
+PSEC_PROJECT_OUT :: -2 // Move_To_Section arg: the session's whole project leaves its folder
 PSEC_NAME_MAX :: 64
 
 Proj_Section :: struct {
 	name:      string,
 	collapsed: bool,
+	tint:      int, // index in PSEC_TINTS, 0 = none
 	paths:     [dynamic]string,
+	sessions:  [dynamic]string, // session ids placed here by hand, whatever their project
+}
+
+// Muted tints only: they sit behind a whole folder at a low opacity.
+Psec_Tint :: struct {
+	key: string, // in sections.json
+	rgb: [3]f32,
+}
+
+PSEC_TINTS := [?]Psec_Tint {
+	{"", {0, 0, 0}},
+	{"slate", {0.48, 0.53, 0.58}},
+	{"sage", {0.54, 0.60, 0.48}},
+	{"sand", {0.66, 0.59, 0.48}},
+	{"brick", {0.60, 0.44, 0.38}},
+	{"plum", {0.55, 0.46, 0.56}},
+	{"mist", {0.48, 0.56, 0.61}},
+	{"moss", {0.44, 0.54, 0.49}},
+	{"ink", {0.42, 0.44, 0.53}},
+}
+
+psec_tint_color :: proc(t: int, alpha: f32) -> Color {
+	if t <= 0 || t >= len(PSEC_TINTS) do return {}
+	c := PSEC_TINTS[t].rgb
+	return Color{c[0], c[1], c[2], alpha}
 }
 
 g_psec: [dynamic]Proj_Section // strings owned (heap)
@@ -36,6 +66,8 @@ psec_free :: proc(s: ^Proj_Section) {
 	delete(s.name)
 	for p in s.paths do delete(p)
 	delete(s.paths)
+	for p in s.sessions do delete(p)
+	delete(s.sessions)
 }
 
 psec_clear :: proc(list: ^[dynamic]Proj_Section) {
@@ -58,6 +90,14 @@ psec_parse :: proc(data: []u8, out: ^[dynamic]Proj_Section) {
 		if !nok || len(strings.trim_space(string(name))) == 0 do continue
 		s := Proj_Section{name = strings.clone(clip_utf8(strings.trim_space(string(name)), PSEC_NAME_MAX))}
 		if c, cok := so["collapsed"].(json.Boolean); cok do s.collapsed = bool(c)
+		if t, tok := so["tint"].(json.String); tok do for pt, k in PSEC_TINTS do if k > 0 && pt.key == string(t) do s.tint = k
+		if ss, sok2 := so["sessions"].(json.Array); sok2 {
+			for sv in ss {
+				id, is_s := sv.(json.String)
+				if !is_s || len(id) == 0 || len(id) > 64 || psec_list_find_session(out^[:], string(id)) >= 0 || slice.contains(s.sessions[:], string(id)) do continue
+				append(&s.sessions, strings.clone(string(id)))
+			}
+		}
 		if ps, pok := so["projects"].(json.Array); pok {
 			for pv in ps {
 				p, is_s := pv.(json.String)
@@ -77,8 +117,15 @@ psec_json :: proc(list: []Proj_Section, allocator := context.temp_allocator) -> 
 		if i > 0 do strings.write_byte(&sb, ',')
 		strings.write_string(&sb, "{\"name\":")
 		json_write_str(&sb, s.name)
-		fmt.sbprintf(&sb, ",\"collapsed\":%v,\"projects\":[", s.collapsed)
+		fmt.sbprintf(&sb, ",\"collapsed\":%v", s.collapsed)
+		if s.tint > 0 && s.tint < len(PSEC_TINTS) do fmt.sbprintf(&sb, ",\"tint\":\"%s\"", PSEC_TINTS[s.tint].key)
+		strings.write_string(&sb, ",\"projects\":[")
 		for p, k in s.paths {
+			if k > 0 do strings.write_byte(&sb, ',')
+			json_write_str(&sb, p)
+		}
+		strings.write_string(&sb, "],\"sessions\":[")
+		for p, k in s.sessions {
 			if k > 0 do strings.write_byte(&sb, ',')
 			json_write_str(&sb, p)
 		}
@@ -104,30 +151,40 @@ psec_list_find :: proc(list: []Proj_Section, key: string) -> int {
 	return -1
 }
 
+psec_list_find_session :: proc(list: []Proj_Section, id: string) -> int {
+	for s, i in list do if slice.contains(s.sessions[:], id) do return i
+	return -1
+}
+
+// The folder session `idx` is listed in, -1 = none; `own` when its id is placed there by hand.
+psec_of_agent :: proc(app: ^App_State, idx: int) -> (si: int, own: bool) {
+	if id := agent_id(&app.agents[idx]); len(id) > 0 {
+		if si = psec_list_find_session(g_psec[:], id); si >= 0 do return si, true
+	}
+	return psec_of_group(app, app.agents[idx].group), false
+}
+
+// The folder session `idx` is drawn in: a child not placed by hand rides with its top parent.
+psec_shown_folder :: proc(app: ^App_State, idx: int) -> (si: int, own: bool) {
+	si, own = psec_of_agent(app, idx)
+	if own do return
+	root := idx
+	for steps := 0; steps < 8 && int(app.sbg.parent[root]) >= 0; steps += 1 do root = int(app.sbg.parent[root])
+	if root != idx do si, _ = psec_of_agent(app, root)
+	return
+}
+
+// A row listed inside a folder: it leaves project drags and row reordering alone.
+psec_row_boxed :: proc(app: ^App_State, idx: int) -> bool {
+	if idx < 0 || idx >= app.agent_count || app.sbg.section[idx] != .Active do return false
+	si, _ := psec_shown_folder(app, idx)
+	return si >= 0
+}
+
 psec_of_group :: proc(app: ^App_State, grp: int) -> int {
 	key := hd_group_path(app, grp)
 	if len(key) == 0 do return -1
 	return psec_list_find(g_psec[:], key)
-}
-
-// Groups in sidebar order: section by section, then the projects in no section, each run in the
-// projects' own order. `sec_of[k]` is the section of `order[k]` (-1 = none).
-psec_group_order :: proc(app: ^App_State, order: []i16, sec_of: []i8) -> int {
-	n := min(app.group_count, len(order), len(sec_of))
-	of: [MAX_GROUPS]i8
-	for grp in 0 ..< n do of[grp] = i8(psec_of_group(app, grp))
-	k := 0
-	for si in 0 ..< len(g_psec) {
-		for grp in 0 ..< n do if int(of[grp]) == si {
-			order[k], sec_of[k] = i16(grp), i8(si)
-			k += 1
-		}
-	}
-	for grp in 0 ..< n do if of[grp] < 0 {
-		order[k], sec_of[k] = i16(grp), -1
-		k += 1
-	}
-	return k
 }
 
 // Puts project `grp` in section `si` (-1 = in none), out of the one it was in.
@@ -143,10 +200,38 @@ psec_move :: proc(app: ^App_State, grp, si: int) {
 		}
 	}
 	if si >= 0 do append(&g_psec[si].paths, strings.clone(key))
-	for i := len(g_psec) - 1; i >= 0; i -= 1 do if len(g_psec[i].paths) == 0 { // an empty section has no header to remove it from
+	psec_prune(app)
+}
+
+// Puts session `idx` in folder `si` by hand (-1 = back to its project's folder).
+psec_move_session :: proc(app: ^App_State, idx, si: int) {
+	if idx < 0 || idx >= app.agent_count || si >= len(g_psec) do return
+	id := agent_id(&app.agents[idx])
+	context.allocator = runtime.heap_allocator()
+	for &s in g_psec {
+		for p, k in s.sessions do if p == id {
+			delete(p)
+			ordered_remove(&s.sessions, k)
+			break
+		}
+	}
+	if shown, _ := psec_shown_folder(app, idx); si >= 0 && si != shown && len(id) > 0 do append(&g_psec[si].sessions, strings.clone(id))
+	psec_prune(app)
+}
+
+// Drops folders left with nothing (no header would list them), then saves.
+@(private = "file")
+psec_prune :: proc(app: ^App_State) {
+	for i := len(g_psec) - 1; i >= 0; i -= 1 do if len(g_psec[i].paths) == 0 && len(g_psec[i].sessions) == 0 {
 		psec_free(&g_psec[i])
 		ordered_remove(&g_psec, i)
 	}
+	psec_changed(app)
+}
+
+psec_set_tint :: proc(app: ^App_State, si, t: int) {
+	if si < 0 || si >= len(g_psec) || t < 0 || t >= len(PSEC_TINTS) do return
+	g_psec[si].tint = t
 	psec_changed(app)
 }
 
@@ -157,16 +242,58 @@ psec_neighbor :: proc(app: ^App_State, grp, dir: int) -> int {
 	return -1
 }
 
-// A new section holding project `grp`, named after the folder the project sits in ("Work" for
-// ~/Work/site). Rename it in sections.json.
-psec_new :: proc(app: ^App_State, grp: int) {
+// A new folder holding project `grp` (or only session `idx` when given), named after the disk
+// folder the project sits in ("Work" for ~/Work/site). Rename it in sections.json.
+psec_new :: proc(app: ^App_State, grp: int, idx := -1) {
 	key := hd_group_path(app, grp)
 	if len(key) == 0 || len(g_psec) >= PSEC_MAX do return
 	name := filepath.base(filepath.dir(key))
 	if len(name) == 0 || name == "/" || name == "." do name = filepath.base(key)
 	context.allocator = runtime.heap_allocator()
 	append(&g_psec, Proj_Section{name = strings.clone(clip_utf8(name, PSEC_NAME_MAX))})
-	psec_move(app, grp, len(g_psec) - 1)
+	if idx >= 0 {
+		psec_move_session(app, idx, len(g_psec) - 1) // prunes the new folder if the session couldn't move
+	} else {
+		psec_move(app, grp, len(g_psec) - 1)
+	}
+}
+
+// Session row menu: the other folders to move it to, or a new one.
+psec_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	// Room kept for what follows: Snooze, Settle, a move to another Mac, Unsplit, Close.
+	ROOM :: CTX_MENU_MAX - 5
+	if len(g_psec) == 0 || app.sbg.section[idx] != .Active || len(agent_id(&app.agents[idx])) == 0 do return // the first folder starts from a project's menu
+	cur, own := psec_shown_folder(app, idx)
+	for si in 0 ..< len(g_psec) {
+		if si == cur do continue
+		if n^ >= ROOM - 1 do break // shortcut: folders past the menu's room are left out; upgrade to a submenu when people keep more than four
+		out[n^] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], g_psec[si].name), false, si}
+		n^ += 1
+	}
+	grp := app.agents[idx].group
+	if n^ >= ROOM do return
+	if own {
+		out[n^] = Ctx_Menu_Item{.Move_To_Section, PSEC_STRINGS[app.locale][.Out_Of_Section], false, -1}
+		n^ += 1
+	} else if cur >= 0 && psec_of_group(app, grp) == cur {
+		// The project put it here: take the whole project out, the only way back for its sessions.
+		out[n^] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(PSEC_STRINGS[app.locale][.Project_Out], group_label(&app.groups[grp], app.locale)), false, PSEC_PROJECT_OUT}
+		n^ += 1
+	} else if cur < 0 && len(g_psec) < PSEC_MAX && len(hd_group_path(app, grp)) > 0 {
+		out[n^] = Ctx_Menu_Item{.New_Section, PSEC_STRINGS[app.locale][.New_Section], false, 0}
+		n^ += 1
+	}
+}
+
+// Folder header menu: tints, then remove.
+psec_folder_ctx_items :: proc(app: ^App_State, si: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	for t in 0 ..< len(PSEC_TINTS) {
+		if t == g_psec[si].tint || n^ >= CTX_MENU_MAX - 1 do continue
+		out[n^] = Ctx_Menu_Item{.Set_Section_Tint, t == 0 ? PSEC_STRINGS[app.locale][.No_Tint] : fmt.tprintf(PSEC_STRINGS[app.locale][.Tint], PSEC_TINT_NAMES[app.locale][t]), false, t}
+		n^ += 1
+	}
+	out[n^] = Ctx_Menu_Item{.Remove_Section, PSEC_STRINGS[app.locale][.Remove_Section], false, 0}
+	n^ += 1
 }
 
 psec_toggle :: proc(app: ^App_State, si: int) {
@@ -230,10 +357,19 @@ Psec_Str :: enum {
 	New_Section,
 	Out_Of_Section,
 	Remove_Section,
+	Tint,
+	No_Tint,
+	Project_Out,
 }
 
 PSEC_STRINGS := [Locale][Psec_Str]string {
-	.EN = {.New_Section = "New section", .Out_Of_Section = "Remove from section", .Remove_Section = "Remove section"},
-	.ES = {.New_Section = "Nueva sección", .Out_Of_Section = "Quitar de la sección", .Remove_Section = "Quitar sección"},
-	.ZH = {.New_Section = "新建分区", .Out_Of_Section = "移出分区", .Remove_Section = "移除分区"},
+	.EN = {.New_Section = "New folder", .Out_Of_Section = "Remove from folder", .Remove_Section = "Remove folder", .Tint = "Tint: %s", .No_Tint = "No tint", .Project_Out = "Remove %s from folder"},
+	.ES = {.New_Section = "Nueva carpeta", .Out_Of_Section = "Quitar de la carpeta", .Remove_Section = "Quitar carpeta", .Tint = "Tono: %s", .No_Tint = "Sin tono", .Project_Out = "Quitar %s de la carpeta"},
+	.ZH = {.New_Section = "新建文件夹", .Out_Of_Section = "移出文件夹", .Remove_Section = "移除文件夹", .Tint = "色调：%s", .No_Tint = "无色调", .Project_Out = "将%s移出文件夹"},
+}
+
+PSEC_TINT_NAMES := [Locale][9]string {
+	.EN = {"", "Slate", "Sage", "Sand", "Brick", "Plum", "Mist", "Moss", "Ink"},
+	.ES = {"", "Pizarra", "Salvia", "Arena", "Ladrillo", "Ciruela", "Niebla", "Musgo", "Tinta"},
+	.ZH = {"", "石板", "鼠尾草", "沙", "砖红", "梅", "雾", "苔", "墨"},
 }

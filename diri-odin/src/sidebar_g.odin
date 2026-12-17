@@ -131,7 +131,8 @@ Sbg_Row_Meta :: struct {
 	section:   Sbg_Section,
 	depth:     u8,
 	last:      bool,
-	in_folder: bool,
+	in_folder: bool, // under a project header
+	boxed:     bool, // in a folder (project_sections.odin), apart from its project's block
 }
 
 Sbg_Dot :: enum u8 {
@@ -157,8 +158,9 @@ Sbg_Geom :: struct {
 	act_r:          [192][2]Rect, // hover actions: [0] snooze / wake / un-settle, [1] settle
 	sched_r:        Rect, // sched_button.odin: clock left of the filter button, only with schedules
 	psec_r:         [PSEC_MAX]Rect, // project_sections.odin: section headers
-	psec_n:         [PSEC_MAX]i32,  // projects listed under a folded section's header
-	psec_dot:       [PSEC_MAX]Sbg_Dot, // most urgent status hidden by a folded section
+	psec_n:         [PSEC_MAX]i32,  // sessions hidden by a folded folder
+	psec_dot:       [PSEC_MAX]Sbg_Dot, // most urgent status hidden by a folded folder
+	psec_bg:        [PSEC_MAX]Rect, // the folder's whole block, behind its tint
 }
 
 // ── Pure rules (unit tested) ────────────────────────────────────────────────
@@ -1233,58 +1235,95 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		sg.group_hdr_r[grp] = {}
 		sg.group_plus_r[grp] = {}
 	}
-	for si in 0 ..< PSEC_MAX do g.psec_r[si], g.psec_n[si], g.psec_dot[si] = {}, 0, .None
-	// Section by section (project_sections.odin), then the projects in no section.
-	order: [MAX_GROUPS]i16
-	sec_of: [MAX_GROUPS]i8
-	on := psec_group_order(app, order[:sg.group_count], sec_of[:sg.group_count])
-	listed :: proc(app: ^App_State, grp: int) -> bool {
-		return app.sbg.grp_len[grp] > 0 || app.sbg.scope == grp + 1 || home_draft_shows_folder(app, grp)
-	}
-	stays_open :: proc(app: ^App_State, grp: int) -> bool { // a folded section still lists these, as a folded folder keeps the open session
-		if app.sbg.scope == grp + 1 || home_draft_shows_folder(app, grp) do return true
-		for i in 0 ..< app.agent_count do if app.agents[i].group == grp && sbg_row_open(app, i) do return true
-		return false
+	for si in 0 ..< PSEC_MAX do g.psec_r[si], g.psec_n[si], g.psec_dot[si], g.psec_bg[si] = {}, 0, .None, {}
+	// Folders (project_sections.odin) first. A folder lists its sessions flat, like a terminal's tab
+	// group: no project rows, and a child row (a session an agent opened) as one more tab.
+	s0, sl := int(c.sec_start[.Active]), int(c.sec_len[.Active])
+	fold_of: [MAX_AGENTS]i8 // per Active item: its folder, -1 = none
+	fold_own: [MAX_AGENTS]bool
+	{
+		parent_f := -1
+		for k in s0 ..< s0 + sl {
+			f, own := psec_of_agent(app, int(c.items[k].idx))
+			if c.items[k].depth == 0 do parent_f = f
+			else if !own do f = parent_f // a child rides in its parent's folder unless placed by hand
+			fold_of[k - s0], fold_own[k - s0] = i8(f), own
+		}
 	}
 	prev_folder := false
-	cur_sec := -1
-	for oi in 0 ..< on {
-		grp := int(order[oi])
-		sg.group_lbl_y[grp] = y
-		sg.group_end_y[grp] = y
-		if si := int(sec_of[oi]); si >= 0 {
-			// The header shows while the section holds a project, even one with no sessions, so it can be removed.
-			if si != cur_sec {
-				cur_sec = si
-				y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
-				g.psec_r[si] = Rect{inner_x, y, inner_w, SBG_SHELF_H}
-				y += SBG_SHELF_H + 2
-				prev_folder = false
-			}
-			if !listed(app, grp) do continue
-			if g_psec[si].collapsed {
-				g.psec_n[si] += 1
-				if !stays_open(app, grp) {
-					g0 := int(c.grp_start[grp])
-					for k in g0 ..< g0 + int(c.grp_len[grp]) {
-						if c.items[k].depth != 0 do continue
-						idx := int(c.items[k].idx)
-						if d := sbg_dot_for(resolve_agent_status(&app.agents[idx]), c.woke[idx]); d > g.psec_dot[si] do g.psec_dot[si] = d
-					}
-					continue
+	for si in 0 ..< len(g_psec) {
+		rows: [MAX_AGENTS]i32
+		rn := 0
+		for k in s0 ..< s0 + sl do if int(fold_of[k - s0]) == si {
+			rows[rn] = i32(k)
+			rn += 1
+		}
+		// Placed by hand first, in the order placed; then by your latest message.
+		rank :: proc(app: ^App_State, si, k: int) -> (int, i64) {
+			idx := int(app.sbg.items[k].idx)
+			for id, p in g_psec[si].sessions do if id == agent_id(&app.agents[idx]) do return p, 0
+			return len(g_psec[si].sessions), -app.sbg.sort_key[idx]
+		}
+		for a in 1 ..< rn { // insertion sort: a folder holds a handful of tabs
+			for b := a; b > 0; b -= 1 {
+				pa, ka := rank(app, si, int(rows[b]))
+				pb, kb := rank(app, si, int(rows[b - 1]))
+				if pa < pb || (pa == pb && ka < kb) {
+					rows[b], rows[b - 1] = rows[b - 1], rows[b]
+				} else {
+					break
 				}
 			}
-		} else if !listed(app, grp) {
-			continue
-		} else if cur_sec >= 0 {
-			cur_sec = -1
-			prev_folder = true // the projects in no section open with a clear gap under the last section
 		}
+		y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
+		prev_folder = true
+		top := y
+		g.psec_r[si] = Rect{inner_x, y, inner_w, SBG_SHELF_H}
+		y += SBG_SHELF_H + 2
+		folded := g_psec[si].collapsed
+		for grp in 0 ..< sg.group_count do if psec_of_group(app, grp) == si {
+			sg.group_lbl_y[grp], sg.group_end_y[grp] = top, top
+			if !folded || home_draft_shows_folder(app, grp) do y = home_draft_emit_row(app, sg, grp, false, inner_x, inner_w, y, row_h, row_step)
+		}
+		if c.scope != 0 && rn == 0 && !home_draft_shows_folder(app, c.scope - 1) {
+			y = top - (SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN) // the filter shows another project: no empty header
+			g.psec_r[si] = {}
+			continue
+		}
+		for r in 0 ..< rn {
+			it := c.items[rows[r]]
+			idx := int(it.idx)
+			if folded && c.scope == 0 && !sbg_row_open(app, idx) {
+				g.psec_n[si] += 1
+				if d := sbg_dot_for(resolve_agent_status(&app.agents[idx]), c.woke[idx]); d > g.psec_dot[si] do g.psec_dot[si] = d
+				continue
+			}
+			it.depth, it.last = 0, false
+			rc := sg.row_count
+			emit(app, sg, &emitted_split, it, false, inner_x, inner_w, &y, row_h, row_step, top_y, scroll)
+			if sg.row_count > rc do sg.sbg.meta[rc].boxed = true
+		}
+		y += 4
+		g.psec_bg[si] = Rect{inner_x, top - 2, inner_w, y - top + 2}
+	}
+
+	// Then the projects in no folder, each with its sessions that no folder took.
+	listed :: proc(app: ^App_State, grp, left: int) -> bool {
+		return left > 0 || app.sbg.scope == grp + 1 || home_draft_shows_folder(app, grp)
+	}
+	for grp in 0 ..< sg.group_count {
+		sg.group_lbl_y[grp] = y
+		sg.group_end_y[grp] = y
+		if psec_of_group(app, grp) >= 0 do continue
+		gl := int(c.grp_len[grp])
+		g0 := int(c.grp_start[grp])
+		left := 0
+		for k in g0 ..< g0 + gl do if fold_of[k - s0] < 0 do left += 1
+		if !listed(app, grp, left) do continue
 		// The first project keeps its spacing under New; later ones open with a clear gap, so a header
 		// reads with the rows below it. The gap is outside both projects' [lbl_y, end_y] spans.
 		y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
 		prev_folder = true
-		gl := int(c.grp_len[grp])
 		g.folder_vis[grp] = true
 		sg.group_lbl_y[grp] = y
 		sg.group_hdr_r[grp] = Rect{inner_x, y, inner_w, SBG_FOLDER_H}
@@ -1298,8 +1337,8 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		hidden := 0
 		dot := Sbg_Dot.None
 		parent_shown := false
-		g0 := int(c.grp_start[grp])
 		for k in g0 ..< g0 + gl {
+			if fold_of[k - s0] >= 0 do continue // listed in a folder above
 			it := c.items[k]
 			idx := int(it.idx)
 			if it.depth == 0 {
@@ -1589,8 +1628,9 @@ sbg_draw_chrome :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: 
 		}
 	}
 
-	// Section headers (project_sections.odin): name, project count while folded, chevron.
+	// Folder headers (project_sections.odin): the tint behind the block, name, hidden count, chevron.
 	for si in 0 ..< len(g_psec) {
+		if b := g.psec_bg[si]; g_psec[si].tint > 0 && b.y < vp_bot && b.y + b.h > vp_top do draw_rect(dl, b, psec_tint_color(g_psec[si].tint, th.dark ? 0.10 : 0.14), 10.0)
 		r := g.psec_r[si]
 		if !visible(r, vp_top, vp_bot) do continue
 		h := hov_ok && rect_contains(r, mx, my)
@@ -1920,7 +1960,7 @@ sbg_draw_row :: proc(dl: ^Draw_List, r: Rect, idx: int, m: Sbg_Row_Meta, acts: [
 	icon_col := emph ? th.text : th.text_muted
 	if sbg_tree_draw_toggle(dl, app, idx, r, m.depth, hov, emph, th) {
 		// sidebar_tree.odin: collapse chevron in the icon slot
-	} else if !m.in_folder && m.depth == 0 && a.kind == .Chat && a.group >= 0 && a.group < app.group_count && m.section != .Ungrouped {
+	} else if !m.in_folder && !m.boxed && m.depth == 0 && a.kind == .Chat && a.group >= 0 && a.group < app.group_count && m.section != .Ungrouped {
 		sbg_draw_tile(dl, app, a.group, r.x + 16, mid, th, (hov || emph) ? 1.0 : 0.45)
 	} else if m.depth == 0 {
 		icx := r.x + 16

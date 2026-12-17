@@ -279,6 +279,7 @@ Ctx_Action :: enum {
 	Move_To_Section,    // project_sections.odin: arg = the section, -1 = out of any
 	New_Section,        // project_sections.odin
 	Remove_Section,     // project_sections.odin
+	Set_Section_Tint,   // project_sections.odin: arg = index in PSEC_TINTS
 }
 
 CTX_MENU_MAX :: 12
@@ -3089,6 +3090,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Rename_Session, tr(app.locale, .Ctx_Rename), false, 0}
 			n += 1
 		}
+		psec_session_ctx_items(app, idx, out, &n) // project_sections.odin: folders
 		// Time-sorted folders have no manual order: Snooze / Settle take Move up / down's place.
 		sbg_ctx_items(app, idx, out, &n)
 		move_ctx_items(app, idx, out[:], &n) // machine_move.odin
@@ -3150,8 +3152,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 		}
 	case .Section:
 		if app.ctx_menu.target_idx < 0 || app.ctx_menu.target_idx >= len(g_psec) do return 0
-		out[n] = Ctx_Menu_Item{.Remove_Section, PSEC_STRINGS[app.locale][.Remove_Section], false, 0}
-		n += 1
+		psec_folder_ctx_items(app, app.ctx_menu.target_idx, out, &n)
 	}
 	return n
 }
@@ -3248,8 +3249,15 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 	case .Settle_Done, .Collapse_Island: // islands only, above
 	case .Move_To_Section:
 		if app.ctx_menu.target_kind == .Group do psec_move(app, app.ctx_menu.target_idx, arg)
+		if t := app.ctx_menu.target_idx; app.ctx_menu.target_kind == .Agent && t >= 0 && t < app.agent_count {
+			if arg == PSEC_PROJECT_OUT do psec_move(app, app.agents[t].group, -1)
+			else do psec_move_session(app, t, arg)
+		}
 	case .New_Section:
 		if app.ctx_menu.target_kind == .Group do psec_new(app, app.ctx_menu.target_idx)
+		if t := app.ctx_menu.target_idx; app.ctx_menu.target_kind == .Agent && t >= 0 && t < app.agent_count do psec_new(app, app.agents[t].group, t)
+	case .Set_Section_Tint:
+		if app.ctx_menu.target_kind == .Section do psec_set_tint(app, app.ctx_menu.target_idx, arg)
 	case .Remove_Section:
 		if app.ctx_menu.target_kind == .Section do psec_remove(app, app.ctx_menu.target_idx)
 	}
@@ -3792,7 +3800,7 @@ sidebar_drag_update_position :: proc(
 
 	if app.sb_drag.kind == .Agent {
 		sbg_drag_follow(app, sg, raw_y)
-		if sbo_drag(app, sg) { // sidebar_order.odin: the others made room
+		if !psec_row_boxed(app, app.sb_drag.src_idx) && sbo_drag(app, sg) { // sidebar_order.odin: the others made room; a folder's rows keep their order
 			sg^ = app.sidebar_open ? compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r) : compute_sidebar_geom_in_box(app, peek_r.x, peek_r.y + 12, peek_r.w, peek_r.y, peek_r.h, peek_r)
 		}
 	} else if app.sb_drag.kind == .Group && sg.group_count > 0 && len(g_psec) > 0 {
