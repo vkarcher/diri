@@ -43,7 +43,6 @@
        "opencode",
        "cursor",
        "amp",
-       "hermes",
        "terminal",
        "shell",
        "browser",
@@ -82,10 +81,6 @@
      "prompt": {
       "type": "string",
       "description": "Optional initial prompt to run immediately."
-     },
-     "resume": {
-      "type": "string",
-      "description": "Conversation id to continue (terminal agents)."
      },
      "parent_session_id": {
       "type": "string",
