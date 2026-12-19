@@ -10,6 +10,7 @@ alternatives; do not reopen without a new reason.
 | Folder colour | Optional muted tint behind the whole folder block, about 9% opacity on the dark sidebar. Palette: ardoise, sauge, sable, brique, prune, brume, mousse, encre. Never a bright colour. | Header-only tint; no colour |
 | Theme | Built-in Neutral. | Other presets and custom seeds |
 | Agents | An agent is a card: name, face (picture or initials on a muted colour), role, launch command, folder. Faces show as a team row at the top of the sidebar and on each tab. | Face on tabs only; team row only |
+| Sessions | Plain terminal tabs; Claude is started by hand. No automatic conversation resume: several Claude accounts change the ids (2026-12-19). The agent cards above are on hold with it. | Resuming a conversation by id |
 | OpenBot | Not now: it speaks neither ACP nor MCP. A browser tab to its web UI remains possible. | Custom ACP bridge |
 
 References consulted (mobbin and refero): Linear collapsible teams and agent
