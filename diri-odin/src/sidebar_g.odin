@@ -1169,7 +1169,8 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 	for ri in 0 ..< sg.row_count {
 		if sg.rows[ri].kind != .New_Chat do continue
 		nr := sg.rows[ri].r
-		g.scope_r = Rect{inner_x + inner_w - 15 - SBG_SCOPE_BTN * 0.5, nr.y + (nr.h - SBG_SCOPE_BTN) * 0.5, SBG_SCOPE_BTN, SBG_SCOPE_BTN}
+		g.scope_r = Rect{nr.x + nr.w - 15 - SBG_SCOPE_BTN * 0.5, // on the New row, which stays put while a profile swipe moves the list
+			 nr.y + (nr.h - SBG_SCOPE_BTN) * 0.5, SBG_SCOPE_BTN, SBG_SCOPE_BTN}
 		break
 	}
 	g.sched_r = sched_button_rect(g.scope_r) // sched_button.odin

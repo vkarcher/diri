@@ -193,6 +193,10 @@ prof_of_agent :: proc(app: ^App_State, idx: int) -> int {
 // profiles' rows, and keeps each profile's strongest signal for the switch.
 prof_filter :: proc(app: ^App_State) {
 	if len(g_prof.names) == 0 do return // recorded with one profile too, or the next one made would take them
+	if g_prof_swipe.peer_pass { // prof_draw_peer: the neighbour's list, which only hides the others
+		for i in 0 ..< min(app.agent_count, MAX_AGENTS) do if prof_of_agent(app, i) != g_prof.active do app.sbg.section[i] = .Hidden
+		return
+	}
 	prof_resolve_pending(app)
 	c := &app.sbg
 	g_prof.dot = {}
@@ -212,7 +216,7 @@ prof_filter :: proc(app: ^App_State) {
 	if added do prof_save()
 }
 
-// Shows profile `p` at once: its last session, or the home screen when it has none.
+// Shows profile `p` at once: its last session, else its most recent one, else the home screen.
 prof_switch :: proc(app: ^App_State, p: int) {
 	if p < 0 || p >= len(g_prof.names) || p == g_prof.active do return
 	prof_show(app, p)
@@ -226,13 +230,30 @@ prof_show :: proc(app: ^App_State, p: int) {
 	prof_save()
 	sbg_mark_dirty(app, true)
 	app.sidebar_scroll.offset = 0
-	if i := find_agent_idx_by_id(app, g_prof.last[p]); i >= 0 && !app.agents[i].archived && prof_of_agent(app, i) == p {
+	i := find_agent_idx_by_id(app, g_prof.last[p])
+	if i < 0 || app.agents[i].archived || prof_of_agent(app, i) != p do i = prof_latest(app, p)
+	if i >= 0 {
 		select_agent(app, i)
-	} else {
+	} else { // an empty profile: the home screen, whose draft row would otherwise land in the list mid-slide
 		g := app.active_agent >= 0 && app.active_agent < app.agent_count ? app.agents[app.active_agent].group : app.new_chat_group
 		if si := psec_of_group(app, g); si >= 0 && prof_of_folder(si) != p do g = -1 // else the new session lands in the other profile
 		start_new_chat_home(app, g)
 	}
+}
+
+// Profile `p`'s most recent session still in its list, -1 = none.
+@(private = "file")
+prof_latest :: proc(app: ^App_State, p: int) -> int {
+	best := -1
+	now := diri_now_unix()
+	for i in 0 ..< min(app.agent_count, MAX_AGENTS) {
+		a := &app.agents[i]
+		if a.archived || a.dup_hidden || !remote_scope_admits(a) || len(agent_id(a)) == 0 || app.sbg.parent[i] >= 0 do continue // listed top rows only, as sbg_rebuild lists them
+		if app.sbg.scope > 0 && a.group != app.sbg.scope - 1 do continue
+		if sbg_settled_now(app, i) || app.sbg.snoozed_until[i] > now || prof_of_agent(app, i) != p do continue
+		if best < 0 || a.sort_ts > app.agents[best].sort_ts do best = i
+	}
+	return best
 }
 
 // select_agent: a session opened from search or a notice brings its profile along; each profile
@@ -289,15 +310,21 @@ prof_ctx_items :: proc(app: ^App_State, act: Ctx_Action, out: ^[CTX_MENU_MAX]Ctx
 }
 
 // ── Two-finger sideways swipe on the sidebar ────────────────────────────────
-// The list follows the fingers; past a third of the sidebar, letting go shows the next profile, whose
-// list slides in from the side the fingers came from. With no profile that way it resists. This takes
-// the place of the row swipes (sidebar_swipe.odin), whose actions stay in the row menu.
+// The list follows the fingers with the next profile's list beside it, like two pages. Let go past half
+// the sidebar and the next one settles in; short of it, the list springs back. With no profile that
+// way it resists. This takes the place of the row swipes (sidebar_swipe.odin), whose actions stay in
+// the row menu.
 
-PROF_SWIPE_COMMIT :: f32(0.30) // share of the sidebar width that switches on release
+PROF_SWIPE_COMMIT :: f32(0.5) // share of the sidebar width that switches on release
+PROF_SLIDE_S :: f32(0.26) // spring response of a slide, the swipe's release included
 
 Prof_Swipe :: struct {
 	goal:  int, // 1 + the profile the list is sliding to; it is shown once the old list is half out
 	w:     f32, // the sidebar width when that slide began
+	from:  int, // 1 + the profile left, whose list slides out beside the new one
+	from_scroll: f32, // the list scroll it was left at
+	shift: f32, // prof_draw_peer: extra offset while the neighbour's list is laid out
+	peer_pass: bool, // prof_draw_peer: sbg_rebuild runs for the neighbour's list
 	mode:  Sb_Swipe_Mode,
 	acc_x: f32,
 	acc_y: f32,
@@ -396,26 +423,88 @@ prof_go :: proc(app: ^App_State, p: int) {
 prof_swipe_tick :: proc(app: ^App_State, dt: f32) -> bool {
 	s := &g_prof_swipe
 	if s.mode == .Swiping do return false
-	moving := spring_step(&s.off, dt, s.goal > 0 ? 0.12 : 0.24)
+	moving := spring_step(&s.off, dt, PROF_SLIDE_S)
 	if s.goal > 0 && (abs(s.off.value) >= s.w * 0.5 || !moving) {
 		p := s.goal - 1
 		s.goal = 0
 		if p != g_prof.active && p < len(g_prof.names) {
 			shift := p > g_prof.active ? s.w : -s.w // the new list sits one width further, on the far side
+			from, scroll := g_prof.active, app.sidebar_scroll.offset
 			prof_switch(app, p)
-			s.off.value += shift
+			s.from, s.from_scroll = from + 1, scroll
+			s.off.value += shift // target and value move together: the motion goes on unbroken
 		}
 		s.off.target = 0
 		moving = true
 	}
+	if !moving do s.from = 0
 	return moving
 }
 
 // A slide under way stops and the list springs back in place.
 @(private = "file")
-prof_cancel_slide :: proc() {g_prof_swipe.goal, g_prof_swipe.off.target = 0, 0}
+prof_cancel_slide :: proc() {g_prof_swipe.goal, g_prof_swipe.from, g_prof_swipe.off.target = 0, 0, 0}
 
-prof_swipe_offset :: proc() -> f32 {return g_prof_swipe.off.value}
+prof_swipe_offset :: proc() -> f32 {return g_prof_swipe.off.value + g_prof_swipe.shift}
+
+// The profile whose list shows beside the moving one, -1 = none.
+@(private = "file")
+prof_peer :: proc() -> int {
+	s := &g_prof_swipe
+	p := -1
+	if s.goal > 0 {
+		p = s.goal - 1
+	} else if s.mode == .Swiping {
+		p = prof_swipe_target(s.raw)
+	} else if s.from > 0 {
+		p = s.from - 1
+	} else if abs(s.off.value) > 0.5 {
+		p = prof_swipe_target(s.off.value) // a swipe let go short of half, springing back
+	}
+	return p >= 0 && p < len(g_prof.names) && p != g_prof.active && len(g_prof.pending) == 0 ? p : -1
+}
+
+// The neighbour's list, kept between frames: rebuilt when the profile or the active list changes.
+@(private = "file")
+g_prof_peer_sbg: Sidebar_G_State
+@(private = "file")
+g_prof_peer_keep: Sidebar_G_State // the active list's state while the neighbour's is in place
+@(private = "file")
+g_prof_peer_of: [2]int // 1 + the profile g_prof_peer_sbg holds, and the active list's rebuild it follows
+
+// Draws the neighbour profile's list one sidebar width beside the active one while a swipe or a slide
+// moves them, so the two pass like pages. Nothing in it reacts to the pointer.
+prof_draw_peer :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sm: Size_Metrics, lay: Shell_Layout, height, dt: f32) -> (anim: bool) {
+	s := &g_prof_swipe
+	p := prof_peer()
+	if p < 0 || !app.sidebar_open || app.sb_drag.active do return false
+	act := g_prof.active
+	g_prof_peer_keep = app.sbg
+	g_prof.active, s.peer_pass = p, true // through the layout too, which may rebuild the list
+	defer g_prof.active, s.peer_pass = act, false
+	if g_prof_peer_of != {p + 1, app.sbg.rebuilds} {
+		sbg_rebuild(app, diri_now_unix())
+		g_prof_peer_of = {p + 1, g_prof_peer_keep.rebuilds}
+		app.sbg.kick = false
+	} else {
+		app.sbg = g_prof_peer_sbg
+	}
+	scroll, content_h := app.sidebar_scroll.offset, app.sidebar_scroll.content_h
+	app.sidebar_scroll.offset = p == s.from - 1 ? s.from_scroll : 0
+	w := max(app.sidebar_width, 120) // as prof_swipe_event and prof_go measure it
+	s.shift = p > act ? w : -w
+	sg := compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r)
+	s.shift = 0
+	sg.sbg.scope_r, sg.sbg.sched_r = {}, {} // on the New row, which stays still and is drawn once
+	app.sidebar_scroll.content_h = sg.content_h // its own edge fades
+	old := clip_push(dl, lay.sidebar_clip_r)
+	_, anim = draw_sidebar_contents(dl, &sg, app, th, sm, -1e6, -1e6, true, dt, list_only = true)
+	dl.clip = old
+	app.sidebar_scroll.offset, app.sidebar_scroll.content_h = scroll, content_h
+	g_prof_peer_sbg = app.sbg
+	app.sbg = g_prof_peer_keep
+	return anim
+}
 
 
 // ── Adding, renaming, ordering and deleting profiles ───────────────────────

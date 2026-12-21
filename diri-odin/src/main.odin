@@ -3917,6 +3917,7 @@ draw_sidebar_contents :: proc(
 	mx, my: f32,
 	blocked: bool,
 	dt: f32,
+	list_only := false, // profiles.odin: the rows only, for a second list beside this one
 ) -> (fast_anim: bool, ambient_anim: bool) {
 	fast_anim = false
 	ambient_anim = false
@@ -3926,10 +3927,10 @@ draw_sidebar_contents :: proc(
 		defer dl.clip = lv_old
 		sb_fade := scroll_fade_push(dl, sg.list_vp_r, app.sidebar_scroll.offset, app.sidebar_scroll.content_h)
 
-		if !is_floating {
+		if !is_floating && !list_only {
 			draw_fluid_hover(dl, &app.sb_hover, th.hover_fill)
 		}
-		fast_anim |= sbd_step(app, sg, mx, my, dt) // sidebar_drop_settle.odin
+		if !list_only do fast_anim |= sbd_step(app, sg, mx, my, dt) // sidebar_drop_settle.odin
 
 		// 1. Scope row, project folder headers, "Show more" rows and shelf headers (sidebar_g.odin)
 		vp_top := sg.list_vp_r.y - 4.0
@@ -3943,6 +3944,7 @@ draw_sidebar_contents :: proc(
 			mid_y := row.r.y + row.r.h * 0.5
 			txt_x := row.r.x + 32.0
 			txt_max := max(0, (row.r.x + row.r.w - 12.0) - txt_x)
+			if list_only && (row.kind == .Profiles || row.kind == .Search || row.kind == .New_Chat) do continue // they stay still, drawn once
 			switch row.kind {
 			case .Profiles:
 				if row.r.y + row.r.h < vp_top || row.r.y > vp_bot do continue
@@ -3974,6 +3976,10 @@ draw_sidebar_contents :: proc(
 			}
 		}
 
+		if list_only {
+			dl.fade = sb_fade
+			return
+		}
 		ad_draw_grains(dl, sg, app, th, sm) // archive_dissolve.odin: grains falling into the Settled count
 		dl.fade = sb_fade // lifted rows and the scrollbar stay crisp
 		// 3. Dia-style lifted floating session (when inside sidebar!) OR floating project group rendered ON TOP!
@@ -6793,6 +6799,7 @@ app_frame :: proc "c" (
 
 	home_draft_frame_sync(&g_app)
 	thread_draft_bind(&g_app) // and so may an event
+	anim |= prof_swipe_tick(&g_app, dt) // profiles.odin: before the layout, so both lists of a slide move in step
 	pinned_sg := compute_sidebar_geom_in_box(&g_app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r)
 	peek_sg := compute_sidebar_geom_in_box(&g_app, peek_r.x, peek_r.y + 12, peek_r.w, peek_r.y, peek_r.h, peek_r)
 	active_sg := g_app.sidebar_open ? &pinned_sg : &peek_sg
@@ -6830,7 +6837,6 @@ app_frame :: proc "c" (
 		anim |= spring_step(&g_app.agents[ai].y_off_sp, dt, 0.15)
 	}
 	anim |= sb_swipe_tick(&g_app, dt) // sidebar_swipe.odin: a released row springs home
-	anim |= prof_swipe_tick(&g_app, dt) // profiles.odin: the list follows a profile swipe or slides to another profile
 	fw_anim := spring_step(&g_app.full_width_sp, dt, 0.16)
 	anim |= fw_anim
 	anim |= spring_step(&g_app.split_vis.morph_sp, dt, 0.15)
@@ -7252,6 +7258,7 @@ app_frame :: proc "c" (
 		sb_fa, sb_aa := draw_sidebar_contents(&dl, &pinned_sg, &g_app, &th, sm, mx, my, blocked, dt)
 		anim |= sb_fa
 		ambient_anim |= sb_aa
+		ambient_anim |= prof_draw_peer(&dl, &g_app, &th, sm, lay, height, dt) // profiles.odin: the next profile's list, beside a moving one
 		dl.clip = old
 		sidebar_nav_draw(&dl, &g_app, sb_nav_r, &th, mx, my, blocked)
 	}

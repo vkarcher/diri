@@ -82,7 +82,7 @@ The sidebar shows one profile at a time, so work and personal sessions never sha
 
 The row at the top of the sidebar names the profile you are in. Click it for the list of profiles, **New profile**, and to rename, reorder or delete the one shown. Deleting a profile closes nothing: its folders and sessions move to the profile before it. You can have up to nine.
 
-Switch from that list, with <kbd>⌃</kbd><kbd>1</kbd> to <kbd>⌃</kbd><kbd>9</kbd> in the list's order, or by swiping sideways with two fingers on the sidebar. Diri opens the last session you used in that profile.
+Switch from that list, with <kbd>⌃</kbd><kbd>1</kbd> to <kbd>⌃</kbd><kbd>9</kbd> in the list's order, or by swiping sideways with two fingers on the sidebar: the next profile's list follows your fingers, and letting go past halfway switches to it. Diri opens the last session you used in that profile, or its most recent one.
 
 New sessions and folders go to the profile you are in. To move one, right-click it and choose **Move to** and the profile; a folder takes its sessions along. A dot on the top row and a short notice in the corner tell you when a session in another profile needs you. Search and <kbd>⌘</kbd><kbd>K</kbd> cover every profile.
 
