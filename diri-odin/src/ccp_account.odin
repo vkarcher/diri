@@ -129,7 +129,7 @@ ccp_use_done :: proc "c" (ud: rawptr) {
 ccp_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	for i in 0 ..< g_ccp.count {
 		if ccp_name(i) == ccp_active() || n^ >= CTX_MENU_MAX do continue
-		out[n^] = Ctx_Menu_Item{.Use_Account, fmt.tprintf(CCP_USE_LABEL[app.locale], ccp_name(i)), false, i}
+		out[n^] = Ctx_Menu_Item{.Use_Account, ccp_name(i), false, i}
 		n^ += 1
 	}
 }
@@ -185,12 +185,6 @@ ccp_resume_open :: proc(app: ^App_State) {
 }
 
 // ── Words ────────────────────────────────────────────────────────────────────
-
-CCP_USE_LABEL := [Locale]string {
-	.EN = "Use %s",
-	.ES = "Usar %s",
-	.ZH = "使用 %s",
-}
 
 CCP_RESUME_LABEL := [Locale]string {
 	.EN = "Resume conversation",

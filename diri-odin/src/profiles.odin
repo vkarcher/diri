@@ -626,10 +626,10 @@ prof_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^
 	a := g_prof.active
 	for name, p in g_prof.names do add(out, n, Ctx_Menu_Item{.Show_Profile, name, false, p})
 	if len(g_prof.names) < PROF_MAX do add(out, n, Ctx_Menu_Item{.New_Profile, PROF_STRINGS[app.locale][.New], false, 0})
-	add(out, n, Ctx_Menu_Item{.Rename_Profile, fmt.tprintf(PROF_STRINGS[app.locale][.Rename], prof_name(a)), false, a})
+	add(out, n, Ctx_Menu_Item{.Rename_Profile, PROF_STRINGS[app.locale][.Rename], false, a})
 	if a > 0 do add(out, n, Ctx_Menu_Item{.Move_Up, tr(app.locale, .Ctx_Move_Up), false, a})
 	if a < len(g_prof.names) - 1 do add(out, n, Ctx_Menu_Item{.Move_Down, tr(app.locale, .Ctx_Move_Down), false, a})
-	if len(g_prof.names) > 1 do add(out, n, Ctx_Menu_Item{.Delete_Profile, fmt.tprintf(PROF_STRINGS[app.locale][.Delete], prof_name(a)), true, a})
+	if len(g_prof.names) > 1 do add(out, n, Ctx_Menu_Item{.Delete_Profile, PROF_STRINGS[app.locale][.Delete], true, a})
 }
 
 // The menu's right side for profile item `it`: a check on the shown profile, the ⌃ digit on the others.
@@ -649,9 +649,9 @@ Prof_String :: enum {
 }
 
 PROF_STRINGS := [Locale][Prof_String]string {
-	.EN = {.New = "New profile", .Rename = "Rename %s", .Delete = "Delete %s"},
-	.ES = {.New = "Nuevo perfil", .Rename = "Renombrar %s", .Delete = "Eliminar %s"},
-	.ZH = {.New = "新建资料", .Rename = "重命名%s", .Delete = "删除%s"},
+	.EN = {.New = "New profile", .Rename = "Rename", .Delete = "Delete"},
+	.ES = {.New = "Nuevo perfil", .Rename = "Renombrar", .Delete = "Eliminar"},
+	.ZH = {.New = "新建资料", .Rename = "重命名", .Delete = "删除"},
 }
 
 PROF_NEW_NAME := [Locale]string {
