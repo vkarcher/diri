@@ -370,7 +370,7 @@ ft_pick_candidate :: proc(f: ^Feature_Tips, app: ^App_State) -> (Feature_Tip_Id,
 		return .Launch_Ring, true
 	}
 	when ODIN_OS == .Darwin {
-		if ft_eligible(f, .Sidebar_Swipe) && app.sidebar_open && n >= 5 {
+		if ft_eligible(f, .Sidebar_Swipe) && app.sidebar_open && n >= 5 && !prof_enabled() { // profiles.odin takes the swipe
 			return .Sidebar_Swipe, true
 		}
 	}
@@ -613,7 +613,6 @@ ft_smooth :: proc(t, a, b: f32) -> f32 {
 	return x * x * (3 - 2 * x)
 }
 
-@(private = "file")
 ft_draw_surface_alpha :: proc(dl: ^Draw_List, r: Rect, radius: f32, th: ^Theme, a: f32, hovered: bool) {
 	if th.dark {
 		draw_shadow(dl, r, radius, 18.0, 6.0, Color{0, 0, 0, 0.36 * a})

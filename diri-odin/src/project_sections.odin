@@ -29,6 +29,7 @@ Proj_Section :: struct {
 	paths:     [dynamic]string,
 	sessions:  [dynamic]string, // session ids placed here by hand, whatever their project
 	order:     [dynamic]string, // session ids in the order dragged (sidebar_order.odin); the rest follow
+	profile:   string,          // profiles.odin: the profile it belongs to, "" = the last one
 }
 
 // Muted tints only: they sit behind a whole folder at a low opacity.
@@ -71,6 +72,7 @@ psec_free :: proc(s: ^Proj_Section) {
 	delete(s.sessions)
 	for p in s.order do delete(p)
 	delete(s.order)
+	delete(s.profile)
 }
 
 psec_clear :: proc(list: ^[dynamic]Proj_Section) {
@@ -94,6 +96,7 @@ psec_parse :: proc(data: []u8, out: ^[dynamic]Proj_Section) {
 		s := Proj_Section{name = strings.clone(clip_utf8(strings.trim_space(string(name)), PSEC_NAME_MAX))}
 		if c, cok := so["collapsed"].(json.Boolean); cok do s.collapsed = bool(c)
 		if t, tok := so["tint"].(json.String); tok do for pt, k in PSEC_TINTS do if k > 0 && pt.key == string(t) do s.tint = k
+		if pr, pok := so["profile"].(json.String); pok do s.profile = strings.clone(clip_utf8(string(pr), PSEC_NAME_MAX))
 		if ss, sok2 := so["sessions"].(json.Array); sok2 {
 			for sv in ss {
 				id, is_s := sv.(json.String)
@@ -129,6 +132,10 @@ psec_json :: proc(list: []Proj_Section, allocator := context.temp_allocator) -> 
 		json_write_str(&sb, s.name)
 		fmt.sbprintf(&sb, ",\"collapsed\":%v", s.collapsed)
 		if s.tint > 0 && s.tint < len(PSEC_TINTS) do fmt.sbprintf(&sb, ",\"tint\":\"%s\"", PSEC_TINTS[s.tint].key)
+		if len(s.profile) > 0 {
+			strings.write_string(&sb, ",\"profile\":")
+			json_write_str(&sb, s.profile)
+		}
 		strings.write_string(&sb, ",\"projects\":[")
 		for p, k in s.paths {
 			if k > 0 do strings.write_byte(&sb, ',')
@@ -288,7 +295,7 @@ psec_new :: proc(app: ^App_State, grp: int, idx := -1) {
 	name := filepath.base(filepath.dir(key))
 	if len(name) == 0 || name == "/" || name == "." do name = filepath.base(key)
 	context.allocator = runtime.heap_allocator()
-	append(&g_psec, Proj_Section{name = strings.clone(clip_utf8(name, PSEC_NAME_MAX))})
+	append(&g_psec, Proj_Section{name = strings.clone(clip_utf8(name, PSEC_NAME_MAX)), profile = strings.clone(prof_name(g_prof.active))})
 	if idx >= 0 {
 		psec_move_session(app, idx, len(g_psec) - 1) // prunes the new folder if the session couldn't move
 	} else {
@@ -333,17 +340,18 @@ psec_group_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item,
 @(private = "file")
 psec_move_to_items :: proc(app: ^App_State, skip, limit: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	for si in 0 ..< len(g_psec) {
-		if si == skip do continue
+		if si == skip || prof_of_folder(si) != g_prof.active do continue // profiles.odin: the other profile's folders are out of sight
 		if n^ >= limit do break // shortcut: folders past the menu's room are left out; upgrade to a submenu when people keep more than four
 		out[n^] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], g_psec[si].name), false, si}
 		n^ += 1
 	}
 }
 
-// Folder header menu: rename, tints, then remove.
+// Folder header menu: rename, the other profiles, tints, then remove.
 psec_folder_ctx_items :: proc(app: ^App_State, si: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	out[n^] = Ctx_Menu_Item{.Rename_Section, tr(app.locale, .Ctx_Rename), false, 0}
 	n^ += 1
+	prof_ctx_items(app, .Section_To_Profile, out, n) // profiles.odin
 	for t in 0 ..< len(PSEC_TINTS) {
 		if t == g_psec[si].tint || n^ >= CTX_MENU_MAX - 1 do continue
 		out[n^] = Ctx_Menu_Item{.Set_Section_Tint, t == 0 ? PSEC_STRINGS[app.locale][.No_Tint] : fmt.tprintf(PSEC_STRINGS[app.locale][.Tint], PSEC_TINT_NAMES[app.locale][t]), false, t}
@@ -351,6 +359,16 @@ psec_folder_ctx_items :: proc(app: ^App_State, si: int, out: ^[CTX_MENU_MAX]Ctx_
 	}
 	out[n^] = Ctx_Menu_Item{.Remove_Section, PSEC_STRINGS[app.locale][.Remove_Section], false, 0}
 	n^ += 1
+}
+
+// Puts folder `si` in profile `p` (profiles.odin).
+psec_set_profile :: proc(app: ^App_State, si, p: int) {
+	if si < 0 || si >= len(g_psec) || p < 0 || p >= len(g_prof.names) do return
+	context.allocator = runtime.heap_allocator()
+	delete(g_psec[si].profile)
+	g_psec[si].profile = strings.clone(g_prof.names[p])
+	psec_changed(app)
+	prof_follow_selection(app) // profiles.odin
 }
 
 psec_toggle :: proc(app: ^App_State, si: int) {

@@ -602,6 +602,7 @@ alerts_tick :: proc(app: ^App_State) {
 			kind := fires[i]
 			if kind == .None do continue
 			a := &app.agents[i]
+			if kind == .Needs_Input do prof_notice_show(app, i) // profiles.odin: when it waits in another profile
 			if kind == .Finished && limit_agent_quiet(app, i) do continue // usage_limit.odin says it, without a sound
 			if kind == .Finished && alert_run_failed(app, i) do kind = .Failed
 			if kind == .Finished && sched_agent_is_run(app, i) do continue // schedules_ui.odin: a finished run waits in the sidebar

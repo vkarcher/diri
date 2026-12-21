@@ -639,6 +639,7 @@ sbg_rebuild :: proc(app: ^App_State, now: i64) {
 			p = int(c.parent[p])
 		}
 	}
+	prof_filter(app) // profiles.odin: only the active profile's rows
 
 	keys: [MAX_AGENTS]Sbg_Key
 	c.count = 0
@@ -1248,6 +1249,7 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 	prev_folder := false
 	dragged := sbo_drag_folder(app) // its rows follow the pointer (sidebar_order.odin)
 	for si in 0 ..< len(g_psec) {
+		if prof_of_folder(si) != g_prof.active do continue // profiles.odin
 		rn := 0
 		for k in s0 ..< s0 + sl do if int(fold_of[k - s0]) == si {
 			// In the order dragged, then placed by hand in the order placed, then by your latest message.

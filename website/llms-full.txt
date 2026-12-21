@@ -242,6 +242,7 @@ Press <kbd>⌘</kbd><kbd>/</kbd> in Diri for a short list. To do something witho
 | <kbd>⌘</kbd><kbd>Y</kbd> | Session history |
 | <kbd>⌘</kbd><kbd>1</kbd> to <kbd>⌘</kbd><kbd>8</kbd> | Open that row of the sidebar |
 | <kbd>⌘</kbd><kbd>9</kbd> | Open the last row |
+| <kbd>⌃</kbd><kbd>1</kbd> or <kbd>⌃</kbd><kbd>2</kbd> | Show the Pro or Perso profile |
 | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>[</kbd> or <kbd>]</kbd> | Previous or next session |
 | <kbd>⌥</kbd><kbd>⌘</kbd><kbd>↑</kbd> or <kbd>↓</kbd> | Part of a split above or below, or previous or next session |
 | <kbd>⌘</kbd><kbd>[</kbd> or <kbd>]</kbd> | Previous or next part of a split, or session |
@@ -575,6 +576,14 @@ The filter button beside **New** shows one project at a time.
 Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose **New folder** to start one, or **Move to** to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other. Drag a session up or down to put the folder in your own order.
 
 Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to rename it, give it a tint or remove it. A new folder opens with its name ready to type.
+
+## Profiles
+
+The sidebar shows one profile at a time, **Pro** or **Perso**, so work and personal sessions never share one long list. Sessions in the other profile keep running.
+
+Switch with the **Pro | Perso** control at the top of the sidebar, with <kbd>⌃</kbd><kbd>1</kbd> and <kbd>⌃</kbd><kbd>2</kbd>, or by swiping sideways with two fingers on the sidebar. Diri opens the last session you used in that profile.
+
+New sessions and folders go to the profile you are in. To move one, right-click it and choose **Move to Pro** or **Move to Perso**; a folder takes its sessions along. A dot on the control and a short notice in the corner tell you when a session in the other profile needs you. Search and <kbd>⌘</kbd><kbd>K</kbd> cover both profiles.
 
 ## Usage
 

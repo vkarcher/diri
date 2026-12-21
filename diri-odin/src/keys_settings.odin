@@ -37,6 +37,7 @@ KEYS_ROW_ORDER := [?]Key_Cmd{
 	.Pane_Split_Right, .Pane_Split_Down, .Pane_Previous, .Pane_Next, .Pane_Left, .Pane_Right, .Pane_Up, .Pane_Down,
 	.Session_Previous, .Session_Next,
 	.Session_1, .Session_2, .Session_3, .Session_4, .Session_5, .Session_6, .Session_7, .Session_8, .Session_9,
+	.Profile_1, .Profile_2,
 	.Sidebar_Toggle, .Sidebar_Flip, .Theme_Toggle, .Zoom_In, .Zoom_Out, .Zoom_Reset,
 	.Canvas_Out, .Canvas_In, .Canvas_All,
 	.Settings_Open, .Settings_Keyboard,
@@ -176,6 +177,7 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Canvas_All = "Show all sessions",
 		.Settings_Open = "Settings",
 		.Settings_Keyboard = "Keyboard shortcuts",
+		.Profile_1 = "Show the first profile", .Profile_2 = "Show the second profile",
 	},
 	.ES = {
 		.None = "",
@@ -215,6 +217,7 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Canvas_All = "Mostrar todas las sesiones",
 		.Settings_Open = "Ajustes",
 		.Settings_Keyboard = "Atajos de teclado",
+		.Profile_1 = "Mostrar el primer perfil", .Profile_2 = "Mostrar el segundo perfil",
 	},
 	.ZH = {
 		.None = "",
@@ -254,6 +257,7 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Canvas_All = "显示所有会话",
 		.Settings_Open = "设置",
 		.Settings_Keyboard = "键盘快捷键",
+		.Profile_1 = "显示第一个资料", .Profile_2 = "显示第二个资料",
 	},
 }
 

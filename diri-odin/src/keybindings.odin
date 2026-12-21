@@ -66,6 +66,8 @@ Key_Cmd :: enum u8 {
 	Canvas_All,
 	Settings_Open,
 	Settings_Keyboard,
+	Profile_1, // profiles.odin
+	Profile_2,
 }
 
 // Stable ids: what keybindings.json names. Never rename one; add a new id instead.
@@ -113,6 +115,8 @@ KEY_CMD_ID := [Key_Cmd]string {
 	.Canvas_All        = "canvas.showAll",
 	.Settings_Open     = "settings.open",
 	.Settings_Keyboard = "settings.keyboard",
+	.Profile_1         = "profile.goTo1",
+	.Profile_2         = "profile.goTo2",
 }
 
 // Whether this system has the command (Settings lists only these).
@@ -456,6 +460,8 @@ KEY_DEFAULTS := [?]Key_Default{
 	{.Canvas_All, "cmd+alt+0", MOD_SHIFT, "", false},
 	{.Settings_Open, "cmd+,", MOD_ANY, "", false},
 	{.Settings_Keyboard, "cmd+/", MOD_ANY, "", false},
+	{.Profile_1, "ctrl+1", 0, "", false},
+	{.Profile_2, "ctrl+2", 0, "", false},
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────

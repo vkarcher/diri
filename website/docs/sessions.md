@@ -76,6 +76,14 @@ Folders group sessions the way you choose, such as Work and Personal, whatever f
 
 Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to rename it, give it a tint or remove it. A new folder opens with its name ready to type.
 
+## Profiles
+
+The sidebar shows one profile at a time, **Pro** or **Perso**, so work and personal sessions never share one long list. Sessions in the other profile keep running.
+
+Switch with the **Pro | Perso** control at the top of the sidebar, with <kbd>⌃</kbd><kbd>1</kbd> and <kbd>⌃</kbd><kbd>2</kbd>, or by swiping sideways with two fingers on the sidebar. Diri opens the last session you used in that profile.
+
+New sessions and folders go to the profile you are in. To move one, right-click it and choose **Move to Pro** or **Move to Perso**; a folder takes its sessions along. A dot on the control and a short notice in the corner tell you when a session in the other profile needs you. Search and <kbd>⌘</kbd><kbd>K</kbd> cover both profiles.
+
 ## Usage
 
 The bottom of the sidebar shows what today's work would cost at API prices. This is an estimate, and it isn't what your plan charges. Click it for your Claude and Codex limits. Settings › Usage has the last 7 and 30 days.

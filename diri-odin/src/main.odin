@@ -285,6 +285,8 @@ Ctx_Action :: enum {
 	Rename_Section,     // project_sections.odin, session_rename.odin
 	Copy_Resume_Command, // term_resume.odin
 	Use_Account,        // ccp_account.odin: arg = the account
+	Section_To_Profile, // profiles.odin: arg = the profile
+	Session_To_Profile, // profiles.odin: arg = the profile
 }
 
 CTX_MENU_MAX :: 12
@@ -1459,6 +1461,7 @@ mark_agent_seen :: proc(app: ^App_State, idx: int) {
 
 select_agent :: proc(app: ^App_State, idx: int) {
 	if idx < 0 || idx >= app.agent_count do return
+	prof_note_select(app, idx) // profiles.odin: its profile comes along
 	thread_draft_leave(app, td_key_agent(app, idx)) // thread_drafts.odin
 	home_draft_leave(app)
 	prev_si, _ := find_split_for_agent(app, app.active_agent)
@@ -3112,6 +3115,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			n += 1
 		}
 		psec_session_ctx_items(app, idx, out, &n) // project_sections.odin: folders
+		if f, _ := psec_shown_folder(app, idx); f < 0 && n < CTX_MENU_MAX - 4 && len(agent_id(a)) > 0 do prof_ctx_items(app, .Session_To_Profile, out, &n) // profiles.odin
 		// Time-sorted folders have no manual order: Snooze / Settle take Move up / down's place.
 		sbg_ctx_items(app, idx, out, &n)
 		move_ctx_items(app, idx, out[:CTX_MENU_MAX - 2], &n) // machine_move.odin; Unsplit and Close always fit
@@ -3272,6 +3276,10 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 		if app.ctx_menu.target_kind == .Section do rename_start_folder(app, app.ctx_menu.target_idx)
 	case .Use_Account:
 		if app.ctx_menu.target_kind == .Account do ccp_use(app, arg)
+	case .Section_To_Profile:
+		if app.ctx_menu.target_kind == .Section do psec_set_profile(app, app.ctx_menu.target_idx, arg)
+	case .Session_To_Profile:
+		if app.ctx_menu.target_kind == .Agent do prof_move_session(app, app.ctx_menu.target_idx, arg)
 	case .Copy_Resume_Command:
 		if app.ctx_menu.target_kind == .Agent {
 			if cmd := term_resume_command(app, app.ctx_menu.target_idx); len(cmd) > 0 do diri_os_clipboard_set(raw_data(cmd), i32(len(cmd)))
@@ -3617,6 +3625,7 @@ apply_settings_select :: proc(app: ^App_State, kind: Settings_Select_Kind, idx: 
 }
 
 Sidebar_Item_Kind :: enum {
+	Profiles, // profiles.odin: the Pro | Perso switch
 	Search,
 	New_Chat,
 	Agent,
@@ -3684,6 +3693,12 @@ compute_sidebar_geom_in_box :: proc(app: ^App_State, content_x, top_y, full_w, b
 	row_h := sm.row_h
 	row_step := row_h + 2.0
 
+	if prof_enabled() { // profiles.odin
+		sg.rows[sg.row_count] = Sidebar_Hit_Row{.Profiles, -1, -1, Rect{inner_x, y, inner_w, row_h}}
+		sg.row_count += 1
+		y += row_step + 4.0
+	}
+
 	sg.rows[sg.row_count] = Sidebar_Hit_Row{.Search, -1, -1, Rect{inner_x, y, inner_w, row_h}}
 	sg.row_count += 1
 	y += row_step
@@ -3693,7 +3708,7 @@ compute_sidebar_geom_in_box :: proc(app: ^App_State, content_x, top_y, full_w, b
 	y += row_step + 10.0
 
 	// Scope row, pinned rows, project folders and the Snoozed / Settled / Archived shelves (sidebar_g.odin)
-	y = sbg_layout(app, &sg, inner_x, inner_w, y, top_y, row_h, row_step)
+	y = sbg_layout(app, &sg, inner_x + prof_swipe_offset(), inner_w, y, top_y, row_h, row_step) // profiles.odin: a swipe moves the list
 
 	sg.content_h = (y + app.sidebar_scroll.offset) - top_y
 	return sg
@@ -3910,6 +3925,9 @@ draw_sidebar_contents :: proc(
 			txt_x := row.r.x + 32.0
 			txt_max := max(0, (row.r.x + row.r.w - 12.0) - txt_x)
 			switch row.kind {
+			case .Profiles:
+				if row.r.y + row.r.h < vp_top || row.r.y > vp_bot do continue
+				prof_draw_switch(dl, app, row.r, th, sm, mx, my, blocked || is_floating)
 			case .Search:
 				if row.r.y + row.r.h < vp_top || row.r.y > vp_bot do continue
 				draw_search_icon(dl, icon_cx, mid_y, th.text_muted)
@@ -5169,7 +5187,8 @@ app_frame :: proc "c" (
 
 		case .Scroll:
 			// sidebar_swipe.odin: a sideways trackpad swipe on a session row marks it unread or settles it
-			if sb_swipe_event(&g_app, &sg, ev, sb_interactive && g_app.beh.overlay_count == 0) do continue
+			if prof_swipe_event(&g_app, &sg, ev, sb_interactive && g_app.beh.overlay_count == 0) do continue // profiles.odin: takes the sidebar's sideways swipes
+			if !prof_enabled() && sb_swipe_event(&g_app, &sg, ev, sb_interactive && g_app.beh.overlay_count == 0) do continue
 			if top, has_top := behavior_top_overlay(&g_app.beh); has_top && top.id == ID_RECORDING_MODAL {
 				cua_rec_modal_scroll(ev.dy)
 				continue
@@ -5476,6 +5495,9 @@ app_frame :: proc "c" (
 				} else {
 					sbc_close_key(&g_app, &sg) // sidebar_close.odin
 				}
+				continue
+			case .Profile_1, .Profile_2:
+				prof_switch(&g_app, int(kc) - int(Key_Cmd.Profile_1)) // profiles.odin
 				continue
 			case .Session_1 ..= .Session_9:
 				for g_app.beh.overlay_count > 0 {
@@ -6140,6 +6162,7 @@ app_frame :: proc "c" (
 
 			if update_note_mouse_down(&g_app, sb_interactive, ev.x, ev.y) do continue // update_ready.odin
 			if feature_tips_mouse_down(&g_app, ev.x, ev.y) do continue // feature_tips.odin
+			if prof_notice_mouse_down(&g_app, ev.x, ev.y) do continue // profiles.odin
 
 			// 2. Sidebar drag-resize seam check first when pinned open!
 			if g_app.sidebar_open && rect_contains(lay.resize_seam_r, ev.x, ev.y) {
@@ -6257,6 +6280,8 @@ app_frame :: proc "c" (
 								}
 							case .New_Chat:
 								start_new_chat_home(&g_app)
+							case .Profiles:
+								prof_switch(&g_app, prof_switch_hit(row.r, ev.x)) // profiles.odin
 							case .Agent:
 								if rename_double_click(&g_app, row.agent_idx, ev, row.r.x + 32 + (sg.sbg.meta[ri].depth > 0 ? 17 + f32(sg.sbg.meta[ri].depth - 1) * 14 : 0), row.r.x + row.r.w - 60, rename_pt(&g_app)) {
 									// session_rename.odin
@@ -6772,6 +6797,7 @@ app_frame :: proc "c" (
 		anim |= spring_step(&g_app.agents[ai].y_off_sp, dt, 0.15)
 	}
 	anim |= sb_swipe_tick(&g_app, dt) // sidebar_swipe.odin: a released row springs home
+	anim |= prof_swipe_tick(dt) // profiles.odin: the list follows a profile swipe
 	fw_anim := spring_step(&g_app.full_width_sp, dt, 0.16)
 	anim |= fw_anim
 	anim |= spring_step(&g_app.split_vis.morph_sp, dt, 0.15)
@@ -6960,7 +6986,7 @@ app_frame :: proc "c" (
 				if active_sg.rows[ri].kind == .Split {
 					hov_split = active_sg.rows[ri].split_idx
 					hov_split_r = active_sg.rows[ri].r
-				} else if !(active_sg.rows[ri].kind == .Agent && ad_dissolving(active_sg.rows[ri].agent_idx)) { // archive_dissolve.odin
+				} else if active_sg.rows[ri].kind != .Profiles && !(active_sg.rows[ri].kind == .Agent && ad_dissolving(active_sg.rows[ri].agent_idx)) { // archive_dissolve.odin; the profile switch hovers its parts itself
 					sb_hit_r = active_sg.rows[ri].r
 					sb_hit = true
 				}
@@ -7164,6 +7190,7 @@ app_frame :: proc "c" (
 	if !blocked && cursor == .Arrow && zoom_hovering_thumb(mx, my) do cursor = .Pointer // attachment_zoom.odin
 	if !blocked && cursor == .Arrow && update_note_back_hover(mx, my) do cursor = .Pointer // update_ready.odin: "Updated" opens What's New
 	if !blocked && cursor == .Arrow && feature_tips_hover_pointer(mx, my) do cursor = .Pointer // feature_tips.odin
+	if !blocked && cursor == .Arrow && prof_notice_hover_pointer(mx, my) do cursor = .Pointer // profiles.odin
 	if !blocked && active_is_browser && rect_contains(term_vp, mx, my) {
 		if bt := app_browser_for_agent(&g_app, g_app.active_agent); bt != nil {
 			if bc := browser_toolbar_cursor(g_app.browser_tb_geom, bt, mx, my); bc != .Arrow {
@@ -7992,6 +8019,7 @@ app_frame :: proc "c" (
 	ft_can_show := !blocked && !canvas_on && !sched_page_active(&g_app) && !update_note_up() && g_un.phase == .None && vis_browser_n == 0 && !g_app.onboarding.active && !g_ss.on && !chat_find_is_open()
 	anim |= feature_tips_frame(&g_app, sheet, hdr_h, comp_r, mx, my, ft_can_show, dt) // feature_tips.odin
 	feature_tips_draw(&dl, &g_app, &th, mx, my, !ft_can_show) // feature_tips.odin
+	anim |= prof_notice_frame(&dl, &g_app, &th, sheet, mx, my, blocked, dt) // profiles.odin: the other profile needs you
 	anim |= home_send_draw(&dl, &th, dt) // home_send.odin: the prompt carried into its conversation
 	anim |= drop_frame(&dl, &g_app, &th, sheet, hdr_h, comp_r, active_si, dt) // drop_overlay.odin
 
@@ -9227,6 +9255,7 @@ main :: proc() {
 	feature_tips_init() // feature_tips.odin: load used/dismissed tips
 	project_collapse_load() // project_collapse.odin: which projects are collapsed
 	psec_load()             // project_sections.odin: the sidebar's sections
+	prof_load()             // profiles.odin: Pro and Perso
 	diri1_rest_seed_window() // diri1_import_rest.odin: Diri 1.0's window frame, once, before the window opens
 	defer destroy_all_terminals(&g_app)
 	defer destroy_all_browsers(&g_app)

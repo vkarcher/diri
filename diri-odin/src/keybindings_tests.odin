@@ -33,6 +33,12 @@ old_shortcut :: proc(ev: Event, dialog: bool) -> (cmd: Key_Cmd, early: bool) {
 		case .Down:  return .Pane_Down, true
 		}
 	}
+	if m == MOD_CTRL { // profiles.odin, added after the table: ⌃1 / ⌃2 show a profile
+		#partial switch ev.key {
+		case .Num_1: return .Profile_1, false
+		case .Num_2: return .Profile_2, false
+		}
+	}
 	if !cmd_held do return .None, false
 	if m & MOD_ALT != 0 && m & MOD_CTRL == 0 { // canvas.odin, added after the table: ⌥ moved off text zoom
 		#partial switch ev.key {
