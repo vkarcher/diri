@@ -53,7 +53,7 @@ Home_Drafts :: struct {
 
 // ── Lookup ──────────────────────────────────────────────────────────────────
 
-// A project's folder without its trailing slash: the key drafts, sections and collapse state use.
+// A project's folder without its trailing slash: the key drafts and sidebar folders use.
 hd_group_path :: proc(app: ^App_State, g: int) -> string {
 	if g < 0 || g >= app.group_count || app.groups[g].path_len <= 0 do return ""
 	return strings.trim_right(string(app.groups[g].path_buf[:app.groups[g].path_len]), "/")

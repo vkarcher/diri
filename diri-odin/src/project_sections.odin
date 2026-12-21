@@ -192,13 +192,7 @@ psec_move :: proc(app: ^App_State, grp, si: int) {
 	key := hd_group_path(app, grp)
 	if len(key) == 0 || si >= len(g_psec) do return
 	context.allocator = runtime.heap_allocator()
-	for &s in g_psec {
-		for p, k in s.paths do if p == key {
-			delete(p)
-			ordered_remove(&s.paths, k)
-			break
-		}
-	}
+	for &s in g_psec do psec_drop(&s.paths, key)
 	if si >= 0 do append(&g_psec[si].paths, strings.clone(key))
 	psec_prune(app)
 }
@@ -208,15 +202,17 @@ psec_move_session :: proc(app: ^App_State, idx, si: int) {
 	if idx < 0 || idx >= app.agent_count || si >= len(g_psec) do return
 	id := agent_id(&app.agents[idx])
 	context.allocator = runtime.heap_allocator()
-	for &s in g_psec {
-		for p, k in s.sessions do if p == id {
-			delete(p)
-			ordered_remove(&s.sessions, k)
-			break
-		}
-	}
+	for &s in g_psec do psec_drop(&s.sessions, id)
 	if shown, _ := psec_shown_folder(app, idx); si >= 0 && si != shown && len(id) > 0 do append(&g_psec[si].sessions, strings.clone(id))
 	psec_prune(app)
+}
+
+@(private = "file")
+psec_drop :: proc(list: ^[dynamic]string, key: string) {
+	if k, ok := slice.linear_search(list[:], key); ok {
+		delete(list[k])
+		ordered_remove(list, k)
+	}
 }
 
 // Drops folders left with nothing (no header would list them), then saves.
@@ -226,6 +222,16 @@ psec_prune :: proc(app: ^App_State) {
 		psec_free(&g_psec[i])
 		ordered_remove(&g_psec, i)
 	}
+	psec_changed(app)
+}
+
+// Renames folder `si`; an empty name keeps the old one.
+psec_rename :: proc(app: ^App_State, si: int, name: string) {
+	t := strings.trim_space(name)
+	if si < 0 || si >= len(g_psec) || len(t) == 0 do return
+	context.allocator = runtime.heap_allocator()
+	delete(g_psec[si].name)
+	g_psec[si].name = strings.clone(clip_utf8(t, PSEC_NAME_MAX))
 	psec_changed(app)
 }
 
@@ -243,10 +249,11 @@ psec_neighbor :: proc(app: ^App_State, grp, dir: int) -> int {
 }
 
 // A new folder holding project `grp` (or only session `idx` when given), named after the disk
-// folder the project sits in ("Work" for ~/Work/site). Rename it in sections.json.
+// folder the project sits in ("Work" for ~/Work/site), with its name open for editing.
 psec_new :: proc(app: ^App_State, grp: int, idx := -1) {
 	key := hd_group_path(app, grp)
 	if len(key) == 0 || len(g_psec) >= PSEC_MAX do return
+	n0 := len(g_psec)
 	name := filepath.base(filepath.dir(key))
 	if len(name) == 0 || name == "/" || name == "." do name = filepath.base(key)
 	context.allocator = runtime.heap_allocator()
@@ -256,20 +263,16 @@ psec_new :: proc(app: ^App_State, grp: int, idx := -1) {
 	} else {
 		psec_move(app, grp, len(g_psec) - 1)
 	}
+	if len(g_psec) == n0 + 1 do rename_start_folder(app, n0) // still there: the session or project moved in
 }
 
 // Session row menu: the other folders to move it to, or a new one.
 psec_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	// Room kept for what follows: Snooze, Settle, a move to another Mac, Unsplit, Close.
 	ROOM :: CTX_MENU_MAX - 5
-	if len(g_psec) == 0 || app.sbg.section[idx] != .Active || len(agent_id(&app.agents[idx])) == 0 do return // the first folder starts from a project's menu
+	if app.sbg.section[idx] != .Active || len(agent_id(&app.agents[idx])) == 0 do return
 	cur, own := psec_shown_folder(app, idx)
-	for si in 0 ..< len(g_psec) {
-		if si == cur do continue
-		if n^ >= ROOM - 1 do break // shortcut: folders past the menu's room are left out; upgrade to a submenu when people keep more than four
-		out[n^] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], g_psec[si].name), false, si}
-		n^ += 1
-	}
+	psec_move_to_items(app, cur, ROOM - 1, out, n)
 	grp := app.agents[idx].group
 	if n^ >= ROOM do return
 	if own {
@@ -285,8 +288,31 @@ psec_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ct
 	}
 }
 
-// Folder header menu: tints, then remove.
+// Project header menu: the folders to move it into, or a new one. A project in a folder has no
+// header (its sessions are listed in the folder), so it is never in one here.
+psec_group_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	psec_move_to_items(app, -1, CTX_MENU_MAX - 2, out, n)
+	if len(g_psec) < PSEC_MAX && n^ < CTX_MENU_MAX - 1 {
+		out[n^] = Ctx_Menu_Item{.New_Section, PSEC_STRINGS[app.locale][.New_Section], false, 0}
+		n^ += 1
+	}
+}
+
+// "Move to <folder>" for each folder but `skip`, while the menu has fewer than `limit` items.
+@(private = "file")
+psec_move_to_items :: proc(app: ^App_State, skip, limit: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	for si in 0 ..< len(g_psec) {
+		if si == skip do continue
+		if n^ >= limit do break // shortcut: folders past the menu's room are left out; upgrade to a submenu when people keep more than four
+		out[n^] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], g_psec[si].name), false, si}
+		n^ += 1
+	}
+}
+
+// Folder header menu: rename, tints, then remove.
 psec_folder_ctx_items :: proc(app: ^App_State, si: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	out[n^] = Ctx_Menu_Item{.Rename_Section, tr(app.locale, .Ctx_Rename), false, 0}
+	n^ += 1
 	for t in 0 ..< len(PSEC_TINTS) {
 		if t == g_psec[si].tint || n^ >= CTX_MENU_MAX - 1 do continue
 		out[n^] = Ctx_Menu_Item{.Set_Section_Tint, t == 0 ? PSEC_STRINGS[app.locale][.No_Tint] : fmt.tprintf(PSEC_STRINGS[app.locale][.Tint], PSEC_TINT_NAMES[app.locale][t]), false, t}
@@ -302,7 +328,7 @@ psec_toggle :: proc(app: ^App_State, si: int) {
 	psec_changed(app)
 }
 
-// Removes section `si`; its projects go back to the list below the sections.
+// Removes folder `si`; its projects and sessions go back below the folders.
 psec_remove :: proc(app: ^App_State, si: int) {
 	if si < 0 || si >= len(g_psec) do return
 	psec_free(&g_psec[si])

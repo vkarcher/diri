@@ -43,6 +43,8 @@ Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> to bring back the last one, and a
 
 - <kbd>⌘</kbd><kbd>K</kbd> searches sessions, messages and commands. It also finds conversations you had in Claude Code or Codex outside Diri.
 - <kbd>⌘</kbd><kbd>Y</kbd> opens **Session history**, with every past session by date. <kbd>Return</kbd> opens one the way you last used it, as a chat or a terminal. <kbd>⌥</kbd><kbd>Return</kbd> opens it the other way.
+- In a terminal where you ran Claude Code, right-click the session and choose **Copy resume command**. It copies `claude --resume <id>` for the last conversation Claude printed a resume line for.
+- Paste a conversation id in <kbd>⌘</kbd><kbd>K</kbd> and choose **Resume conversation**. Diri opens a terminal in the folder the conversation ran in and types `claude --resume <id>` for you.
 
 ## Several at once
 
@@ -72,7 +74,7 @@ The filter button beside **New** shows one project at a time.
 
 Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose **New folder** to start one, or **Move to** to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other.
 
-Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to give it a tint or remove it. To rename a folder, edit `~/.diri-odin/sections.json` while Diri is closed.
+Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to rename it, give it a tint or remove it. A new folder opens with its name ready to type.
 
 ## Usage
 

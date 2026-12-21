@@ -441,14 +441,15 @@ g_un_force_reduce: bool // headless renders
 
 // ── Sidebar ──────────────────────────────────────────────────────────────────
 
-// Takes the entry's room from the right of the usage summary, next to the gear, and the open
+// Takes the entry's room from the right of the usage summary, next to the gear (or the Claude
+// account left of it), and the open
 // note's height from the bottom of the session list (compute_sidebar_geom_in_box).
 update_note_layout :: proc(sg: ^Sidebar_Geom, loc: Locale) {
 	sg.update_r = {}
 	n := &g_un
 	if n.vis.value <= 0 && n.phase == .None do return
 	w := measure_text(tr(loc, .Update_Ready), UN_PT, .Regular) + 20
-	x1 := sg.settings_r.x - 4
+	x1 := (sg.account_r.w > 0 ? sg.account_r.x : sg.settings_r.x) - 4
 	sg.update_r = Rect{x1 - w, sg.usage_r.y, w, sg.usage_r.h}
 	taken := (1 - clamp(n.grow.value, 0, 1)) * clamp(n.vis.value, 0, 1)
 	n.usage_w, n.usage_taken, n.entry_w = sg.usage_r.w, taken, w

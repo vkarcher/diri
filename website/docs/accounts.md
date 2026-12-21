@@ -20,6 +20,8 @@ Click **Use** next to an account. Every chat with that agent uses it from its ne
 
 To take an account off the list, move the pointer over it and click **Remove**.
 
+If you switch Claude Code profiles with `ccp`, the active profile shows at the bottom of the sidebar, next to the gear. Click it to choose another: Diri runs `ccp use` for you, so every terminal where you start `claude` uses it too.
+
 | The row says | What it means |
 | --- | --- |
 | In use | New messages go through this account. |

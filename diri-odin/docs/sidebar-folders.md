@@ -11,6 +11,10 @@ alternatives; do not reopen without a new reason.
 | Theme | Built-in Neutral. | Other presets and custom seeds |
 | Agents | An agent is a card: name, face (picture or initials on a muted colour), role, launch command, folder. Faces show as a team row at the top of the sidebar and on each tab. | Face on tabs only; team row only |
 | Sessions | Plain terminal tabs; Claude is started by hand. No automatic conversation resume: several Claude accounts change the ids (2026-12-19). The agent cards above are on hold with it. | Resuming a conversation by id |
+| Folder names | Renamed in place: right-click › Rename, and a new folder opens with its name selected (2026-12-19). The header shows the folder's name, never the project's `owner/repo`. | Renaming the project row; editing sections.json by hand |
+| Resume id | A terminal session's menu offers **Copy resume command**: `claude --resume <id>`, with the id of the last `claude … --resume <id>` line the terminal shows (the line's other options are dropped: any program can print one). Victor pastes it after choosing the account with ccp; Diri never runs it (2026-12-19). | Remembering the id in Diri's state |
+| Claude account | One account for all of Diri: ccp's active profile, shown left of the gear in the sidebar footer. Choosing another runs `ccp use <name>`, so Victor's terminals follow; `ccp map` is ignored, as his `claude` shell function does (2026-12-19). | One account per folder or per session; Diri's own account list |
+| Resume by id | ⌘K with a conversation id offers **Resume conversation**: a terminal tab in the folder the conversation was filed under, with `claude --resume <id>` typed into its shell, so the active account runs it (2026-12-19). | Diri launching Claude itself |
 | OpenBot | Not now: it speaks neither ACP nor MCP. A browser tab to its web UI remains possible. | Custom ACP bridge |
 
 References consulted (mobbin and refero): Linear collapsible teams and agent

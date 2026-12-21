@@ -1239,42 +1239,24 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 	// Folders (project_sections.odin) first. A folder lists its sessions flat, like a terminal's tab
 	// group: no project rows, and a child row (a session an agent opened) as one more tab.
 	s0, sl := int(c.sec_start[.Active]), int(c.sec_len[.Active])
-	fold_of: [MAX_AGENTS]i8 // per Active item: its folder, -1 = none
-	fold_own: [MAX_AGENTS]bool
-	{
-		parent_f := -1
-		for k in s0 ..< s0 + sl {
-			f, own := psec_of_agent(app, int(c.items[k].idx))
-			if c.items[k].depth == 0 do parent_f = f
-			else if !own do f = parent_f // a child rides in its parent's folder unless placed by hand
-			fold_of[k - s0], fold_own[k - s0] = i8(f), own
-		}
+	fold_of: [MAX_AGENTS]i8 = --- // per Active item: its folder, -1 = none
+	for k in s0 ..< s0 + sl {
+		f, _ := psec_shown_folder(app, int(c.items[k].idx))
+		fold_of[k - s0] = i8(f)
 	}
+	rows: [MAX_AGENTS]Sbg_Key = --- // a folder's items: .idx is the item, not the session
 	prev_folder := false
 	for si in 0 ..< len(g_psec) {
-		rows: [MAX_AGENTS]i32
 		rn := 0
 		for k in s0 ..< s0 + sl do if int(fold_of[k - s0]) == si {
-			rows[rn] = i32(k)
+			// Placed by hand first, in the order placed; then by your latest message.
+			idx := int(c.items[k].idx)
+			placed := g_psec[si].sessions[:]
+			p, found := slice.linear_search(placed, agent_id(&app.agents[idx]))
+			rows[rn] = found ? Sbg_Key{i64(p), 0, i32(k)} : Sbg_Key{i64(len(placed)), -c.sort_key[idx], i32(k)}
 			rn += 1
 		}
-		// Placed by hand first, in the order placed; then by your latest message.
-		rank :: proc(app: ^App_State, si, k: int) -> (int, i64) {
-			idx := int(app.sbg.items[k].idx)
-			for id, p in g_psec[si].sessions do if id == agent_id(&app.agents[idx]) do return p, 0
-			return len(g_psec[si].sessions), -app.sbg.sort_key[idx]
-		}
-		for a in 1 ..< rn { // insertion sort: a folder holds a handful of tabs
-			for b := a; b > 0; b -= 1 {
-				pa, ka := rank(app, si, int(rows[b]))
-				pb, kb := rank(app, si, int(rows[b - 1]))
-				if pa < pb || (pa == pb && ka < kb) {
-					rows[b], rows[b - 1] = rows[b - 1], rows[b]
-				} else {
-					break
-				}
-			}
-		}
+		slice.sort_by(rows[:rn], sbg_key_less)
 		y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
 		prev_folder = true
 		top := y
@@ -1282,7 +1264,6 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		y += SBG_SHELF_H + 2
 		folded := g_psec[si].collapsed
 		for grp in 0 ..< sg.group_count do if psec_of_group(app, grp) == si {
-			sg.group_lbl_y[grp], sg.group_end_y[grp] = top, top
 			if !folded || home_draft_shows_folder(app, grp) do y = home_draft_emit_row(app, sg, grp, false, inner_x, inner_w, y, row_h, row_step)
 		}
 		if c.scope != 0 && rn == 0 && !home_draft_shows_folder(app, c.scope - 1) {
@@ -1291,7 +1272,7 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 			continue
 		}
 		for r in 0 ..< rn {
-			it := c.items[rows[r]]
+			it := c.items[rows[r].idx]
 			idx := int(it.idx)
 			if folded && c.scope == 0 && !sbg_row_open(app, idx) {
 				g.psec_n[si] += 1
@@ -1633,6 +1614,10 @@ sbg_draw_chrome :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: 
 		if b := g.psec_bg[si]; g_psec[si].tint > 0 && b.y < vp_bot && b.y + b.h > vp_top do draw_rect(dl, b, psec_tint_color(g_psec[si].tint, th.dark ? 0.10 : 0.14), 10.0)
 		r := g.psec_r[si]
 		if !visible(r, vp_top, vp_bot) do continue
+		if g_rename.on && g_rename.folder == si + 1 { // session_rename.odin: the name being edited
+			rename_draw(dl, app, r, r.x + 12, th)
+			continue
+		}
 		h := hov_ok && rect_contains(r, mx, my)
 		if h do draw_rect(dl, r, th.hover_fill, 8.0)
 		col := h ? th.text_secondary : th.text_muted
@@ -1689,7 +1674,7 @@ sbg_draw_chrome :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: 
 	}
 }
 
-// The open session or a pane on screen: listed even inside a folded folder or section.
+// The open session or a pane on screen: listed even inside a folded project or folder.
 sbg_row_open :: proc(app: ^App_State, idx: int) -> bool {return idx == app.active_agent || is_agent_visible(app, idx)}
 
 sbg_dot_color :: proc(d: Sbg_Dot, th: ^Theme) -> Color {

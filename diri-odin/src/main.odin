@@ -244,6 +244,7 @@ Ctx_Target_Kind :: enum {
 	Island,  // canvas_menu.odin: a project's island on the canvas; target_idx = its group (-1: no project)
 	Split,   // toolbar's split button (toolbar.odin); target_idx = the split
 	Section, // project_sections.odin: a section header; target_idx = the section
+	Account, // ccp_account.odin: the Claude account in the sidebar footer
 }
 
 Ctx_Action :: enum {
@@ -280,6 +281,9 @@ Ctx_Action :: enum {
 	New_Section,        // project_sections.odin
 	Remove_Section,     // project_sections.odin
 	Set_Section_Tint,   // project_sections.odin: arg = index in PSEC_TINTS
+	Rename_Section,     // project_sections.odin, session_rename.odin
+	Copy_Resume_Command, // term_resume.odin
+	Use_Account,        // ccp_account.odin: arg = the account
 }
 
 CTX_MENU_MAX :: 12
@@ -351,6 +355,7 @@ Cmd_Item_Kind :: enum {
 	Open_Closed_Note, // a closed note (notes_closed.odin), search_idx = its index
 	Schedule,         // schedules_ui.odin
 	Restart_Update,   // update_ready.odin
+	Resume_Conversation, // ccp_account.odin
 	Whats_New,        // whats_new.odin
 	Check_Updates,    // opens Settings > About and checks, like the app menu's item (update_row.odin)
 	Rename_Session,   // session_rename.odin
@@ -3090,10 +3095,14 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Rename_Session, tr(app.locale, .Ctx_Rename), false, 0}
 			n += 1
 		}
+		if len(term_resume_command(app, idx)) > 0 { // term_resume.odin
+			out[n] = Ctx_Menu_Item{.Copy_Resume_Command, TERM_RESUME_LABEL[app.locale], false, 0}
+			n += 1
+		}
 		psec_session_ctx_items(app, idx, out, &n) // project_sections.odin: folders
 		// Time-sorted folders have no manual order: Snooze / Settle take Move up / down's place.
 		sbg_ctx_items(app, idx, out, &n)
-		move_ctx_items(app, idx, out[:], &n) // machine_move.odin
+		move_ctx_items(app, idx, out[:CTX_MENU_MAX - 2], &n) // machine_move.odin; Unsplit and Close always fit
 		if si, _ := find_split_for_agent(app, idx); si >= 0 {
 			out[n] = Ctx_Menu_Item{.Unsplit_Pane, tr(app.locale, .Ctx_Unsplit_Pane), false, 0}
 			n += 1
@@ -3130,22 +3139,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Sort_By_Latest, SBO_RESET_LABEL[app.locale], false, 0}
 			n += 1
 		}
-		// Sections (project_sections.odin): the others to move to, then out of this one or a new one.
-		cur := psec_of_group(app, gidx)
-		ps := &PSEC_STRINGS[app.locale]
-		for si in 0 ..< len(g_psec) {
-			if si == cur do continue
-			if n >= CTX_MENU_MAX - 2 do break // shortcut: sections past the menu's room are left out; upgrade to a submenu when people keep more than four
-			out[n] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], g_psec[si].name), false, si}
-			n += 1
-		}
-		if cur >= 0 {
-			out[n] = Ctx_Menu_Item{.Move_To_Section, ps[.Out_Of_Section], false, -1}
-			n += 1
-		} else if len(g_psec) < PSEC_MAX && n < CTX_MENU_MAX - 1 {
-			out[n] = Ctx_Menu_Item{.New_Section, ps[.New_Section], false, 0}
-			n += 1
-		}
+		psec_group_ctx_items(app, out, &n) // project_sections.odin: folders
 		if app.group_count > 1 && n < CTX_MENU_MAX {
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
 			n += 1
@@ -3153,6 +3147,8 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 	case .Section:
 		if app.ctx_menu.target_idx < 0 || app.ctx_menu.target_idx >= len(g_psec) do return 0
 		psec_folder_ctx_items(app, app.ctx_menu.target_idx, out, &n)
+	case .Account:
+		ccp_ctx_items(app, out, &n)
 	}
 	return n
 }
@@ -3260,6 +3256,14 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 		if app.ctx_menu.target_kind == .Section do psec_set_tint(app, app.ctx_menu.target_idx, arg)
 	case .Remove_Section:
 		if app.ctx_menu.target_kind == .Section do psec_remove(app, app.ctx_menu.target_idx)
+	case .Rename_Section:
+		if app.ctx_menu.target_kind == .Section do rename_start_folder(app, app.ctx_menu.target_idx)
+	case .Use_Account:
+		if app.ctx_menu.target_kind == .Account do ccp_use(app, arg)
+	case .Copy_Resume_Command:
+		if app.ctx_menu.target_kind == .Agent {
+			if cmd := term_resume_command(app, app.ctx_menu.target_idx); len(cmd) > 0 do diri_os_clipboard_set(raw_data(cmd), i32(len(cmd)))
+		}
 	}
 	app.ctx_menu.target_kind = .None
 }
@@ -3307,6 +3311,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	n = sched_cmd_append(app, query, out, n)
 	n = prompt_stash_cmd_append(app, query, out, n) // prompt_stash.odin
 	n = canvas_cmd_append(app, query, out, n) // canvas_menu.odin
+	n = ccp_resume_cmd_append(app, query, out, n) // ccp_account.odin
 	if lbl := tr(app.locale, .Update_Restart); update_staged() && contains_ci(lbl, query) && n < len(out) {
 		out[n] = Cmd_Entry{kind = .Restart_Update, agent_idx = -1, label = lbl}
 		n += 1
@@ -3360,6 +3365,8 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 
 execute_command :: proc(app: ^App_State, entry: Cmd_Entry, dlg_r, settings_r: Rect, open_in_split: bool = false) {
 	switch entry.kind {
+	case .Resume_Conversation:
+		ccp_resume_open(app) // ccp_account.odin
 	case .Rename_Session:
 		_ = rename_start(app, app.active_agent)
 	case .New_Chat:
@@ -3631,6 +3638,7 @@ Sidebar_Geom :: struct {
 	content_h:    f32,
 	sbg:          Sbg_Geom, // sidebar_g.odin
 	update_r:     Rect, // update_ready.odin: "Update ready", only once one is staged
+	account_r:    Rect, // ccp_account.odin: the Claude account, left of the gear
 }
 
 // Reusable geometry for BOTH pinned sidebar AND floating peek-on-hover sidebar!
@@ -3650,6 +3658,12 @@ compute_sidebar_geom_in_box :: proc(app: ^App_State, content_x, top_y, full_w, b
 	fy := sg.footer_r.y + (footer_h - btn_sz) * 0.5
 	sg.settings_r = Rect{inner_x + inner_w - btn_sz, fy, btn_sz, btn_sz}
 	sg.usage_r = Rect{inner_x, fy, max(60.0, sg.settings_r.x - inner_x - 8.0), btn_sz}
+	ccp_refresh(app) // ccp_account.odin
+	if g_ccp.count > 0 && g_ccp.active_len > 0 {
+		aw := min(measure_text(ccp_active(), sm.cap_pt, .Regular) + 16.0, (sg.settings_r.x - inner_x) * 0.4)
+		sg.account_r = Rect{sg.settings_r.x - 4.0 - aw, fy, aw, btn_sz}
+		sg.usage_r.w = max(0, min(sg.usage_r.w, sg.account_r.x - 4.0 - sg.usage_r.x))
+	}
 	update_note_layout(&sg, app.locale) // update_ready.odin
 
 	sg.list_vp_r = Rect{clip_r.x, top_y, clip_r.w, max(0, sg.footer_r.y - top_y - 4.0 - update_note_list_inset())}
@@ -3804,8 +3818,9 @@ sidebar_drag_update_position :: proc(
 			sg^ = app.sidebar_open ? compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r) : compute_sidebar_geom_in_box(app, peek_r.x, peek_r.y + 12, peek_r.w, peek_r.y, peek_r.h, peek_r)
 		}
 	} else if app.sb_drag.kind == .Group && sg.group_count > 0 && len(g_psec) > 0 {
-		// shortcut: with sections the folders aren't drawn in index order, so dragging only lifts the
-		// folder; Move up/down reorders within a section. Upgrade: swap by psec_group_order.
+		// shortcut: with folders, dragging a project only lifts it (Move up/down still reorders); the swap
+		// below was never tried against the zero-height spans of projects in folders. Upgrade: drop this
+		// branch once a hand test shows that swap behaves.
 		app.sb_drag.cur_y = rubber_band_axis(raw_y, sg.group_lbl_y[app.sb_drag.src_idx], sg.group_lbl_y[app.sb_drag.src_idx], 0.22)
 	} else if app.sb_drag.kind == .Group && sg.group_count > 0 {
 		min_y := sg.group_lbl_y[0]
@@ -3960,6 +3975,12 @@ draw_sidebar_contents :: proc(
 		draw_text_ellipsized(dl, val_lbl, vx, sg.usage_r, vmax, sm.cap_pt, usage_val_c, .Mono)
 	}
 
+	acc_hov := !blocked && sg.account_r.w > 0 && rect_contains(sg.account_r, mx, my)
+	if sg.account_r.w > 0 { // ccp_account.odin
+		if acc_hov do draw_rect(dl, sg.account_r, th.hover_fill, 10.0)
+		acol := g_ccp.err_len > 0 ? th.status_waiting : (acc_hov ? th.text : th.text_secondary)
+		draw_text_ellipsized(dl, ccp_busy(app) ? "…" : ccp_active(), sg.account_r.x + 8.0, sg.account_r, sg.account_r.w - 16.0, sm.cap_pt, acol, .Regular)
+	}
 	set_hov := !blocked && rect_contains(sg.settings_r, mx, my)
 	if set_hov do draw_rect(dl, sg.settings_r, th.hover_fill, 14.0)
 	draw_gear_icon(dl, sg.settings_r.x + 14, sg.settings_r.y + 14, set_hov ? th.text : th.text_muted)
@@ -3967,6 +3988,7 @@ draw_sidebar_contents :: proc(
 	tip_clear := !update_note_up() // a tooltip here would cover the note's buttons
 	tip_hov(u_hov && !u_open && tip_clear, sg.usage_r, tr(app.locale, .Tip_Usage))
 	tip_hov(set_hov && tip_clear, sg.settings_r, tr(app.locale, .Tip_Settings), keys_symbols(.Settings_Open))
+	tip_hov(acc_hov && tip_clear, sg.account_r, g_ccp.err_len > 0 ? ccp_error() : CCP_TIP[app.locale])
 	return fast_anim, ambient_anim
 }
 
@@ -6125,6 +6147,21 @@ app_frame :: proc "c" (
 					trap_focus = true,
 				}) {
 					trigger_overlay_entrance(&g_app)
+				}
+				continue
+			}
+			if sb_interactive && sg.account_r.w > 0 && rect_contains(sg.account_r, ev.x, ev.y) { // ccp_account.odin
+				g_app.ctx_menu = Ctx_Menu_State{target_kind = .Account, pos_x = sg.account_r.x, pos_y = sg.account_r.y}
+				ctx_count = build_ctx_menu_items(&g_app, &ctx_items)
+				if ctx_count > 0 {
+					ctx_h = f32(ctx_count) * 30.0 + 12.0
+					ctx_x = clamp(sg.account_r.x, 8.0, max(8.0, width - ctx_w - 8.0))
+					ctx_y = clamp(sg.account_r.y - ctx_h - 4.0, 8.0, max(8.0, height - ctx_h - 8.0))
+					ctx_popup_r = Rect{ctx_x, ctx_y, ctx_w, ctx_h}
+					g_app.ctx_menu.pos_x, g_app.ctx_menu.pos_y = ctx_x, ctx_y // each frame places it from here: above the footer
+					if behavior_open_overlay(&g_app.beh, Overlay_Layer{id = ID_CONTEXT_MENU, kind = .Dropdown, bounds = ctx_popup_r, roving_count = i32(ctx_count), roving_index = 0}) {
+						trigger_overlay_entrance(&g_app)
+					}
 				}
 				continue
 			}

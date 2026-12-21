@@ -63,7 +63,7 @@
 <h2 id="reopen-a-closed-session"><a class="anchor" href="#reopen-a-closed-session" aria-hidden="true" tabindex="-1">#</a>Reopen a closed session</h2>
 <p>Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> to bring back the last one, and again for the one before. Chats stay in history for good. Closed terminals can be reopened until you quit Diri.</p>
 <h2 id="find-an-old-conversation"><a class="anchor" href="#find-an-old-conversation" aria-hidden="true" tabindex="-1">#</a>Find an old conversation</h2>
-<ul><li><kbd>⌘</kbd><kbd>K</kbd> searches sessions, messages and commands. It also finds conversations you had in Claude Code or Codex outside Diri.</li><li><kbd>⌘</kbd><kbd>Y</kbd> opens <strong>Session history</strong>, with every past session by date. <kbd>Return</kbd> opens one the way you last used it, as a chat or a terminal. <kbd>⌥</kbd><kbd>Return</kbd> opens it the other way.</li></ul>
+<ul><li><kbd>⌘</kbd><kbd>K</kbd> searches sessions, messages and commands. It also finds conversations you had in Claude Code or Codex outside Diri.</li><li><kbd>⌘</kbd><kbd>Y</kbd> opens <strong>Session history</strong>, with every past session by date. <kbd>Return</kbd> opens one the way you last used it, as a chat or a terminal. <kbd>⌥</kbd><kbd>Return</kbd> opens it the other way.</li><li>In a terminal where you ran Claude Code, right-click the session and choose <strong>Copy resume command</strong>. It copies <code>claude --resume &lt;id&gt;</code> for the last conversation Claude printed a resume line for.</li><li>Paste a conversation id in <kbd>⌘</kbd><kbd>K</kbd> and choose <strong>Resume conversation</strong>. Diri opens a terminal in the folder the conversation ran in and types <code>claude --resume &lt;id&gt;</code> for you.</li></ul>
 <h2 id="several-at-once"><a class="anchor" href="#several-at-once" aria-hidden="true" tabindex="-1">#</a>Several at once</h2>
 <p>Hold <kbd>⌘</kbd> and click rows to select them, or hold <kbd>⇧</kbd> for a range. Right-click the selection to snooze, settle or close them all, or to choose <strong>Open in split</strong>.</p>
 <h2 id="splits"><a class="anchor" href="#splits" aria-hidden="true" tabindex="-1">#</a>Splits</h2>
@@ -78,7 +78,7 @@
 <p>The filter button beside <strong>New</strong> shows one project at a time.</p>
 <h2 id="folders"><a class="anchor" href="#folders" aria-hidden="true" tabindex="-1">#</a>Folders</h2>
 <p>Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose <strong>New folder</strong> to start one, or <strong>Move to</strong> to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other.</p>
-<p>Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to give it a tint or remove it. To rename a folder, edit <code>~/.diri-odin/sections.json</code> while Diri is closed.</p>
+<p>Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to rename it, give it a tint or remove it. A new folder opens with its name ready to type.</p>
 <h2 id="usage"><a class="anchor" href="#usage" aria-hidden="true" tabindex="-1">#</a>Usage</h2>
 <p>The bottom of the sidebar shows what today's work would cost at API prices. This is an estimate, and it isn't what your plan charges. Click it for your Claude and Codex limits. Settings › Usage has the last 7 and 30 days.</p>
         </article>
