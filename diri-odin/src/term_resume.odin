@@ -35,17 +35,20 @@ term_resume_row :: proc(ts: ^Term_Session, r, total: i64) -> string {
 		break
 	}
 	if first < 0 || row[first].ch != 'c' do return "" // most rows stop here, without building a string
+	// The model keeps no wrap flag: a row filled to its last column may have wrapped onto the next
+	// (history keeps rows without their trailing blanks). Three more rows fit the command in a pane
+	// 13 columns wide.
 	sb := strings.builder_make(context.temp_allocator)
-	for c in row[first:] do if !c.wide_cont do strings.write_rune(&sb, c.ch == 0 ? ' ' : c.ch)
-	cmd := term_resume_parse(strings.trim_right_space(strings.to_string(sb)))
-	// The model keeps no wrap flag: a row filled to its last column may have wrapped onto the next.
-	// Three more rows fit the command in a pane 13 columns wide.
-	for k := r + 1; len(cmd) == 0 && k < min(total, r + 4) && len(row) > 0 && row[len(row) - 1].ch > ' '; k += 1 {
-		row = term_row_cells_at_abs(ts, k)
-		for c in row do if !c.wide_cont do strings.write_rune(&sb, c.ch == 0 ? ' ' : c.ch)
-		cmd = term_resume_parse(strings.trim_right_space(strings.to_string(sb)))
+	cols := term_active_screen(ts).cols
+	for k := r; k < min(total, r + 4); k += 1 {
+		if k > r {
+			if len(row) != cols || row[cols - 1].ch <= ' ' do break
+			row, first = term_row_cells_at_abs(ts, k), 0
+		}
+		for c in row[first:] do if !c.wide_cont do strings.write_rune(&sb, c.ch == 0 ? ' ' : c.ch)
+		if cmd := term_resume_parse(strings.trim_right_space(strings.to_string(sb))); len(cmd) > 0 do return cmd
 	}
-	return cmd
+	return ""
 }
 
 // "claude --resume <uuid>" when `line` reads "claude … --resume <uuid>", else "". The command is

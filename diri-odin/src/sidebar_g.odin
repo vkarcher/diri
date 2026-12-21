@@ -1246,14 +1246,18 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 	}
 	rows: [MAX_AGENTS]Sbg_Key = --- // a folder's items: .idx is the item, not the session
 	prev_folder := false
+	dragged := sbo_drag_folder(app) // its rows follow the pointer (sidebar_order.odin)
 	for si in 0 ..< len(g_psec) {
 		rn := 0
 		for k in s0 ..< s0 + sl do if int(fold_of[k - s0]) == si {
-			// Placed by hand first, in the order placed; then by your latest message.
+			// In the order dragged, then placed by hand in the order placed, then by your latest message.
 			idx := int(c.items[k].idx)
-			placed := g_psec[si].sessions[:]
-			p, found := slice.linear_search(placed, agent_id(&app.agents[idx]))
-			rows[rn] = found ? Sbg_Key{i64(p), 0, i32(k)} : Sbg_Key{i64(len(placed)), -c.sort_key[idx], i32(k)}
+			id := agent_id(&app.agents[idx])
+			ord, placed := g_psec[si].order[:], g_psec[si].sessions[:]
+			p, found := slice.linear_search(ord, id)
+			if si == dragged do p, found = sbo_live_pos(app, id) // follows the pointer
+			q, hand := slice.linear_search(placed, id)
+			rows[rn] = found ? Sbg_Key{i64(p), 0, i32(k)} : hand ? Sbg_Key{i64(len(ord) + q), 0, i32(k)} : Sbg_Key{i64(len(ord) + len(placed)), -c.sort_key[idx], i32(k)}
 			rn += 1
 		}
 		slice.sort_by(rows[:rn], sbg_key_less)

@@ -11,7 +11,7 @@ import "core:strings"
 // Folders: named groups of sessions in the sidebar ("Work", "Personal"), like a terminal's tab
 // groups, each folded on its own and optionally tinted. Kept in ~/.diri-odin/sections.json:
 //   {"version":1,"sections":[{"name":"Work","collapsed":false,"tint":"sage",
-//     "projects":["/path", …],"sessions":["<session id>", …]}, …]}
+//     "projects":["/path", …],"sessions":["<session id>", …],"order":["<session id>", …]}, …]}
 // A session sits in the folder that lists its id, else in the folder that lists its project folder;
 // a folder lists its sessions flat, with no project rows. The file can be written by hand or by a
 // script while Diri is closed; it is read once at startup and written off the main thread after a
@@ -28,6 +28,7 @@ Proj_Section :: struct {
 	tint:      int, // index in PSEC_TINTS, 0 = none
 	paths:     [dynamic]string,
 	sessions:  [dynamic]string, // session ids placed here by hand, whatever their project
+	order:     [dynamic]string, // session ids in the order dragged (sidebar_order.odin); the rest follow
 }
 
 // Muted tints only: they sit behind a whole folder at a low opacity.
@@ -68,6 +69,8 @@ psec_free :: proc(s: ^Proj_Section) {
 	delete(s.paths)
 	for p in s.sessions do delete(p)
 	delete(s.sessions)
+	for p in s.order do delete(p)
+	delete(s.order)
 }
 
 psec_clear :: proc(list: ^[dynamic]Proj_Section) {
@@ -96,6 +99,13 @@ psec_parse :: proc(data: []u8, out: ^[dynamic]Proj_Section) {
 				id, is_s := sv.(json.String)
 				if !is_s || len(id) == 0 || len(id) > 64 || psec_list_find_session(out^[:], string(id)) >= 0 || slice.contains(s.sessions[:], string(id)) do continue
 				append(&s.sessions, strings.clone(string(id)))
+			}
+		}
+		if ss, sok2 := so["order"].(json.Array); sok2 {
+			for sv in ss {
+				id, is_s := sv.(json.String)
+				if !is_s || len(id) == 0 || len(id) > 64 || slice.contains(s.order[:], string(id)) do continue
+				append(&s.order, strings.clone(string(id)))
 			}
 		}
 		if ps, pok := so["projects"].(json.Array); pok {
@@ -129,7 +139,16 @@ psec_json :: proc(list: []Proj_Section, allocator := context.temp_allocator) -> 
 			if k > 0 do strings.write_byte(&sb, ',')
 			json_write_str(&sb, p)
 		}
-		strings.write_string(&sb, "]}")
+		strings.write_string(&sb, "]")
+		if len(s.order) > 0 {
+			strings.write_string(&sb, ",\"order\":[")
+			for p, k in s.order {
+				if k > 0 do strings.write_byte(&sb, ',')
+				json_write_str(&sb, p)
+			}
+			strings.write_byte(&sb, ']')
+		}
+		strings.write_byte(&sb, '}')
 	}
 	strings.write_string(&sb, "]}\n")
 	return strings.to_string(sb)
@@ -174,11 +193,11 @@ psec_shown_folder :: proc(app: ^App_State, idx: int) -> (si: int, own: bool) {
 	return
 }
 
-// A row listed inside a folder: it leaves project drags and row reordering alone.
-psec_row_boxed :: proc(app: ^App_State, idx: int) -> bool {
-	if idx < 0 || idx >= app.agent_count || app.sbg.section[idx] != .Active do return false
+// The folder a row is listed in, -1 = none: it leaves project drags alone and reorders within it.
+psec_row_folder :: proc(app: ^App_State, idx: int) -> int {
+	if idx < 0 || idx >= app.agent_count || app.sbg.section[idx] != .Active do return -1
 	si, _ := psec_shown_folder(app, idx)
-	return si >= 0
+	return si
 }
 
 psec_of_group :: proc(app: ^App_State, grp: int) -> int {
@@ -205,6 +224,18 @@ psec_move_session :: proc(app: ^App_State, idx, si: int) {
 	for &s in g_psec do psec_drop(&s.sessions, id)
 	if shown, _ := psec_shown_folder(app, idx); si >= 0 && si != shown && len(id) > 0 do append(&g_psec[si].sessions, strings.clone(id))
 	psec_prune(app)
+}
+
+// Folder `si` shows sessions `ids` first, in that order (a drag in the sidebar, sidebar_order.odin).
+// Which folder a session is in does not change.
+psec_set_order :: proc(app: ^App_State, si: int, ids: []string) {
+	if si < 0 || si >= len(g_psec) do return
+	context.allocator = runtime.heap_allocator()
+	s := &g_psec[si]
+	for p in s.order do delete(p)
+	clear(&s.order)
+	for id in ids do append(&s.order, strings.clone(id))
+	psec_changed(app)
 }
 
 @(private = "file")

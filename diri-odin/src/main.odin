@@ -145,6 +145,7 @@ Agent_Thread :: struct {
 	diri1_source_buf:    [64]u8,         // Original Diri 1.0 session ID (for idempotent dedup!)
 	diri1_source_len:    int,
 	wt_pending:          bool,           // True while background GCD `git worktree add` is in flight (0ms instant UI!)
+	wt_type_claude:      bool,           // type `claude` once the worktree is ready (execute_launcher_item, ccp)
 	group:               int,            // -1 = No project, 0..group_count-1 = project index
 	title_buf:       [128]u8,
 	title_len:       int,
@@ -1412,7 +1413,11 @@ execute_launcher_item :: proc(app: ^App_State, item: Launcher_Item, group_idx: i
 		typed := agent == .Claude && g_ccp.active_len > 0
 		new_idx := create_terminal_session(app, group_idx, typed ? .Shell : agent)
 		if typed && new_idx >= 0 {
-			if ts := ensure_terminal_spawned(app, new_idx); ts != nil do term_write_str(ts, "claude\r")
+			if ts := ensure_terminal_spawned(app, new_idx); ts != nil {
+				term_write_str(ts, "claude\r")
+			} else if app.agents[new_idx].wt_pending {
+				app.agents[new_idx].wt_type_claude = true
+			}
 		}
 		if open_in_split do _ = split_put(app, new_idx, find_agent_idx_by_id(app, anchor_id), .Right)
 	case .Browser:
@@ -3821,7 +3826,7 @@ sidebar_drag_update_position :: proc(
 
 	if app.sb_drag.kind == .Agent {
 		sbg_drag_follow(app, sg, raw_y)
-		if !psec_row_boxed(app, app.sb_drag.src_idx) && sbo_drag(app, sg) { // sidebar_order.odin: the others made room; a folder's rows keep their order
+		if sbo_drag(app, sg) { // sidebar_order.odin: the others made room
 			sg^ = app.sidebar_open ? compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r) : compute_sidebar_geom_in_box(app, peek_r.x, peek_r.y + 12, peek_r.w, peek_r.y, peek_r.h, peek_r)
 		}
 	} else if app.sb_drag.kind == .Group && sg.group_count > 0 && len(g_psec) > 0 {
@@ -8731,7 +8736,9 @@ bg_wt_launch_done :: proc "c" (ctx: rawptr) {
 					copy(g_app.agents[ai].term_cwd_buf[:cn], final_cwd[:cn])
 					g_app.agents[ai].term_cwd_len = cn
 				}
-				_ = ensure_terminal_spawned(&g_app, ai)
+				ts := ensure_terminal_spawned(&g_app, ai)
+				if ts != nil && g_app.agents[ai].wt_type_claude do term_write_str(ts, "claude\r")
+				g_app.agents[ai].wt_type_claude = false
 				break
 			}
 		}

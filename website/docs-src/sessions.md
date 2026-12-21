@@ -72,7 +72,7 @@ The filter button beside **New** shows one project at a time.
 
 ## Folders
 
-Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose **New folder** to start one, or **Move to** to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other.
+Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose **New folder** to start one, or **Move to** to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other. Drag a session up or down to put the folder in your own order.
 
 Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to rename it, give it a tint or remove it. A new folder opens with its name ready to type.
 
