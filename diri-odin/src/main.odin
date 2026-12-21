@@ -1406,7 +1406,14 @@ execute_launcher_item :: proc(app: ^App_State, item: Launcher_Item, group_idx: i
 		start_new_chat_home(app, group_idx)
 	case .Terminal, .Tui_Agent:
 		agent := (item.kind == .Tui_Agent) ? item.tui_agent : Tui_Agent_Kind.Shell
-		new_idx := create_terminal_session(app, group_idx, agent)
+		// With ccp, Claude is typed into a plain shell, so the `claude` function picks the active
+		// profile (ccp_account.odin), and a restored tab does not relaunch it.
+		if agent == .Claude do ccp_refresh(app) // the footer reads it too, but may not have been laid out
+		typed := agent == .Claude && g_ccp.active_len > 0
+		new_idx := create_terminal_session(app, group_idx, typed ? .Shell : agent)
+		if typed && new_idx >= 0 {
+			if ts := ensure_terminal_spawned(app, new_idx); ts != nil do term_write_str(ts, "claude\r")
+		}
 		if open_in_split do _ = split_put(app, new_idx, find_agent_idx_by_id(app, anchor_id), .Right)
 	case .Browser:
 		new_idx := create_browser_session(app, group_idx, "") // opens on the new-tab page (browser_newtab.odin)
