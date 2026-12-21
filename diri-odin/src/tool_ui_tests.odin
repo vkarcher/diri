@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 @(test)
@@ -77,8 +78,13 @@ test_tool_output_clean_and_diff_builder :: proc(t: ^testing.T) {
 	testing.expect_value(t, ul[3].new_no, i32(11))
 }
 
+@(private = "file")
+g_tool_dir_test_mu: sync.Mutex // g_tool_details_dir_override is app-wide
+
 @(test)
 test_tool_detail_sidecar_and_wire_roundtrip :: proc(t: ^testing.T) {
+	sync.mutex_lock(&g_tool_dir_test_mu)
+	defer sync.mutex_unlock(&g_tool_dir_test_mu)
 	td_base, _ := os.temp_dir(context.temp_allocator)
 	tmp_dir := fmt.tprintf("%s/diri-td-test-%d", strings.trim_right(td_base, "/"), diri_now_unix())
 	_ = os.make_directory(tmp_dir)
@@ -269,6 +275,8 @@ test_mermaid_and_details_parsing :: proc(t: ^testing.T) {
 
 @(test)
 test_tool_image_base64_extract_and_sidecar_roundtrip :: proc(t: ^testing.T) {
+	sync.mutex_lock(&g_tool_dir_test_mu)
+	defer sync.mutex_unlock(&g_tool_dir_test_mu)
 	td_base, _ := os.temp_dir(context.temp_allocator)
 	tmp_dir := fmt.tprintf("%s/diri-img-test-%d", strings.trim_right(td_base, "/"), diri_now_unix())
 	_ = os.make_directory(tmp_dir)
@@ -391,4 +399,73 @@ test_live_running_step_stays_visible_and_drawer_scrolls :: proc(t: ^testing.T) {
 	testing.expect(t, tool_drawer_wheel(100, 80, -300.0), "wheel down consumed by drawer")
 	testing.expect_value(t, slot.offset, f32(240))
 	testing.expect(t, slot.stick_bottom, "auto-follow resumed at bottom")
+}
+
+// The service lets go of a chat's tool output, and gets all of it back. What isn't on disk stays.
+@(test)
+test_tool_details_rest_loses_nothing :: proc(t: ^testing.T) {
+	sync.mutex_lock(&g_tool_dir_test_mu)
+	defer sync.mutex_unlock(&g_tool_dir_test_mu)
+	td_base, _ := os.temp_dir(context.temp_allocator)
+	dir := fmt.tprintf("%s/diri-td-rest-%d", strings.trim_right(td_base, "/"), diri_now_unix())
+	_ = os.make_directory(dir)
+	g_tool_details_dir_override = dir
+	tid := "t-rest"
+	defer {
+		_ = os.chmod(dir, os.perm(0o755))
+		g_tool_details_dir_override = ""
+		tool_details_clear_thread(tid)
+		os.remove_all(dir)
+	}
+	step :: proc(i: int, out: string) -> Tool_Detail { return {msg_idx = 1, step_idx = i, kind = .Command, status = .Done, output = out} }
+	held :: proc() -> bool { return "t-rest" in g_tool_details }
+
+	tool_detail_upsert(tid, step(0, "first")) // not saved yet
+	tool_details_rest()
+	testing.expect(t, held(), "just used: kept")
+	tool_details_rest(rest = 0)
+	testing.expect(t, !held(), "a quiet chat's output is let go")
+	got, _ := tool_detail_get(tid, 1, 0)
+	testing.expect_value(t, got.output, "first")
+	tool_details_rest(tid)
+	testing.expect(t, !held(), "a closed chat's output is let go")
+
+	when ODIN_OS != .Windows {
+		// The folder can't be written: the only copy stays in memory.
+		tool_detail_upsert(tid, step(1, "second"))
+		_ = os.chmod(dir, os.perm(0o555))
+		tool_details_rest(tid)
+		testing.expect(t, held(), "not saved: kept")
+		_ = os.chmod(dir, os.perm(0o755))
+		tool_details_rest(tid)
+		testing.expect(t, !held())
+
+		// The file can't be read for a moment: it isn't replaced by what came since.
+		file := fmt.tprintf("%s/t-rest.json", dir)
+		_ = os.chmod(file, os.perm(0o000))
+		tool_detail_upsert(tid, step(2, "third"), true)
+		_ = os.chmod(file, os.perm(0o644))
+		tool_details_rest(tid)
+	} else {
+		tool_detail_upsert(tid, step(1, "second"))
+		tool_detail_upsert(tid, step(2, "third"), true)
+	}
+	for want, i in ([]string{"first", "second", "third"}) {
+		d, _ := tool_detail_get(tid, 1, i)
+		testing.expect_value(t, d.output, want)
+	}
+
+	// Broken characters don't cost the chat the rest of its output, and a damaged file is set aside.
+	tool_detail_upsert(tid, step(3, "ok \xe2\x86 end"), true)
+	tool_details_rest(tid)
+	for want, i in ([]string{"first", "second", "third", "ok \uFFFD end"}) {
+		d, _ := tool_detail_get(tid, 1, i)
+		testing.expect_value(t, d.output, want)
+	}
+	tool_details_rest(tid)
+	_ = os.write_entire_file(fmt.tprintf("%s/t-rest.json", dir), transmute([]u8)string("{\"items\":[{"))
+	tool_detail_upsert(tid, step(4, "later"), true)
+	testing.expect(t, os.exists(fmt.tprintf("%s/t-rest.json.bad", dir)))
+	clean, _, _, _ := tool_output_clean("a \x1b→ b")
+	testing.expect_value(t, clean, "a  b")
 }

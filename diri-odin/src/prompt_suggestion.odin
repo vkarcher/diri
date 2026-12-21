@@ -33,7 +33,7 @@ prompt_suggestion_receive :: proc(c: ^Daemon_Client, obj: json.Object) -> bool {
 
 prompt_suggestion_visible :: proc(app: ^App_State, th: ^Store_Thread) -> bool {
 	if th == nil || len(th.suggestion) == 0 || th.running || len(th.queued) > 0 || len(th.last_error) > 0 do return false
-	if len(th.last_provider) > 0 && th.last_provider != provider_name(model_current(app).provider) do return false
+	if p, answered := th.last_provider.?; answered && p != model_current(app).provider do return false
 	if app.composer_field.len != 0 || app.composer_field.marked_len != 0 || len(app.composer_attachments) != 0 do return false
 	if g_cq.n > 0 || app.mention_popup.open || g_msg_act.edit_mi >= 0 || app.beh.overlay_count != 0 do return false
 	_, answering := ask_ui_placeholder(app)
@@ -84,7 +84,7 @@ prompt_suggestion_emit :: proc(d: ^Daemon, job: ^Daemon_Job, raw: string) {
 	fmt.sbprintf(&sb, `,"msg_idx":%d,"text":`, job.msg_idx)
 	json_write_str(&sb, s)
 	strings.write_byte(&sb, '}')
-	for &c in d.clients do _ = daemon_send_line(c.fd, strings.to_string(sb))
+	for &c in d.clients do if !c.waiting do _ = daemon_send_line(c.fd, strings.to_string(sb))
 }
 
 // ACP can send a replacement list before session/prompt returns. An empty list

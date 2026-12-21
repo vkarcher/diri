@@ -72,6 +72,7 @@ agent_provider_bin_name :: proc(p: Agent_Provider) -> string {
 	case .Claude: return "claude"
 	case .Codex:  return "codex"
 	case .Gemini: return "agy"
+	case .Grok:   return "grok"
 	case .Acp:    return ""
 	}
 	return ""
@@ -99,6 +100,8 @@ agent_provider_parse :: proc(raw: string) -> (Agent_Provider, bool) {
 		return .Codex, true
 	case "gemini", "agy", "antigravity":
 		return .Gemini, true
+	case "grok", "grok-build", "grok build", "grok_build", "cursor", "cursor-agent":
+		return .Grok, true
 	}
 	return .Claude, false
 }
@@ -108,6 +111,7 @@ agent_provider_label :: proc(p: Agent_Provider) -> string {
 	case .Claude: return "Claude Code"
 	case .Codex:  return "Codex"
 	case .Gemini: return "Gemini"
+	case .Grok:   return "Grok Build"
 	case .Acp:    return "ACP"
 	}
 	return "Agent"
@@ -118,6 +122,7 @@ model_cli_default_id :: proc(p: Agent_Provider) -> string {
 	case .Claude: return CLAUDE_DEFAULT_MODEL_ID
 	case .Codex:  return CODEX_DEFAULT_MODEL_ID
 	case .Gemini: return GEMINI_DEFAULT_MODEL_ID
+	case .Grok:   return GROK_DEFAULT_MODEL_ID
 	case .Acp:    return ""
 	}
 	return ""
@@ -126,7 +131,8 @@ model_cli_default_id :: proc(p: Agent_Provider) -> string {
 // True when `id` asks the CLI to use its own configured model (no --model / -m flag).
 model_is_cli_default :: proc(id: string) -> bool {
 	switch id {
-	case CLAUDE_DEFAULT_MODEL_ID, CODEX_DEFAULT_MODEL_ID, GEMINI_DEFAULT_MODEL_ID, "claude", "codex", "gemini", "default":
+	case CLAUDE_DEFAULT_MODEL_ID, CODEX_DEFAULT_MODEL_ID, GEMINI_DEFAULT_MODEL_ID, GROK_DEFAULT_MODEL_ID,
+	     "claude", "codex", "gemini", "grok", "grok-build", "cursor", "default":
 		return true
 	}
 	return false
@@ -138,6 +144,7 @@ model_cli_default_provider :: proc(id: string) -> (Agent_Provider, bool) {
 	case CLAUDE_DEFAULT_MODEL_ID: return .Claude, true
 	case CODEX_DEFAULT_MODEL_ID:  return .Codex, true
 	case GEMINI_DEFAULT_MODEL_ID: return .Gemini, true
+	case GROK_DEFAULT_MODEL_ID:   return .Grok, true
 	}
 	return .Claude, false
 }
@@ -156,11 +163,13 @@ model_cli_default_spec :: proc(p: Agent_Provider) -> Model_Spec {
 	eff := provider_supported_efforts(p)
 	switch p {
 	case .Claude:
-		return Model_Spec{id = CLAUDE_DEFAULT_MODEL_ID, label = "Claude Code (default)", short = "Claude", provider = .Claude, logo_id = 0, efforts = eff}
+		return Model_Spec{id = CLAUDE_DEFAULT_MODEL_ID, label = "Claude Code (default)", short = "Claude", provider = .Claude, logo_id = .Claude, efforts = eff}
 	case .Codex:
-		return Model_Spec{id = CODEX_DEFAULT_MODEL_ID, label = "Codex (default)", short = "Codex", provider = .Codex, logo_id = 1, efforts = eff}
+		return Model_Spec{id = CODEX_DEFAULT_MODEL_ID, label = "Codex (default)", short = "Codex", provider = .Codex, logo_id = .Codex, efforts = eff}
 	case .Gemini:
-		return Model_Spec{id = GEMINI_DEFAULT_MODEL_ID, label = "Gemini (default)", short = "Gemini", provider = .Gemini, logo_id = 3, efforts = eff}
+		return Model_Spec{id = GEMINI_DEFAULT_MODEL_ID, label = "Gemini (default)", short = "Gemini", provider = .Gemini, logo_id = .Gemini, efforts = eff}
+	case .Grok:
+		return Model_Spec{id = GROK_DEFAULT_MODEL_ID, label = "Grok Build (default)", short = "Grok Build", provider = .Grok, logo_id = .Grok, efforts = eff}
 	case .Acp:
 		return {}
 	}
@@ -222,12 +231,14 @@ agent_defaults_decode_unlocked :: proc(text: string) {
 	if jerr != .None do return
 	root, ok := val.(json.Object)
 	if !ok do return
-	for p in ([3]Agent_Provider{.Claude, .Codex, .Gemini}) {
+	_, has_explicit_grok := root["grok"]
+	for p in ([4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}) {
 		pv, has := root[provider_name(p)]
 		if !has do continue
 		po, is_o := pv.(json.Object)
 		if !is_o do continue
 		dm := strings.trim_space(json_obj_str(po, "default_model", ""))
+		if p == .Grok && grok_is_legacy_model_id(dm) do dm = grok_normalize_legacy_model_id(dm)
 		if model_is_cli_default(dm) do dm = ""
 		ea := strings.trim_space(json_obj_str(po, "extra_args", ""))
 		bp := strings.trim_space(json_obj_str(po, "binary_path", ""))
@@ -243,7 +254,13 @@ agent_defaults_decode_unlocked :: proc(text: string) {
 		h := runtime.heap_allocator()
 		for item in arr {
 			s, is_s := item.(json.String)
-			if is_s && len(s) > 0 do append(&g_agent_def_acp_off, strings.clone(string(s), h))
+			if is_s && len(s) > 0 {
+				ss := string(s)
+				if !has_explicit_grok && (ss == "acp:cursor" || ss == "acp:grok-build") {
+					g_agent_def[.Grok].disabled = true
+				}
+				append(&g_agent_def_acp_off, strings.clone(ss, h))
+			}
 		}
 	}
 }
@@ -253,7 +270,7 @@ agent_defaults_encode_unlocked :: proc(allocator := context.temp_allocator) -> s
 	sb := strings.builder_make(allocator)
 	strings.write_byte(&sb, '{')
 	first := true
-	for p in ([3]Agent_Provider{.Claude, .Codex, .Gemini}) {
+	for p in ([4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}) {
 		e := g_agent_def[p]
 		if !e.disabled && len(e.default_model) == 0 && len(e.extra_args) == 0 && len(e.binary_path) == 0 && len(e.env_vars) == 0 do continue
 		if !first do strings.write_byte(&sb, ',')
@@ -329,6 +346,12 @@ agent_defaults_reload :: proc() {
 }
 
 // Resets in-memory state (tests).
+agent_defaults_decode_test :: proc(text: string) {
+	when ODIN_TEST {
+		agent_defaults_decode_unlocked(text)
+	}
+}
+
 agent_defaults_reset_test :: proc() {
 	when ODIN_TEST {
 		for p in Agent_Provider {
@@ -342,6 +365,8 @@ agent_defaults_reset_test :: proc() {
 			g_agent_diag[p] = {}
 		}
 		agent_def_clear_acp_off_unlocked()
+		delete(g_agent_def_acp_off)
+		g_agent_def_acp_off = nil
 		g_agent_def_loaded = true
 	}
 }
@@ -540,7 +565,14 @@ agent_defaults_apply_argv :: proc(p: Agent_Provider, argv: ^[dynamic]cstring, al
 		}
 	}
 
+	// Grok's argv may already wait for the login-shell PATH (shell_env.odin): the program is after it.
+	wrapped := cli_argv_wrapped_at(argv[:], prog_idx)
+	if wrapped do prog_idx += CLI_WAIT_PATH_ARGS
+
 	// 1. Custom binary path override
+	custom_dir := ""
+	wait_file := ""
+	user_path := false // a PATH set in the agent's defaults is used as is, never waited for
 	if bp_raw := agent_defaults_binary_path(p, context.temp_allocator); len(bp_raw) > 0 && prog_idx < len(argv) && argv[prog_idx] != nil {
 		bp := agent_defaults_expand_path(bp_raw, allocator)
 		if len(bp) > 0 {
@@ -548,7 +580,11 @@ agent_defaults_apply_argv :: proc(p: Agent_Provider, argv: ^[dynamic]cstring, al
 			custom_bin = true
 			dir := filepath.dir(bp)
 			if dir == "." do dir = ""
-			path_kv := strings.clone_to_cstring(fmt.tprintf("PATH=%s", cli_composed_path(dir, false, context.temp_allocator)), allocator)
+			custom_dir = dir
+			kv: string
+			kv, wait_file = cli_login_path_env(dir) // shell_env.odin: then the agent waits for the login-shell PATH itself (#1604)
+			if wrapped do argv[prog_idx - 1] = strings.clone_to_cstring(dir, allocator) // the wrapper's dir, first on PATH
+			path_kv := strings.clone_to_cstring(kv, allocator)
 			if has_env {
 				replaced := false
 				for i in 1 ..< prog_idx {
@@ -574,6 +610,7 @@ agent_defaults_apply_argv :: proc(p: Agent_Provider, argv: ^[dynamic]cstring, al
 	if ev_raw := agent_defaults_env_vars(p, context.temp_allocator); len(ev_raw) > 0 {
 		pairs := agent_defaults_parse_env_vars(ev_raw, context.temp_allocator)
 		for pair in pairs {
+			if pair.key == "PATH" do user_path = true
 			prefix := fmt.tprintf("%s=", pair.key)
 			kv := strings.clone_to_cstring(fmt.tprintf("%s=%s", pair.key, pair.value), allocator)
 			if has_env {
@@ -595,6 +632,11 @@ agent_defaults_apply_argv :: proc(p: Agent_Provider, argv: ^[dynamic]cstring, al
 				prog_idx += 2
 			}
 		}
+	}
+	if user_path {
+		if wrapped do remove_range(argv, prog_idx - CLI_WAIT_PATH_ARGS, prog_idx)
+	} else if custom_bin && !wrapped {
+		cli_argv_wait_login_path(argv, prog_idx, custom_dir, wait_file, allocator) // shell_env.odin
 	}
 	return custom_bin
 }
@@ -676,7 +718,7 @@ agent_diag_probe_sync :: proc(p: Agent_Provider) -> Agent_Diag {
 		agent_diag_store(p, d)
 		return d
 	}
-	found := cli_find_bin(bin_name, wait_shell = false, allocator = context.temp_allocator)
+	found := p == .Grok ? grok_find_cli(wait_shell = false, allocator = context.temp_allocator).path : cli_find_bin(bin_name, wait_shell = false, allocator = context.temp_allocator)
 	if len(found) == 0 {
 		d := Agent_Diag{state = .Not_Found}
 		agent_diag_store(p, d)
@@ -711,7 +753,7 @@ agent_diag_refresh_one_async :: proc(p: Agent_Provider) {
 }
 
 agent_diag_refresh_all_async :: proc() {
-	for p in ([3]Agent_Provider{.Claude, .Codex, .Gemini}) {
+	for p in ([4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}) {
 		agent_diag_refresh_one_async(p)
 	}
 }
@@ -793,7 +835,7 @@ effort_parse_or_default :: proc(raw: string) -> (Effort_Level, bool) {
 agent_defaults_snapshot_json :: proc(allocator: mem.Allocator = context.temp_allocator) -> string {
 	sb := strings.builder_make(allocator)
 	strings.write_string(&sb, `{"ok":true,"agents":{`)
-	for p, i in ([3]Agent_Provider{.Claude, .Codex, .Gemini}) {
+	for p, i in ([4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}) {
 		if i > 0 do strings.write_byte(&sb, ',')
 		en := agent_defaults_enabled(p)
 		dm := agent_defaults_model(p, context.temp_allocator)
@@ -881,7 +923,7 @@ agent_defaults_daemon_handle_op :: proc(op: string, obj: json.Object, allocator 
 	if _, has_e := obj["effort"]; has_e {
 		e, ok_e := effort_parse_or_default(json_obj_str(obj, "effort", ""))
 		if !ok_e {
-			return strings.clone(`{"ev":"mcp_result","ok":false,"error":"Unknown effort level (use default, none, minimal, low, medium, high, xhigh, max, or ultra)"}`, allocator)
+			return strings.clone(`{"ev":"mcp_result","ok":false,"error":"Unknown effort level (use default, none, minimal, low, medium, high, xhigh, max, ultra, or persistent)"}`, allocator)
 		}
 		effort_select(prov, e)
 	}

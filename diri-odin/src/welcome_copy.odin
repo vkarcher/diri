@@ -1,5 +1,8 @@
 package diri
 
+import "core:fmt"
+import "core:strings"
+
 
 // Every user-facing string, in the three languages Diri ships. Picking a language in the page
 // switches this copy and the mini Diri at once. Mock content (messages, session titles) is
@@ -26,12 +29,21 @@ WL_S :: enum {
 	Src_Diri1,
 	Src_History,
 	Src_Herdr,
+	Src_Rex,
 	Diri1_Detail,       // "%d sessions in %d projects"
 	Diri1_Hosts,        // "%d hosts"
 	Diri1_Notes,        // "%d notes"
 	History_Detail,     // "%d projects from %d conversations"
 	History_Note,
 	Herdr_Detail,       // "%d panes in %d workspaces"
+	Rex_Detail,         // "%d panes in %d sessions"
+	Backup_Choose,
+	Backup_Restore,
+	Backup_Restoring,
+	Backup_Cancel,
+	Backup_Reloc,       // "Paths move from %s to %s"
+	Backup_Restored,
+	Backup_Pending_Wt,  // "%d worktrees waiting..."
 
 	Look_Title,
 	Row_Theme,
@@ -130,6 +142,7 @@ WL_S :: enum {
 	M_Settings,
 	M_Ev_Reply,
 	M_Row_Mobile,
+	M_Row_Rex,
 	Import_No_Room, // diri1_rows.odin: %d sessions
 }
 
@@ -147,12 +160,21 @@ WL_COPY_EN :: T{
 	.Src_Diri1 = "Diri 1.0",
 	.Src_History = "Claude Code, Codex and Pi",
 	.Src_Herdr = "herdr",
+	.Src_Rex = "Rex",
 	.Diri1_Detail = "%d sessions in %d projects",
 	.Diri1_Hosts = "%d hosts",
 	.Diri1_Notes = "%d notes",
 	.History_Detail = "%d projects from %d conversations",
 	.History_Note = "Old conversations stay searchable with ⌘K.",
 	.Herdr_Detail = "%d panes in %d workspaces",
+	.Rex_Detail = "%d panes in %d sessions",
+	.Backup_Choose = "Restore from backup…",
+	.Backup_Restore = "Restore backup",
+	.Backup_Restoring = "Restoring…",
+	.Backup_Cancel = "Cancel",
+	.Backup_Reloc = "Paths move from %s to %s",
+	.Backup_Restored = "Backup restored. Reopen Diri to load everything.",
+	.Backup_Pending_Wt = "%d worktrees waiting — clone their repos, then restore in Settings.",
 
 	.Look_Title = "Look",
 	.Row_Theme = "Theme",
@@ -256,6 +278,7 @@ WL_COPY_EN :: T{
 	.Count_Convs = "%d conversations",
 	.Count_Panes = "%d panes",
 	.M_Row_Mobile = "Offline mode",
+	.M_Row_Rex = "Auth middleware",
 	.Your_Theme = "Your theme",
 	.Import_Running = "Importing…",
 	.Import_Finished = "Import finished",
@@ -274,12 +297,21 @@ WL_COPY_ES :: T{
 	.Src_Diri1 = "Diri 1.0",
 	.Src_History = "Claude Code, Codex y Pi",
 	.Src_Herdr = "herdr",
+	.Src_Rex = "Rex",
 	.Diri1_Detail = "%d sesiones en %d proyectos",
 	.Diri1_Hosts = "%d hosts",
 	.Diri1_Notes = "%d notas",
 	.History_Detail = "%d proyectos de %d conversaciones",
 	.History_Note = "Las conversaciones antiguas se pueden buscar con ⌘K.",
 	.Herdr_Detail = "%d paneles en %d espacios",
+	.Rex_Detail = "%d paneles en %d sesiones",
+	.Backup_Choose = "Restaurar desde copia…",
+	.Backup_Restore = "Restaurar copia",
+	.Backup_Restoring = "Restaurando…",
+	.Backup_Cancel = "Cancelar",
+	.Backup_Reloc = "Las rutas cambian de %s a %s",
+	.Backup_Restored = "Copia restaurada. Vuelve a abrir Diri para cargar todo.",
+	.Backup_Pending_Wt = "%d árboles esperando — clona sus repos y restáuralos en Ajustes.",
 
 	.Look_Title = "Aspecto",
 	.Row_Theme = "Tema",
@@ -383,6 +415,7 @@ WL_COPY_ES :: T{
 	.Count_Convs = "%d conversaciones",
 	.Count_Panes = "%d paneles",
 	.M_Row_Mobile = "Modo sin conexión",
+	.M_Row_Rex = "Middleware de auth",
 	.Your_Theme = "Tu tema",
 	.Import_Running = "Importando…",
 	.Import_Finished = "Importación terminada",
@@ -401,12 +434,21 @@ WL_COPY_ZH :: T{
 	.Src_Diri1 = "Diri 1.0",
 	.Src_History = "Claude Code、Codex 和 Pi",
 	.Src_Herdr = "herdr",
+	.Src_Rex = "Rex",
 	.Diri1_Detail = "%d 个项目中的 %d 个会话",
 	.Diri1_Hosts = "%d 台主机",
 	.Diri1_Notes = "%d 条笔记",
 	.History_Detail = "来自 %d 次对话的 %d 个项目",
 	.History_Note = "旧对话可以用 ⌘K 搜索。",
 	.Herdr_Detail = "%d 个工作区中的 %d 个窗格",
+	.Rex_Detail = "%d 个会话中的 %d 个窗格",
+	.Backup_Choose = "从备份恢复…",
+	.Backup_Restore = "恢复备份",
+	.Backup_Restoring = "正在恢复…",
+	.Backup_Cancel = "取消",
+	.Backup_Reloc = "路径将从 %s 移至 %s",
+	.Backup_Restored = "备份已恢复。重新打开 Diri 即可加载全部内容。",
+	.Backup_Pending_Wt = "%d 个工作树等待中 — 克隆仓库后在设置中恢复。",
 
 	.Look_Title = "外观",
 	.Row_Theme = "主题",
@@ -510,6 +552,7 @@ WL_COPY_ZH :: T{
 	.Count_Convs = "%d 次对话",
 	.Count_Panes = "%d 个窗格",
 	.M_Row_Mobile = "离线模式",
+	.M_Row_Rex = "认证中间件",
 	.Your_Theme = "你的主题",
 	.Import_Running = "正在导入…",
 	.Import_Finished = "导入完成",
@@ -529,5 +572,42 @@ wl_t :: #force_inline proc(s: WL_S) -> string {
 // Chinese puts the counts in the other order for a few templates.
 wl_counts_swapped :: proc(s: WL_S) -> bool {
 	if wl.choices.locale != .ZH do return false
-	return s == .Diri1_Detail || s == .History_Detail || s == .Herdr_Detail
+	return s == .Diri1_Detail || s == .History_Detail || s == .Herdr_Detail || s == .Rex_Detail
+}
+
+// "1 sessions" -> "1 session", for the count templates.
+wl_singular_ones :: proc(text: string) -> string {
+	EN :: [8][2]string{{"sessions", "session"}, {"projects", "project"}, {"hosts", "host"}, {"notes", "note"}, {"conversations", "conversation"}, {"panes", "pane"}, {"workspaces", "workspace"}, {"worktrees", "worktree"}}
+	ES :: [8][2]string{{"sesiones", "sesión"}, {"proyectos", "proyecto"}, {"hosts", "host"}, {"notas", "nota"}, {"conversaciones", "conversación"}, {"paneles", "panel"}, {"espacios", "espacio"}, {"árboles", "árbol"}}
+	out := text
+	switch wl.choices.locale {
+	case .EN:
+		for pr in EN do out = wl_replace_one_count(out, pr[0], pr[1])
+	case .ES:
+		for pr in ES do out = wl_replace_one_count(out, pr[0], pr[1])
+	case .ZH:
+	}
+	return out
+}
+
+@(private = "file")
+wl_replace_one_count :: proc(text, plural, single: string) -> string {
+	out := text
+	needle := fmt.tprintf("1 %s", plural)
+	from := 0
+	for {
+		i := strings.index(out[from:], needle)
+		if i < 0 do break
+		i += from
+		end := i + len(needle)
+		lead_ok := i == 0 || out[i - 1] == ' '
+		tail_ok := end == len(out) || out[end] == ',' || out[end] == ' '
+		if lead_ok && tail_ok {
+			out = fmt.tprintf("%s1 %s%s", out[:i], single, out[end:])
+			from = i + 2 + len(single)
+		} else {
+			from = end
+		}
+	}
+	return out
 }

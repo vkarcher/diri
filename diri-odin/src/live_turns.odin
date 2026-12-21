@@ -24,6 +24,7 @@ package diri
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -42,6 +43,7 @@ steer_way :: proc(p: Agent_Provider, model_id: string, remote: bool) -> Steer_Wa
 	case .Claude: return .Claude_Stdin
 	case .Codex:  return remote ? .None : .Codex_Turn // hosts run `codex exec`, without stdin
 	case .Gemini: return remote ? .None : .Acp_Prompt // hosts run `agy -p`
+	case .Grok:   return .None
 	case .Acp:
 		if pi_is_model(model_id) && !remote do return .Pi_Rpc
 		if m, ok := acp_manifest_for_model(model_id); ok && m.steer && !remote do return .Acp_Prompt
@@ -67,19 +69,20 @@ send_choose :: proc(has_process, main_busy, steer, takes_input, may_lose: bool) 
 LIVE_IDLE_CLOSE_MS  :: 2000 // background work ended: how long the agent has to speak about it
 LIVE_CLOSE_GRACE_MS :: 4000 // a Claude turn ended and its process has not
 LIVE_REPLAY_MS      :: 15000 // a host connects and sends the stream again
-LIVE_QUIET_MS       :: 1500 // agy: no frame says "waiting for a subagent"; this much silence does
+LIVE_QUIET_MS       :: 1500 // agy: no frame says "waiting for background work"; this much silence does
 
 // One message the running process was given, in order.
 Live_Msg :: struct {
-	key:     string, // Claude: the uuid (the message's journal id); Codex: "start" or "steer"; ACP: the request id
-	idx:     int,    // the reply's message index; the user's message is the one before
-	taken:   bool,   // the agent has read it
-	own:     bool,   // a turn the agent started itself
-	replay:  bool,   // picked up after a restart: its output is coming again (remote_chat_adopt.odin)
-	text:    string, // Codex: sent again when the turn ended before it was read
-	images:  string,
-	model:   string,
-	effort:  Effort_Level,
+	key:       string, // Claude: the uuid (the message's journal id); Codex: "start" or "steer"; ACP: the request id
+	idx:       int,    // the reply's message index; the user's message is the one before
+	taken:     bool,   // the agent has read it
+	own:       bool,   // a turn the agent started itself
+	replay:    bool,   // picked up after a restart: its output is coming again (remote_chat_adopt.odin)
+	no_resend: bool,   // tool steer: never resend as a new turn if the running turn ended without reading it (agent_send.odin)
+	text:      string, // Codex: sent again when the turn ended before it was read
+	images:    string,
+	model:     string,
+	effort:    Effort_Level,
 }
 
 // State of a job whose process can outlive its main turn. Zero value = it can't (older builds' jobs).
@@ -92,6 +95,7 @@ Live :: struct {
 	drain:     bool, // the turn just ended: the next queued message may go
 	want_bg:   bool, // Claude: move foreground tools to the background as they appear
 	bg:        int,  // background tasks running (Claude)
+	commands:  string, // those that are commands, as live_commands_write has them
 	saw_sub:   bool, // a subagent was started (agents that don't report them)
 	idle_ms:   i64,  // since when nothing is left to wait for; 0 = not waiting
 	closed_ms: i64,  // since when its stdin is closed and it has said nothing
@@ -121,6 +125,7 @@ live_destroy :: proc(l: ^Live) {
 	for &m in l.msgs do live_msg_destroy(&m)
 	delete(l.msgs)
 	delete(l.suggestion)
+	delete(l.commands)
 	for s in l.tools do delete(s)
 	delete(l.tools)
 	for s in l.children do delete(s)
@@ -241,12 +246,17 @@ live_choose :: proc(d: ^Daemon, th: ^Store_Thread, spec: Model_Spec, cwd: string
 
 // What the apps see besides `running` (the main agent is in a turn). Derived, never stored.
 live_sync_thread :: proc(d: ^Daemon, th: ^Store_Thread) {
-	th.background, th.live_ok, th.steer_ok, th.live_from = false, false, true, -1
+	th.background, th.only_commands, th.live_ok, th.steer_ok, th.live_from, th.live_pid = false, false, false, true, -1, 0
 	th.queue_held = daemon_queue_held(d, th) // followup_queue.odin
 	ji := daemon_find_job(d, th.id)
+	if commands := ji >= 0 ? d.jobs[ji].live.commands : ""; commands != th.commands {
+		delete(th.commands)
+		th.commands = strings.clone(commands)
+	}
 	if ji < 0 do return
 	job := &d.jobs[ji]
 	th.live_from = live_from(job)
+	th.live_pid = job.pid > 0 ? job.pid : 0
 	spec := model_spec_by_id(job.model_id)
 	spec.effort = job.live.effort
 	th.live_ok = live_takes_input(th, job, spec, "")
@@ -254,7 +264,18 @@ live_sync_thread :: proc(d: ^Daemon, th: ^Store_Thread) {
 		th.steer_ok = live_choose(d, th, spec, "", true) != .Queue
 	} else {
 		th.background = job.stdin_fd > 0 || live_may_lose(th, job)
+		th.only_commands = th.background && live_only_commands(th, job)
 	}
+}
+
+// Claude's turn is over and all it left running are commands (a dev server, a build): nothing of the
+// agent's is at work, and it says nothing until one of them ends.
+live_only_commands :: proc(th: ^Store_Thread, job: ^Daemon_Job) -> bool {
+	if job.provider != .Claude || job.drain_only || job.exited || job.live.bg == 0 || len(job.live.commands) == 0 do return false
+	n := 0
+	left := job.live.commands
+	for _ in live_command_next(&left) do n += 1
+	return n == job.live.bg && !live_open_subagents(th, live_from(job))
 }
 
 // Working = the main agent or anything it left running.
@@ -278,13 +299,11 @@ Composer_Send :: struct {
 	busy:     bool, // Enter queues or steers; otherwise it just sends
 	stop:     bool, // the round button stops
 	no_steer: bool, // a steer could only wait
-	mode:     Followup_Mode, // what Enter would do while busy
 }
 
 thread_composer :: proc(app: ^App_State, th: ^Store_Thread, spec: Model_Spec) -> (c: Composer_Send) {
 	if th == nil do return
 	c.no_steer = thread_enter_waits(th, spec, true)
-	c.mode = app.followup_mode == .Steer && !c.no_steer ? .Steer : .Queue
 	c.busy = th.running || thread_enter_waits(th, spec, false)
 	empty := app.composer_field.len == 0 && len(app.composer_attachments) == 0
 	c.stop = c.busy || (empty && group_any_typing(app, th)) // Stop also stops tagged agents (group_chat.odin)
@@ -305,14 +324,8 @@ thread_subagents_live :: proc(th: ^Store_Thread, mi: int) -> bool {
 
 // ── Sending ──────────────────────────────────────────────────────────────────
 
-// The setting behind a plain Enter, or what the sender asked for.
-send_wants_steer :: proc(d: ^Daemon, mode: string) -> bool {
-	switch mode {
-	case "queue": return false
-	case "steer": return true
-	}
-	return d.state.prefs.followup_mode == 1
-}
+// Enter waits for the turn to end; ⌘Enter asks to go now.
+send_wants_steer :: proc(mode: Maybe(Followup_Mode) = nil) -> bool {return (mode.? or_else .Queue) == .Steer}
 
 // The one way a message for an existing thread leaves. `steer`: don't wait for the turn to end.
 daemon_submit :: proc(
@@ -320,12 +333,17 @@ daemon_submit :: proc(
 	steer := false, is_new := false, by := "", cli_prompt := "",
 	prompt_at := -1, // answers a reply already in the chat (daemon_relay_turn, group_chat.odin)
 	before := "", // if it has to wait: in front of this queued message (followup_queue.odin)
+	no_queue := false, // .Queue then means it was not sent and not kept (agent_send.odin)
 ) -> Send_Choice {
 	if len(by) == 0 && prompt_at < 0 do d.state.threads[tidx].relay_held = false // the person (or a schedule) speaks again
 	th := &d.state.threads[tidx]
 	// A message from its parent or a child says who it is from (group_chat.odin).
 	cli_prompt := cli_prompt
-	if prompt_at < 0 && len(cli_prompt) == 0 && group_relative(d, th, by) do cli_prompt = fam_frame_message(.Message, fam_session_title(d, by), by, prompt)
+	if prompt_at < 0 && len(cli_prompt) == 0 && group_relative(d, th, by) {
+		asked := prompt
+		if by == th.parent_id && len(th.result_schema) > 0 do asked = fmt.tprintf("%s\n\nWhen you are done, hand in the new result with diri_submit_result, in the same shape as before.", prompt) // session_result.odin
+		cli_prompt = fam_frame_message(.Message, fam_session_title(d, by), by, asked)
+	}
 	choice := live_choose(d, th, spec, cwd, steer)
 	if steer || choice == .Live {
 		reflex_sidecar_abort_for_thread(th.id)
@@ -334,7 +352,7 @@ daemon_submit :: proc(
 	// Replies posted here for this agent go in front of what it is sent (group_chat.odin).
 	relayed := prompt_at >= 0 ? prompt : group_relay_prompt(&d.state, tidx, len(cli_prompt) > 0 ? cli_prompt : prompt)
 	if choice == .Live {
-		if live_send(d, tidx, spec, prompt, cwd, atts, turn_by, relayed, prompt_at) {
+		if live_send(d, tidx, spec, prompt, cwd, atts, turn_by, relayed, prompt_at, by, no_resend = no_queue) {
 			th = &d.state.threads[tidx]
 			if prompt_at < 0 do group_task_from(th, by)
 			group_relay_taken(&d.state, th.id)
@@ -345,19 +363,20 @@ daemon_submit :: proc(
 		if choice == .Live do choice = .Queue // it is between two turns
 	}
 	if choice == .Queue {
+		if no_queue do return choice
 		if prompt_at >= 0 do return choice // never queued: daemon_relay_pump tries again when the turn ends
 		_ = daemon_enqueue_message(d, tidx, spec, prompt, cwd, atts, by, steer && len(by) == 0, before)
 	} else {
 		if prompt_at < 0 do group_task_from(th, by)
 		group_relay_taken(&d.state, th.id)
-		daemon_launch_thread_turn(d, tidx, spec, prompt, cwd, atts, is_new, cli_prompt_override = relayed, turn_by = turn_by, prompt_at = prompt_at)
+		daemon_launch_thread_turn(d, tidx, spec, prompt, cwd, atts, is_new, user_mention = prompt_at < 0 ? fam_from_mention(th, by) : {}, cli_prompt_override = relayed, turn_by = turn_by, prompt_at = prompt_at)
 	}
 	return choice
 }
 
 // Writes the message to the running process and shows it in the chat. False = nothing was sent.
 @(private = "file")
-live_send :: proc(d: ^Daemon, tidx: int, spec: Model_Spec, prompt, cwd: string, atts: []string, turn_by, cli_prompt: string, prompt_at := -1) -> bool {
+live_send :: proc(d: ^Daemon, tidx: int, spec: Model_Spec, prompt, cwd: string, atts: []string, turn_by, cli_prompt: string, prompt_at := -1, by := "", no_resend := false) -> bool {
 	th := &d.state.threads[tidx]
 	ji := daemon_find_job(d, th.id)
 	if ji < 0 do return false
@@ -370,8 +389,9 @@ live_send :: proc(d: ^Daemon, tidx: int, spec: Model_Spec, prompt, cwd: string, 
 		d.journal.pending_jid = journal_new_jid()
 	}
 
+	was_busy := live_unread(job) > 0 || !l.idle
 	launch_spec := model_resolve_for_launch(spec)
-	m := Live_Msg{model = strings.clone(launch_spec.id), effort = launch_spec.effort}
+	m := Live_Msg{model = strings.clone(launch_spec.id), effort = launch_spec.effort, no_resend = no_resend && was_busy}
 	sent := false
 	switch l.way {
 	case .None:
@@ -381,13 +401,13 @@ live_send :: proc(d: ^Daemon, tidx: int, spec: Model_Spec, prompt, cwd: string, 
 	case .Codex_Turn:
 		m.text = strings.clone(cli)
 		m.images = codex_server_images(atts)
-		sent = codex_server_live_send(job, &m, live_unread(job) > 0 || !l.idle)
+		sent = codex_server_live_send(job, &m, was_busy)
 	case .Acp_Prompt:
 		m.key, sent = acp_live_send(job, cli)
 	case .Pi_Rpc:
 		m.text = strings.clone(cli)
 		m.images = pi_pack_images(atts)
-		sent = pi_live_send(job, &m, live_unread(job) > 0 || !l.idle)
+		sent = pi_live_send(job, &m, was_busy)
 	}
 	if !sent {
 		live_msg_destroy(&m)
@@ -397,13 +417,14 @@ live_send :: proc(d: ^Daemon, tidx: int, spec: Model_Spec, prompt, cwd: string, 
 	delete(l.suggestion)
 	l.suggestion = ""
 	fam_turn_started(th, turn_by)
-	m.idx = daemon_append_turn(d, th, spec, prompt, cwd, atts, {}, false, prompt_at)
+	m.idx = daemon_append_turn(d, th, spec, prompt, cwd, atts, prompt_at < 0 ? fam_from_mention(th, by) : {}, false, prompt_at)
 	th.running = true
 	l.idle = false
 	l.idle_ms = 0
 	append(&l.msgs, m)
-	daemon_save_state(d)
-	daemon_broadcast_state(d)
+	turn_resume_on_start(d, th, m.idx, spec, daemon_thread_cwd(d, th, cwd))
+	daemon_save_soon(d) // daemon_fleet.odin
+	daemon_state_soon(d)
 	return true
 }
 
@@ -487,14 +508,68 @@ live_taken :: proc(d: ^Daemon, job: ^Daemon_Job, key: string) -> bool {
 	l.idle = false
 	l.idle_ms = 0
 	th.running = true
-	daemon_save_state(d)
-	daemon_broadcast_state(d)
+	daemon_save_soon(d)
+	daemon_state_soon(d)
 	return true
 }
 
 live_take_all :: proc(d: ^Daemon, job: ^Daemon_Job) {
 	if !job.live.ready do return
 	for live_unread(job) > 0 do if !live_taken(d, job, "") do break
+}
+
+// Drops unread tool steers (`no_resend`) once the running turn ended without reading them:
+// removes their unanswered message pair from the chat and tells the parent (agent_send.odin).
+live_drop_no_resend :: proc(d: ^Daemon, job: ^Daemon_Job) -> int {
+	l := &job.live
+	tidx := store_find_thread(&d.state, job.thread_id)
+	dropped := 0
+	i := 0
+	for i < len(l.msgs) {
+		m := &l.msgs[i]
+		if m.taken || m.own || !m.no_resend {
+			i += 1
+			continue
+		}
+		asst_idx := m.idx
+		live_msg_destroy(m)
+		ordered_remove(&l.msgs, i)
+		dropped += 1
+		if tidx >= 0 {
+			th := &d.state.threads[tidx]
+			if asst_idx >= 0 && asst_idx < len(th.messages) && asst_idx != job.msg_idx &&
+			   !th.messages[asst_idx].from_user && len(th.messages[asst_idx].text) == 0 && len(th.messages[asst_idx].steps) == 0 {
+				lo := asst_idx
+				if asst_idx > 0 && asst_idx - 1 > job.msg_idx && th.messages[asst_idx - 1].from_user {
+					lo = asst_idx - 1
+				}
+				hi := asst_idx + 1
+				removed := hi - lo
+				journal_daemon_cut_range(d, th, lo, hi)
+				for k := hi - 1; k >= lo; k -= 1 {
+					store_message_destroy(&th.messages[k])
+					ordered_remove(&th.messages, k)
+				}
+				if job.msg_idx >= hi do job.msg_idx -= removed
+				for &other in l.msgs do if other.idx >= hi do other.idx -= removed
+				if th.pending_ask.msg_idx >= hi do th.pending_ask.msg_idx -= removed
+				for &a in th.tool_approvals do if a.msg_idx >= hi do a.msg_idx -= removed
+				for &sc in th.setup_cards do if sc.after_msg >= hi do sc.after_msg -= removed
+			}
+		}
+	}
+	if dropped > 0 && tidx >= 0 {
+		th := &d.state.threads[tidx]
+		if len(th.parent_id) > 0 {
+			parent := strings.clone(th.parent_id, context.temp_allocator)
+			cid := strings.clone(th.id, context.temp_allocator)
+			mid := strings.clone(len(th.model_id) > 0 ? th.model_id : DEFAULT_MODEL_ID, context.temp_allocator)
+			group_relay_post(d, parent, cid, mid, AGENT_STEER_UNREAD, .Message, agent_only = true)
+		}
+		daemon_save_state(d)
+		daemon_broadcast_state(d)
+	}
+	return dropped
 }
 
 // Before output of the main agent is added to a reply. After its turn ended and with nothing asked,
@@ -534,6 +609,7 @@ live_on_output :: proc(d: ^Daemon, job: ^Daemon_Job) {
 		for &m in l.msgs do if m.idx >= at do m.idx += 1
 		if th.pending_ask.msg_idx >= at do th.pending_ask.msg_idx += 1
 		for &a in th.tool_approvals do if a.msg_idx >= at do a.msg_idx += 1
+		for &sc in th.setup_cards do if sc.after_msg >= at do sc.after_msg += 1
 		inject_at(&l.msgs, mi, Live_Msg{idx = at, taken = true, own = true, model = strings.clone(job.model_id), effort = l.effort})
 		live_point_at(d, th, job, at)
 	}
@@ -557,19 +633,21 @@ live_settle :: proc(d: ^Daemon, job: ^Daemon_Job, next_is_new: bool) {
 	l.fresh = l.fresh || next_is_new
 	th.running = false
 	th.updated_at = diri_now_unix()
-	delete(th.last_provider)
-	th.last_provider = strings.clone(provider_name(job.provider))
+	th.last_provider = job.provider
 	if job.codex == nil && job.acp == nil do daemon_usage_on_job_finish(d, th, job.provider)
 	journal_daemon_turn_end(d, th, job)
+	turn_resume_on_finish(d, th.id, true)
 	// The reply is finished even though the process goes on: its parent gets it now, not when the
 	// background work ends (live_finish no longer does it).
+	_ = daemon_notify_completion_on_finish(d, th.id, job.stopped_by_user, job.exit_code)
 	th = daemon_deliver_to_parent(d, job)
 	fam_turn_finished(d, th, job)
 	th.relay_check = true // group_chat.odin
-	l.drain = len(th.queued) > 0 && !job.stopped_by_user && th.limit.resume_at == 0
-	daemon_save_state(d)
+	if job.failed do auto_resume_on_finish(th, job, th.updated_at) // the connection went; auto_resume.odin
+	l.drain = len(th.queued) > 0 && !job.stopped_by_user && th.limit.resume_at == 0 && !auto_resume_holds_queue(th, job)
+	daemon_save_soon(d)
 	daemon_broadcast_done(d, th, job.msg_idx)
-	daemon_broadcast_state(d)
+	daemon_state_soon(d)
 }
 
 // The process of a turn that already ended is gone: only what waited for it is left to do.
@@ -586,10 +664,11 @@ live_finish :: proc(d: ^Daemon, job: ^Daemon_Job) -> (drain_tid: string) {
 	job.exit_code = 0 // the reply went to the parent when the turn ended (live_settle)
 	th.relay_check = true // the process held the next turn back (group_chat.odin)
 	ask_on_job_gone(d, job)
-	daemon_save_state(d)
+	turn_resume_on_finish(d, th.id, !job.stopped_by_user)
+	daemon_save_soon(d)
 	daemon_broadcast_done(d, th, job.msg_idx)
-	daemon_broadcast_state(d)
-	if !job.stopped_by_user && len(th.queued) > 0 && th.limit.resume_at == 0 do drain_tid = strings.clone(th.id, context.temp_allocator)
+	daemon_state_soon(d)
+	if !job.stopped_by_user && len(th.queued) > 0 && th.limit.resume_at == 0 && !auto_resume_holds_queue(th, job) do drain_tid = strings.clone(th.id, context.temp_allocator)
 	return drain_tid
 }
 
@@ -614,7 +693,7 @@ live_tick :: proc(d: ^Daemon, job: ^Daemon_Job) {
 	l := &job.live
 	if job.exited || l.way == .None do return
 	now := live_now_ms()
-	if l.replay_ms > 0 && now > l.replay_ms {
+	if l.replay_ms > 0 && now > l.replay_ms && !job.remote_replay {
 		l.replay_ms = 0
 		for &m in l.msgs do m.replay = false
 		if l.fresh && !l.idle && live_unread(job) == 0 do live_settle(d, job, true)
@@ -637,15 +716,15 @@ live_tick :: proc(d: ^Daemon, job: ^Daemon_Job) {
 		if job.codex != nil do codex_server_close(job)
 		else if job.pi != nil do pi_close(job)
 		else do ask_job_close_stdin(job)
-		daemon_broadcast_state(d)
+		daemon_state_soon(d)
 	}
-	if tidx := store_find_thread(&d.state, job.thread_id); tidx >= 0 && live_main_busy(job) {
+	if tidx := store_find_thread_near(&d.state, job.thread_id, &job.thread_at); tidx >= 0 && live_main_busy(job) {
 		th := &d.state.threads[tidx]
 		spec := model_spec_by_id(job.model_id)
 		spec.effort = l.effort
 		if ok := live_takes_input(th, job, spec, "") || !live_may_lose(th, job); ok != l.steer_was {
 			l.steer_was = ok
-			daemon_broadcast_state(d)
+			daemon_state_soon(d)
 		}
 	}
 }
@@ -780,6 +859,11 @@ live_claude_line :: proc(d: ^Daemon, job: ^Daemon_Job, line: string) -> bool {
 			tasks, _ := obj["tasks"].(json.Array)
 			l.bg = len(tasks)
 			l.idle_ms = 0
+			if commands := live_commands_write(tasks); commands != l.commands {
+				delete(l.commands)
+				l.commands = strings.clone(commands)
+				daemon_broadcast_state(d)
+			}
 		case "task_started":
 			// A command can only move to the background once it is registered.
 			if l.want_bg && live_unread(job) > 0 && !json_obj_bool(obj, "is_backgrounded", true) {
@@ -789,6 +873,36 @@ live_claude_line :: proc(d: ^Daemon, job: ^Daemon_Job, line: string) -> bool {
 		}
 	}
 	return false
+}
+
+// The commands an agent left running, for the apps: "<started, unix s>\x1f<name>" each, "\x1e" between.
+// Subagents are background tasks too; the apps know those from the chat (subagents.odin).
+@(private = "file")
+live_commands_write :: proc(tasks: json.Array) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	for v in tasks {
+		o := v.(json.Object) or_continue
+		if json_obj_str(o, "task_type", "") != "local_bash" do continue
+		if strings.builder_len(sb) > 0 do strings.write_byte(&sb, 0x1e)
+		fmt.sbprintf(&sb, "%d\x1f", json_obj_i64(o, "start_time", 0) / 1000)
+		for r in clip_utf8(strings.trim_space(json_obj_str(o, "description", "")), 160) do strings.write_rune(&sb, r < ' ' ? ' ' : r)
+	}
+	return strings.to_string(sb)
+}
+
+Live_Command :: struct {
+	name:  string, // a view; "" = it has none
+	since: i64,    // unix s, 0 = not known
+}
+
+// The next of a thread's running commands.
+live_command_next :: proc(it: ^string) -> (c: Live_Command, ok: bool) {
+	rec := strings.split_iterator(it, "\x1e") or_return
+	i := strings.index_byte(rec, 0x1f)
+	if i < 0 do return
+	c.since, _ = strconv.parse_i64(rec[:i], 10)
+	c.name = rec[i + 1:]
+	return c, true
 }
 
 // On a `result`: keep the process for its background work or for a message it has yet to read?
@@ -829,6 +943,8 @@ live_handoff_write :: proc(sb: ^strings.Builder, job: ^Daemon_Job) {
 	fmt.sbprintf(sb, `,"live":{{"way":%d,"ready":%v,"idle":%v,"fresh":%v,"turn_ended":%v,"drain":%v,"want_bg":%v,"bg":%d,"saw_sub":%v,"effort":%d,"seq":%d,"msgs":`,
 		int(l.way), l.ready, l.idle, l.fresh, l.turn_ended, l.drain, l.want_bg, l.bg, l.saw_sub, int(l.effort), l.seq)
 	live_write_msgs(sb, job)
+	strings.write_string(sb, `,"commands":`)
+	json_write_str(sb, l.commands)
 	list :: proc(sb: ^strings.Builder, name: string, set: []string) {
 		fmt.sbprintf(sb, `,"%s":[`, name)
 		for s, i in set {
@@ -846,7 +962,7 @@ live_write_msgs :: proc(sb: ^strings.Builder, job: ^Daemon_Job) {
 	strings.write_byte(sb, '[')
 	for &m, i in job.live.msgs {
 		if i > 0 do strings.write_byte(sb, ',')
-		fmt.sbprintf(sb, `{{"idx":%d,"taken":%v,"own":%v,"effort":%d,"key":`, m.idx, m.taken, m.own, int(m.effort))
+		fmt.sbprintf(sb, `{{"idx":%d,"taken":%v,"own":%v,"no_resend":%v,"effort":%d,"key":`, m.idx, m.taken, m.own, m.no_resend, int(m.effort))
 		json_write_str(sb, m.key)
 		strings.write_string(sb, `,"model":`)
 		json_write_str(sb, m.model)
@@ -865,6 +981,7 @@ live_read_msgs :: proc(o: json.Object, job: ^Daemon_Job) {
 		mo := v.(json.Object) or_continue
 		append(&job.live.msgs, Live_Msg{
 			idx = json_obj_int(mo, "idx", -1), taken = json_obj_bool(mo, "taken", true), own = json_obj_bool(mo, "own", false),
+			no_resend = json_obj_bool(mo, "no_resend", false),
 			effort = Effort_Level(clamp(json_obj_int(mo, "effort", 0), 0, int(max(Effort_Level)))),
 			key = strings.clone(json_obj_str(mo, "key", "")), model = strings.clone(json_obj_str(mo, "model", "")),
 			text = strings.clone(json_obj_str(mo, "text", "")), images = strings.clone(json_obj_str(mo, "images", "")),
@@ -907,6 +1024,7 @@ live_handoff_read :: proc(o: json.Object, job: ^Daemon_Job) {
 	l.want_bg = json_obj_bool(a, "want_bg", false)
 	l.saw_sub = json_obj_bool(a, "saw_sub", false)
 	l.bg = json_obj_int(a, "bg", 0)
+	l.commands = strings.clone(json_obj_str(a, "commands", ""))
 	l.seq = json_obj_int(a, "seq", 0)
 	live_read_msgs(a, job)
 	tools, _ := a["tools"].(json.Array)

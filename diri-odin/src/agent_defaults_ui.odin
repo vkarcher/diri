@@ -17,23 +17,22 @@ Agent_Def_Menu :: enum u8 {
 }
 
 @(private = "file")
-AGENT_DEF_OPT_MAX :: 16
+AGENT_DEF_OPT_MAX :: 256 // a menu taller than the page scrolls
 @(private = "file")
 AGENT_DEF_ACP_MAX :: 24
 
 @(private = "file")
-AGENT_DEF_PROVS := [3]Agent_Provider{.Claude, .Codex, .Gemini}
+AGENT_DEF_PROVS := [4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}
 
 // 3 text fields per built-in provider: 0 = binary_path, 1 = extra_args, 2 = env_vars.
 @(private = "file")
 AGENT_DEF_FIELDS_PER :: 3
 
-@(private = "file")
 Agent_Def_UI :: struct {
 	synced:        bool,
 	probed:        bool,
-	fields:        [3 * AGENT_DEF_FIELDS_PER]Text_Field,
-	focus_slot:    int, // -1 = none, 0..8 = prov*3 + kind
+	fields:        [4 * AGENT_DEF_FIELDS_PER]Text_Field,
+	focus_slot:    int, // -1 = none, 0..11 = prov*3 + kind
 	menu:          Agent_Def_Menu,
 	menu_idx:      int,
 	menu_r:        Rect,
@@ -41,18 +40,20 @@ Agent_Def_UI :: struct {
 	opt_ids:       [AGENT_DEF_OPT_MAX]string,
 	opt_eff:       [AGENT_DEF_OPT_MAX]Effort_Level,
 	opt_n:         int,
-	toggle_r:      [3]Rect,
-	check_r:       [3]Rect,
-	model_r:       [3]Rect,
-	effort_r:      [3]Rect,
-	field_r:       [3 * AGENT_DEF_FIELDS_PER]Rect,
-	field_tx:      [3 * AGENT_DEF_FIELDS_PER]f32,
+	menu_scroll:   f32,
+	menu_full_h:   f32,
+	menu_opened:   bool, // just opened: scroll to the current choice
+	toggle_r:      [4]Rect,
+	check_r:       [4]Rect,
+	model_r:       [4]Rect,
+	effort_r:      [4]Rect,
+	field_r:       [4 * AGENT_DEF_FIELDS_PER]Rect,
+	field_tx:      [4 * AGENT_DEF_FIELDS_PER]f32,
 	acp_r:         [AGENT_DEF_ACP_MAX]Rect,
 	acp_ids:       [AGENT_DEF_ACP_MAX]string,
 	acp_n:         int,
 }
 
-@(private = "file")
 g_adui := Agent_Def_UI{focus_slot = -1}
 
 @(private = "file")
@@ -90,7 +91,7 @@ adui_send_daemon :: proc(
 	send_bin := false,
 	send_env := false,
 ) {
-	if !app.client.connected do return
+	if !daemon_client_connected(&app.client) do return
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, `{"op":"agent_defaults_set","agent":`)
 	json_write_str(&sb, provider_name(p))
@@ -125,7 +126,7 @@ adui_send_daemon :: proc(
 
 @(private = "file")
 adui_send_acp_toggle :: proc(app: ^App_State, acp_id: string, on: bool) {
-	if !app.client.connected do return
+	if !daemon_client_connected(&app.client) do return
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, `{"op":"agent_defaults_set","acp_agent":`)
 	json_write_str(&sb, acp_id)
@@ -210,7 +211,7 @@ adui_diag_text :: proc(d: Agent_Diag, p: Agent_Provider) -> (text: string, dot_c
 agent_defaults_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, px, y0, pw: f32, vp: Rect, th: ^Theme, mx, my: f32, is_top: bool, out_ime: ^[4]f32 = nil) -> f32 {
 	u := &g_adui
 	if !u.synced do agent_defaults_ui_sync()
-	for i in 0 ..< 3 {
+	for i in 0 ..< len(AGENT_DEF_PROVS) {
 		u.toggle_r[i], u.check_r[i], u.model_r[i], u.effort_r[i] = {}, {}, {}, {}
 	}
 	for k in 0 ..< len(u.field_r) do u.field_r[k] = {}
@@ -234,7 +235,7 @@ agent_defaults_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, px, y0, pw
 
 		// Provider header row: logo + name + enable/disable switch
 		logo := model_logo_for_provider(p)
-		if logo >= 0 do draw_agent_logo(dl, logo, px + 7, cy + 11, 13.5, agent_logo_tint(logo, th))
+		if logo != .None do draw_agent_logo(dl, logo, px + 7, cy + 11, 13.5, agent_logo_tint(logo, th))
 		draw_text_ellipsized(dl, agent_provider_label(p), px + 23, Rect{px + 23, cy, pw - 70, 22}, pw - 70, 13.5, enabled ? th.text : th.text_muted, .Medium)
 
 		sw_r := Rect{px + pw - 34.0, cy + 1.0, 34.0, 20.0}
@@ -365,15 +366,31 @@ agent_defaults_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, px, y0, pw
 		h := f32(n) * 30 + 12
 		my_y := anchor.y + anchor.h + 4
 		if my_y + h > vp.y + vp.h && anchor.y - 4 - h >= vp.y do my_y = anchor.y - 4 - h
+		u.menu_full_h = h
+		if h > vp.h - 16 {
+			h, my_y = vp.h - 16, vp.y + 8
+		} else if my_y + h > vp.y + vp.h && h > anchor.y - 4 - vp.y {
+			my_y = vp.y + vp.h - h - 8 // fits on neither side of its button
+		}
+		if u.menu_opened do u.menu_scroll = f32(cur) * 30 + 21 - h * 0.5
+		u.menu_opened = false
+		u.menu_scroll = clamp(u.menu_scroll, 0, max(0, u.menu_full_h - h))
 		u.menu_r = Rect{anchor.x, my_y, anchor.w, h}
 		draw_surface(dl, u.menu_r, 4, 12.0, th, 2)
+		old_clip, old_fade := dl.clip, dl.fade
+		defer dl.clip, dl.fade = old_clip, old_fade
+		if u.menu_full_h > h {
+			_ = clip_push(dl, u.menu_r)
+			_ = scroll_fade_push(dl, u.menu_r, u.menu_scroll, u.menu_full_h)
+		}
 		for k in 0 ..< n {
-			ir := Rect{u.menu_r.x + 6, u.menu_r.y + 6 + f32(k) * 30, u.menu_r.w - 12, 28}
-			h_on := live && rect_contains(ir, mx, my)
+			ir := Rect{u.menu_r.x + 6, u.menu_r.y + 6 + f32(k) * 30 - u.menu_scroll, u.menu_r.w - 12, 28}
+			u.opt_r[k] = ir
+			if ir.y + ir.h < u.menu_r.y || ir.y > u.menu_r.y + u.menu_r.h do continue
+			h_on := live && rect_contains(u.menu_r, mx, my) && rect_contains(ir, mx, my)
 			if h_on do draw_rect(dl, ir, th.hover_fill, 8.0)
 			draw_text_ellipsized(dl, labels[k], ir.x + 10, ir, max(0, ir.w - 34), 12.5, (h_on || k == cur) ? th.text : th.text_secondary, .Regular)
 			if k == cur do draw_text_right(dl, "✓", ir, 10, 12.0, th.text_secondary, .Regular)
-			u.opt_r[k] = ir
 		}
 		u.opt_n = n
 	}
@@ -405,7 +422,7 @@ agent_defaults_settings_click :: proc(app: ^App_State, x, y: f32) -> bool {
 	if u.menu != .None {
 		p := AGENT_DEF_PROVS[u.menu_idx]
 		for k in 0 ..< u.opt_n {
-			if rect_contains(u.opt_r[k], x, y) {
+			if rect_contains(u.menu_r, x, y) && rect_contains(u.opt_r[k], x, y) {
 				if u.menu == .Model {
 					agent_defaults_set_model(p, u.opt_ids[k])
 					adui_send_daemon(app, p, send_model = true)
@@ -438,12 +455,14 @@ agent_defaults_settings_click :: proc(app: ^App_State, x, y: f32) -> bool {
 			u.focus_slot = -1
 			u.menu = .Model
 			u.menu_idx = i
+			u.menu_opened = true
 			return true
 		}
 		if hit(u.effort_r[i], x, y) {
 			u.focus_slot = -1
 			u.menu = .Effort
 			u.menu_idx = i
+			u.menu_opened = true
 			return true
 		}
 		for fk in 0 ..< AGENT_DEF_FIELDS_PER {
@@ -471,7 +490,14 @@ agent_defaults_settings_click :: proc(app: ^App_State, x, y: f32) -> bool {
 
 @(private = "file")
 adui_active :: proc(app: ^App_State) -> bool {
-	return app.settings_tab == 0 && g_set_gen.sub == .Agents && behavior_is_open(&app.beh, ID_SETTINGS_DIALOG)
+	return app.settings_tab == .General && g_set_gen.sub == .Agents && settings_on_top(app)
+}
+
+agent_defaults_settings_wheel :: proc(app: ^App_State, x, y, dy: f32) -> bool {
+	u := &g_adui
+	if !adui_active(app) || u.menu == .None || !rect_contains(u.menu_r, x, y) do return false
+	u.menu_scroll -= dy // kept in range when drawn
+	return true
 }
 
 agent_defaults_settings_escape :: proc(app: ^App_State) -> bool {
@@ -511,12 +537,17 @@ agent_defaults_settings_key :: proc(app: ^App_State, ev: Event) -> bool {
 	}
 	f := &u.fields[u.focus_slot]
 	before := strings.clone(field_str(f), context.temp_allocator)
-	if field_handle_event(f, ev) {
-		after := field_str(f)
-		if after != before do adui_commit_field(app, u.focus_slot, after)
-		return true
+	h := field_history_for(f)
+	field_history_sync(h, app.elapsed_sec)
+	// ⌘X/⌘C/⌘V/⌘A/⌘Z: edit_dispatch never edits under an overlay, so the page applies them itself.
+	if cmd := edit_cmd_from_key(ev.key, ev.mods); cmd != .None {
+		_, _ = edit_field_apply(f, cmd, false, h, app.elapsed_sec)
+	} else if !field_handle_event(f, ev) {
+		return false
 	}
-	return false
+	after := field_str(f)
+	if after != before do adui_commit_field(app, u.focus_slot, after)
+	return true
 }
 
 agent_defaults_settings_text :: proc(app: ^App_State, ev: Event) -> bool {
@@ -525,6 +556,7 @@ agent_defaults_settings_text :: proc(app: ^App_State, ev: Event) -> bool {
 	if u.focus_slot < 0 || u.focus_slot >= len(u.fields) do return false
 	f := &u.fields[u.focus_slot]
 	before := strings.clone(field_str(f), context.temp_allocator)
+	if ev.kind == .Text do field_history_sync(field_history_for(f), app.elapsed_sec)
 	if field_handle_event(f, ev) {
 		after := field_str(f)
 		if after != before do adui_commit_field(app, u.focus_slot, after)

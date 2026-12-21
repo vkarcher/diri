@@ -92,6 +92,61 @@ test_gemini_accounts_lifecycle :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(ra_read(live), "tok-1-refreshed"))
 }
 
+// agy 1.6 saves new logins as antigravity-oauth-token-unified: Diri sees them, in the live home
+// and in a slot, and switching accounts writes the file agy reads.
+@(test)
+test_gemini_accounts_unified_token :: proc(t: ^testing.T) {
+	root := ra_make_temp_dir("gemu")
+	defer { _ = os.remove_all(root); delete(root) }
+	home := fmt.tprintf("%s/home", root)
+	dir := fmt.tprintf("%s/data", root)
+	_ = os.make_directory_all(home)
+	_ = os.make_directory_all(dir)
+
+	// Neither: the older name. One: that one. Both: the newer.
+	legacy := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token", home)
+	live := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token-unified", home)
+	testing.expect_value(t, gemini_token_path(home), legacy)
+	ra_write(legacy, `{"token":"old","id_token_email":"old@example.com"}`)
+	testing.expect_value(t, gemini_token_path(home), legacy)
+	ra_write(live, `{"token":"tok-1","id_token_email":"one@example.com"}`)
+	past := time.time_add(time.now(), -time.Hour)
+	_ = os.change_times(legacy, past, past)
+	testing.expect_value(t, gemini_token_path(home), live)
+	_ = os.change_times(live, time.time_add(past, -time.Hour), time.time_add(past, -time.Hour))
+	testing.expect_value(t, gemini_token_path(home), legacy)
+	_ = os.remove(legacy)
+	testing.expect_value(t, gemini_token_path(home), live)
+
+	s: Accounts_Store
+	s.home = home
+	accounts_load(&s, dir)
+	defer {
+		accounts_clear(&s)
+		delete(s.dir)
+		delete(s.accounts)
+		delete(s.host_assigns)
+		delete(s.diri1_done)
+	}
+
+	id2, _, ok := accounts_add(&s, .Gemini)
+	testing.expect(t, ok)
+	testing.expect_value(t, accounts_count(&s, .Gemini), 2)
+	a1 := accounts_find(&s, s.active[.Gemini])
+	testing.expect(t, a1 != nil && a1.has_login)
+
+	a2 := accounts_find(&s, id2)
+	slot2 := accounts_slot_dir(&s, a2)
+	ra_write(fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token-unified", slot2), `{"token":"tok-2","id_token_email":"two@example.com"}`)
+	testing.expect(t, accounts_refresh(&s))
+	testing.expect(t, a2.has_login)
+	testing.expect_value(t, a2.name, "two@example.com")
+
+	testing.expect(t, accounts_activate(&s, a2))
+	testing.expect(t, strings.contains(ra_read(live), "tok-2"))
+	testing.expect(t, !os.exists(legacy))
+}
+
 @(test)
 test_host_account_assign_persistence :: proc(t: ^testing.T) {
 	root := ra_make_temp_dir("hassign")
@@ -459,7 +514,7 @@ test_remote_host_accounts_ui_frames :: proc(t: ^testing.T) {
 	defer {
 		diri_os_wake_owner_only(false)
 		for g_app.beh.overlay_count > 0 do behavior_dismiss_top(&g_app.beh)
-		g_app.settings_tab = 0
+		g_app.settings_tab = .General
 		g_app.dark_mode = true
 		delete(g_remote.hosts)
 		delete(g_remote.conns)
@@ -565,7 +620,7 @@ test_remote_host_accounts_ui_frames :: proc(t: ^testing.T) {
 	replace_str(&s.active[.Gemini], g1_id)
 
 	_ = behavior_open_overlay(&g_app.beh, Overlay_Layer{id = ID_SETTINGS_DIALOG, kind = .Modal})
-	g_app.settings_tab = SETTINGS_TAB_HOSTS
+	g_app.settings_tab = .Hosts
 	settle(&f)
 	testing.expect(t, g_rset.acc_r[0].w > 0)
 	shot(&f, png, has_png, "01-hosts-default-dark")
@@ -583,13 +638,13 @@ test_remote_host_accounts_ui_frames :: proc(t: ^testing.T) {
 	shot(&f, png, has_png, "03-hosts-assigned-dark")
 
 	// Switch to Settings › Accounts to verify Gemini section, 3 buttons, and "On forge" status.
-	g_app.settings_tab = SETTINGS_TAB_ACCOUNTS
+	g_app.settings_tab = .Accounts
 	settle(&f)
 	shot(&f, png, has_png, "04-accounts-gemini-dark")
 
 	// Light mode check on Hosts with popover open.
 	g_app.dark_mode = false
-	g_app.settings_tab = SETTINGS_TAB_HOSTS
+	g_app.settings_tab = .Hosts
 	settle(&f)
 	click(&f, g_rset.acc_r[0].x + 20, g_rset.acc_r[0].y + g_rset.acc_r[0].h * 0.5)
 	shot(&f, png, has_png, "05-hosts-popover-light")

@@ -1,10 +1,12 @@
 package diri
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "core:time/datetime"
 import "core:time/timezone"
@@ -181,6 +183,24 @@ test_sched_parse_phrases :: proc(t: ^testing.T) {
 		got := sched_detect(fmt.tprintf("%s, do it", c.text), now, UTC, false)
 		testing.expectf(t, got.ok && got.rule == c.rule, "%q: %v, want %v", c.text, got.rule, c.rule)
 	}
+
+	// Long drafts (>512 B window fast path & >8000 B bail-out) keep exact parity.
+	filler := strings.repeat("review the invoice ledger rounding logic carefully; ", 20, context.temp_allocator) // >1000 B
+	long_lead := fmt.tprintf("every weekday at 9:00, %s", filler)
+	got_ll := sched_detect(long_lead, now, UTC, false)
+	testing.expect(t, got_ll.ok, "long draft with leading schedule phrase should detect")
+	testing.expect_value(t, sched_rule_label(got_ll.rule, UTC), "Every weekday at 9:00")
+	testing.expect_value(t, got_ll.task, strings.trim_space(filler))
+
+	long_tail := fmt.tprintf("%s every weekday at 9:00", strings.trim_space(filler))
+	got_lt := sched_detect(long_tail, now, UTC, false)
+	testing.expect(t, got_lt.ok, "long draft with trailing schedule phrase should detect")
+	testing.expect_value(t, sched_rule_label(got_lt.rule, UTC), "Every weekday at 9:00")
+
+	long_plain := strings.repeat("please look at the failing invoice tests; ", 30, context.temp_allocator)
+	testing.expect(t, !sched_detect(long_plain, now, UTC, false).ok, "long plain draft stays a message")
+	too_long := fmt.tprintf("every weekday at 9:00, %s", strings.repeat("abcdefghij", 900, context.temp_allocator))
+	testing.expect(t, !sched_detect(too_long, now, UTC, false).ok, ">8000 B draft stays a message")
 }
 
 @(test)
@@ -416,6 +436,12 @@ test_sched_catch_up_reasons_and_window :: proc(t: ^testing.T) {
 	d.schedules.sleep_from = utc(2026, 12, 7, 23, 0)
 	d.schedules.sleep_to = utc(2026, 12, 8, 9, 40)
 	d.schedules.now_override = utc(2026, 12, 8, 9, 40)
+	sched_tick(d)
+	testing.expect_value(t, g_test_launches, 1) // one at a time
+	d.schedules.now_override += 5
+	sched_tick(d)
+	testing.expect_value(t, g_test_launches, 1)
+	d.schedules.now_override += 5
 	sched_tick(d)
 	testing.expect_value(t, len(a.runs), 1)
 	testing.expect_value(t, a.runs[0].why, Sched_Why.Asleep)
@@ -850,4 +876,107 @@ test_sched_run_paused_for_a_limit_is_not_done :: proc(t: ^testing.T) {
 	sched_tick(d)
 	testing.expect_value(t, s.runs[0].state, Sched_Run_State.Done)
 	testing.expect_value(t, s.runs[0].result, "Finished the rest.")
+}
+
+// The whole way from the clocks: a night asleep, then five schedules came due. Nothing starts in
+// the first seconds, then one at a time, and each says the Mac was asleep.
+@(test)
+test_sched_waking_starts_them_one_at_a_time :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	dir := scratch_dir("wake")
+	defer os.remove_all(dir)
+	evening, morning := utc(2026, 12, 7, 23, 0), utc(2026, 12, 8, 9, 40)
+	d := test_daemon(dir, evening)
+	defer test_daemon_free(d)
+	g_test_launches = 0
+	for h in 4 ..< 9 do _ = op(d, fmt.tprintf(`{{"op":"sched_upsert","when":"every day at 0%d:00","prompt":"p%d"}`, h, h))
+	daemon_sleep_tick(d, evening, 1000)
+	sched_tick(d)
+
+	daemon_sleep_tick(d, morning, 3000) // two seconds awake, ten hours and forty minutes later
+	for s in 0 ..< i64(60) {
+		d.schedules.now_override = morning + s
+		sched_tick(d)
+		if s < SCHED_LATE_GAP_S do testing.expect_value(t, g_test_launches, 0)
+		testing.expect(t, g_test_launches <= int(s / SCHED_LATE_GAP_S), "one at a time")
+	}
+	testing.expect_value(t, g_test_launches, 5)
+	for &s in d.schedules.list do testing.expect_value(t, s.runs[0].why, Sched_Why.Asleep)
+}
+
+// The clock was two hours ahead on waking and is put right while a late run still waits: nothing is
+// held for two hours.
+@(test)
+test_sched_clock_set_back_holds_nothing :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	dir := scratch_dir("setback")
+	defer os.remove_all(dir)
+	evening, right := utc(2026, 12, 7, 23, 0), utc(2026, 12, 8, 9, 40)
+	d := test_daemon(dir, evening)
+	defer test_daemon_free(d)
+	g_test_launches = 0
+	_ = op(d, `{"op":"sched_upsert","when":"every day at 08:00","prompt":"late"}`)
+	_ = op(d, `{"op":"sched_upsert","when":"every day at 09:41","prompt":"on time"}`)
+	daemon_sleep_tick(d, evening, 1000)
+	daemon_sleep_tick(d, right + 7200, 2000)
+	d.schedules.now_override = right + 7200
+	sched_tick(d)
+	testing.expect_value(t, g_test_launches, 0)
+	for s in 1 ..< i64(80) {
+		daemon_sleep_tick(d, right + s, 2000 + s * 1000)
+		d.schedules.now_override = right + s
+		sched_tick(d)
+	}
+	testing.expect_value(t, g_test_launches, 2)
+}
+
+// Someone with many chats: the daemon sends all its state before it answers (schedules, events and
+// setup cards share the reader, mcp_result_await).
+@(private = "file")
+Big_State :: struct {
+	lfd:   i32,
+	state: string,
+	conns: int,
+}
+
+@(private = "file")
+big_state_serve :: proc(f: ^Big_State) {
+	for _ in 0 ..< f.conns {
+		fd: i32 = -1
+		for _ in 0 ..< 300 {
+			if fd = diri_uds_accept(f.lfd); fd >= 0 do break
+			time.sleep(10 * time.Millisecond)
+		}
+		if fd < 0 do return
+		rx: [dynamic]u8
+		_, _ = mcp_uds_read_line(fd, &rx, 2000, context.temp_allocator)
+		delete(rx)
+		// Each write is whole or the reader left; "mcp_result" inside a chat is not the answer.
+		if daemon_send_line(fd, f.state) && daemon_send_line(fd, `{"ev":"x"}`) do _ = daemon_send_line(fd, `{"ev":"mcp_result","ok":true,"schedules":[],"items":[]}`)
+		diri_fd_close(fd)
+	}
+}
+
+@(test)
+test_schedule_tools_answer_past_a_big_state :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	base := os.get_env("TMPDIR", context.temp_allocator)
+	if len(base) == 0 do base = "/tmp"
+	sock := fmt.tprintf("%s/diri-big-%d.sock", strings.trim_right(base, "/"), diri_getpid())
+	os.remove(sock)
+	f := new(Big_State)
+	defer free(f)
+	f.conns = 4
+	f.state = strings.concatenate({`{"ev":"state","state":{"text":"`, strings.repeat(`\"ev\":\"mcp_result\" `, 400_000, context.temp_allocator), `"}}`}, context.temp_allocator) // 8 MB
+	f.lfd = diri_uds_listen(strings.clone_to_cstring(sock, context.temp_allocator))
+	defer { diri_fd_close(f.lfd); os.remove(sock) }
+	if !testing.expect(t, f.lfd >= 0, "fake daemon listens") do return
+	th := thread.create_and_start_with_poly_data(f, big_state_serve, init_context = runtime.default_context())
+	defer { thread.join(th); thread.destroy(th) }
+	srv := Mcp_Server{sock_path = sock, caller_session_id = "t-1"}
+	args, _ := json.parse_string(`{"prompt":"hi","when":"in 5 minutes","integration":"linear","reason":"x","query":"linear"}`, allocator = context.temp_allocator)
+	for name in ([]string{"diri_list_schedules", "diri_schedule_agent", "diri_list_routes", "diri_integrations_search"}) {
+		res, bad := mcp_dispatch_tool(&srv, name, args.(json.Object), context.temp_allocator)
+		testing.expectf(t, !bad && !strings.contains(res, "didn't answer"), "%s: %s", name, res)
+	}
 }

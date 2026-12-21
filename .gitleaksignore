@@ -1,0 +1,5 @@
+# Upstream test fixtures and demo text: fake keys, no real credentials.
+diri-odin/src/code_block_render.odin:generic-api-key:56
+diri-odin/src/grok_build_tests.odin:generic-api-key:348
+diri-odin/src/privacy_secrets_tests.odin:generic-api-key:249
+diri-odin/src/privacy_secrets_tests.odin:generic-api-key:475

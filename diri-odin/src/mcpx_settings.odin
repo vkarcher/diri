@@ -13,8 +13,6 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-SETTINGS_TAB_MCP :: 11
-
 MCPX_UI_ROWS :: 32
 
 Mcpx_Ui_Server :: struct {
@@ -75,6 +73,7 @@ Mcpx_Page :: struct {
 	id_len:      [MCPX_UI_ROWS]int,
 	row_r:       [MCPX_UI_ROWS]Rect,
 	signin_r:    [MCPX_UI_ROWS]Rect,
+	turn_off_r:  [MCPX_UI_ROWS]Rect,
 	switch_r:    [MCPX_UI_ROWS]Rect,
 	more_r:      [MCPX_UI_ROWS]Rect,
 	rename_row:  int, // -1 = none
@@ -110,10 +109,12 @@ Mcpx_Str :: enum u8 {
 	Cancel,
 	Sign_In,
 	Sign_Out,
+	Turn_Off,
 	Rename,
 	Remove,
 	Off,
 	Needs_Sign_In,
+	Sign_In_Expired,
 	Connecting,
 	Tools_1,
 	Tools_N,
@@ -142,13 +143,15 @@ MCPX_STRINGS := [Locale][Mcpx_Str]string{
 		.Env_Ph        = "NAME=value",
 		.Add_Btn       = "Add",
 		.Cancel        = "Cancel",
-		.Sign_In       = "Sign in",
-		.Sign_Out      = "Sign out",
-		.Rename        = "Rename",
-		.Remove        = "Remove",
-		.Off           = "Off",
-		.Needs_Sign_In = "Needs sign-in",
-		.Connecting    = "Connecting…",
+		.Sign_In         = "Sign in",
+		.Sign_Out        = "Sign out",
+		.Turn_Off        = "Turn off",
+		.Rename          = "Rename",
+		.Remove          = "Remove",
+		.Off             = "Off",
+		.Needs_Sign_In   = "Needs sign-in",
+		.Sign_In_Expired = "Sign-in expired",
+		.Connecting      = "Connecting…",
 		.Tools_1       = "1 tool",
 		.Tools_N       = "%d tools",
 		.Local_Idle    = "Starts when an agent needs it",
@@ -174,13 +177,15 @@ MCPX_STRINGS := [Locale][Mcpx_Str]string{
 		.Env_Ph        = "NOMBRE=valor",
 		.Add_Btn       = "Añadir",
 		.Cancel        = "Cancelar",
-		.Sign_In       = "Iniciar sesión",
-		.Sign_Out      = "Cerrar sesión",
-		.Rename        = "Renombrar",
-		.Remove        = "Quitar",
-		.Off           = "Desactivado",
-		.Needs_Sign_In = "Falta iniciar sesión",
-		.Connecting    = "Conectando…",
+		.Sign_In         = "Iniciar sesión",
+		.Sign_Out        = "Cerrar sesión",
+		.Turn_Off        = "Desactivar",
+		.Rename          = "Renombrar",
+		.Remove          = "Quitar",
+		.Off             = "Desactivado",
+		.Needs_Sign_In   = "Falta iniciar sesión",
+		.Sign_In_Expired = "La sesión caducó",
+		.Connecting      = "Conectando…",
 		.Tools_1       = "1 herramienta",
 		.Tools_N       = "%d herramientas",
 		.Local_Idle    = "Se inicia cuando un agente lo necesita",
@@ -206,13 +211,15 @@ MCPX_STRINGS := [Locale][Mcpx_Str]string{
 		.Env_Ph        = "NAME=value",
 		.Add_Btn       = "添加",
 		.Cancel        = "取消",
-		.Sign_In       = "登录",
-		.Sign_Out      = "退出登录",
-		.Rename        = "重命名",
-		.Remove        = "移除",
-		.Off           = "已关闭",
-		.Needs_Sign_In = "需要登录",
-		.Connecting    = "正在连接…",
+		.Sign_In         = "登录",
+		.Sign_Out        = "退出登录",
+		.Turn_Off        = "关闭",
+		.Rename          = "重命名",
+		.Remove          = "移除",
+		.Off             = "已关闭",
+		.Needs_Sign_In   = "需要登录",
+		.Sign_In_Expired = "登录已过期",
+		.Connecting      = "正在连接…",
 		.Tools_1       = "1 个工具",
 		.Tools_N       = "%d 个工具",
 		.Local_Idle    = "智能体需要时启动",
@@ -337,6 +344,7 @@ mcpx_ui_status_words :: proc(loc: Locale, s: ^Mcpx_Ui_Server, now: i64) -> (word
 	if !s.enabled do return mtr(loc, .Off), false
 	if s.status == "sign_in" || mcpx_ui_offers_sign_in(s) {
 		e := strings.trim_right(strings.trim_space(s.error), ".")
+		if e == "Sign-in expired" do return mtr(loc, .Sign_In_Expired), true
 		if len(e) > 0 && e != "Sign in again" do return e, true
 		return mtr(loc, .Needs_Sign_In), true
 	}
@@ -422,6 +430,14 @@ mcpx_client_send_id :: proc(c: ^Daemon_Client, op, id: string) {
 	fmt.sbprintf(&sb, `{{"op":"%s","id":`, op)
 	json_write_str(&sb, id)
 	strings.write_byte(&sb, '}')
+	_ = daemon_client_write_line(c, strings.to_string(sb))
+}
+
+mcpx_client_set_enabled :: proc(c: ^Daemon_Client, id: string, enabled: bool) {
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, `{"op":"mcpx_upsert","server":{"id":`)
+	json_write_str(&sb, id)
+	fmt.sbprintf(&sb, `,"enabled":%v}}}}`, enabled)
 	_ = daemon_client_write_line(c, strings.to_string(sb))
 }
 
@@ -611,7 +627,7 @@ mcpx_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane: Rect, th: ^The
 	_ = clip_push(dl, vp)
 	old_fade := scroll_fade_push(dl, vp, sa.offset, sa.content_h)
 
-	y := pane.y + 62 - sa.offset
+	y := pane.y + 62 - scroll_shown(sa)
 	add_lbl := mtr(loc, .Add)
 	p.add_r = Rect{px, y, measure_text(add_lbl, 13.5, .Regular) + 32, 30}
 	draw_ff_button(dl, p.add_r, add_lbl, .Outline, th, .Compact, (live && rect_contains(p.add_r, mx, my)) || p.add_open, false, false)
@@ -671,6 +687,7 @@ mcpx_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane: Rect, th: ^The
 		}
 		bx := more.x - 6
 		p.signin_r[i] = {}
+		p.turn_off_r[i] = {}
 		if s.enabled && mcpx_ui_offers_sign_in(&s) {
 			sl := mtr(loc, .Sign_In)
 			sw2 := measure_text(sl, 13.5, .Regular) + 24
@@ -678,6 +695,15 @@ mcpx_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane: Rect, th: ^The
 			draw_ff_button(dl, sr, sl, .Outline, th, .Compact, live && rect_contains(sr, mx, my), false, false)
 			p.signin_r[i] = sr
 			bx = sr.x - 6
+
+			ol := mtr(loc, .Turn_Off)
+			ow := measure_text(ol, 13.0, .Regular) + 20
+			if bx - ow - (rr.x + 14) >= 140 {
+				or := Rect{bx - ow, rr.y + 13, ow, 24}
+				draw_ff_button(dl, or, ol, .Ghost, th, .Compact, live && rect_contains(or, mx, my), false, false)
+				p.turn_off_r[i] = or
+				bx = or.x - 6
+			}
 		}
 
 		tx := rr.x + 14
@@ -716,7 +742,7 @@ mcpx_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane: Rect, th: ^The
 
 	dl.fade = old_fade
 	dl.clip = old_clip
-	sa.content_h = y + 12 - vp.y + sa.offset
+	sa.content_h = y + 12 - vp.y + scroll_shown(sa)
 	if over := max(0, sa.content_h - vp.h); sa.offset > over {
 		sa.offset = over
 		anim = true
@@ -826,7 +852,7 @@ rename_start :: proc(i: int) {
 	if s == nil do return
 	field_clear(&g_mcpx_fields[3])
 	field_append_text(&g_mcpx_fields[3], s.name)
-	g_mcpx_fields[3].select_all = true
+	field_select_all(&g_mcpx_fields[3])
 	p.rename_row = i
 	p.focus = 3
 }
@@ -916,7 +942,12 @@ mcpx_settings_click :: proc(app: ^App_State, x, y: f32) -> bool {
 		if s == nil do continue
 		if hit(p.switch_r[i], x, y) {
 			s.enabled = !s.enabled // shown at once; the daemon's echo confirms
-			_ = daemon_client_write_line(c, fmt.tprintf(`{{"op":"mcpx_upsert","server":{{"id":"%s","enabled":%v}}}}`, s.id, s.enabled))
+			mcpx_client_set_enabled(c, s.id, s.enabled)
+			return true
+		}
+		if hit(p.turn_off_r[i], x, y) {
+			s.enabled = false // shown at once; the daemon's echo confirms
+			mcpx_client_set_enabled(c, s.id, false)
 			return true
 		}
 		if hit(p.signin_r[i], x, y) {
@@ -945,8 +976,7 @@ mcpx_settings_click :: proc(app: ^App_State, x, y: f32) -> bool {
 
 @(private = "file")
 on_page :: proc(app: ^App_State) -> bool {
-	top, ok := behavior_top_overlay(&app.beh)
-	return ok && top.id == ID_SETTINGS_DIALOG && app.settings_tab == SETTINGS_TAB_MCP
+	return app.settings_tab == .Mcp && settings_on_top(app)
 }
 
 // Esc closes a menu, the rename, then the form, before it closes Settings.

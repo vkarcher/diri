@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import "../sysport/posix"
 
 // Steering a real process: a stand-in `claude` that streams slowly, reads its stdin while it
 // works and, like Claude Code, drops the reply for a `priority:"now"` message and answers that.
@@ -89,7 +90,7 @@ test_steer_keys_and_clicks_through_app_frame :: proc(t: ^testing.T) {
 
 	d.state.prefs.onboarding_completed = true
 	append(&d.state.groups, Store_Group{name = strings.clone("parser"), path = strings.clone(home)})
-	th := Store_Thread{id = strings.clone("t-steer"), title = strings.clone("Steer"), cwd = strings.clone(home), model_id = strings.clone("claude-opus-5-5"), last_provider = strings.clone("claude"), updated_at = 1, running = true}
+	th := Store_Thread{id = strings.clone("t-steer"), title = strings.clone("Steer"), cwd = strings.clone(home), model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude, updated_at = 1, running = true}
 	append(&th.messages, Store_Message{from_user = true, model_id = strings.clone("claude-opus-5-5"), text = strings.clone("Count to a thousand")})
 	append(&th.messages, Store_Message{model_id = strings.clone("claude-opus-5-5"), text = strings.clone("one two three")})
 	append(&th.queued, Queued_Message{id = strings.clone("q-1"), prompt = strings.clone("then update the changelog"), model_id = strings.clone("claude-opus-5-5"), queued_at = 1})
@@ -128,7 +129,7 @@ test_steer_keys_and_clicks_through_app_frame :: proc(t: ^testing.T) {
 		up_ev := [1]Event{{kind = .Scroll, x = 760, y = 300, dy = 260}} // the chat runs under the list
 		frame(up_ev[:])
 		for _ in 0 ..< 60 do frame()
-		lr := g_app.composer_followup_hit.rows[4].row_r
+		lr := g_app.composer_followup_hit.rows[4].r
 		at := [1]Event{{kind = .Mouse_Move, x = lr.x + 200, y = lr.y + 14}}
 		frame(at[:])
 		qcap, qc: i32
@@ -144,19 +145,14 @@ test_steer_keys_and_clicks_through_app_frame :: proc(t: ^testing.T) {
 	for _ in 0 ..< 20 do frame()
 	_ = ac_drain(peer)
 
-	// At rest a queued message has no buttons; pointing at it shows "Send now", which then stays put
-	// as the pointer reaches it.
+	// One word beside the first waiting message, there without pointing at anything.
 	fh := &g_app.composer_followup_hit
-	if !testing.expectf(t, fh.row_count == 1 && fh.rows[0].steer_r.w == 0, "the queued message is only its text (%d rows)", fh.row_count) do return
-	row := fh.rows[0].row_r
-	on_row := [1]Event{{kind = .Mouse_Move, x = row.x + 20, y = row.y + row.h * 0.5}}
-	frame(on_row[:])
-	if !testing.expect(t, fh.rows[0].steer_r.w > 0, "pointing at it shows Send now") do return
-	r := fh.rows[0].steer_r
-	x, y := r.x + r.w * 0.75, r.y + r.h * 0.5
+	if !testing.expectf(t, fh.row_count == 1 && fh.steer_r.w > 0, "the queued message and its word (%d rows)", fh.row_count) do return
+	r := fh.steer_r
+	x, y := r.x + r.w * 0.5, r.y + r.h * 0.5
 	mv := [1]Event{{kind = .Mouse_Move, x = x, y = y}}
 	frame(mv[:])
-	testing.expect_value(t, fh.rows[0].steer_r, r)
+	testing.expect_value(t, fh.steer_r, r)
 	dn := [1]Event{{kind = .Mouse_Down, x = x, y = y, key = Key_Code(1)}}
 	frame(dn[:])
 	up := [1]Event{{kind = .Mouse_Up, x = x, y = y}}
@@ -172,7 +168,7 @@ test_steer_keys_and_clicks_through_app_frame :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(w, `"op":"send"`) && strings.contains(w, `"mode":"steer"`) && strings.contains(w, "and the tests"), "⌘↩ steers the draft: %q", w)
 	testing.expect_value(t, g_app.composer_field.len, 0)
 
-	// ⌘⇧↩ steers the oldest queued message.
+	// ⌘⇧↩ steers every queued message.
 	key(.Enter, CMD | MOD_SHIFT)
 	w = ac_drain(peer)
 	testing.expectf(t, strings.contains(w, `"op":"steer_queued","thread_id":"t-steer"`), "⌘⇧↩ steers the queued message: %q", w)
@@ -185,6 +181,17 @@ test_steer_keys_and_clicks_through_app_frame :: proc(t: ^testing.T) {
 
 @(test)
 test_live_claude_steer_real_process :: proc(t: ^testing.T) {
+	steer_real_process(t, false)
+}
+
+// The same turn, steered by the chat's parent the way diri_send_message asks (agent_send.odin).
+@(test)
+test_agent_steer_real_process :: proc(t: ^testing.T) {
+	steer_real_process(t, true)
+}
+
+@(private = "file")
+steer_real_process :: proc(t: ^testing.T, by_agent: bool) {
 	sync.mutex_lock(&g_dterm_test_mu) // the agent bin override is app-wide
 	defer sync.mutex_unlock(&g_dterm_test_mu)
 	defer free_all(context.temp_allocator)
@@ -216,6 +223,10 @@ test_live_claude_steer_real_process :: proc(t: ^testing.T) {
 	store_state_init(&d.state)
 	append(&d.state.groups, Store_Group{name = strings.clone("proj"), path = strings.clone(dir)})
 	append(&d.state.threads, Store_Thread{id = strings.clone("t-steer"), title = strings.clone("Steer"), model_id = strings.clone("claude-opus-5-5"), cwd = strings.clone(dir), group_idx = 0, named = true})
+	if by_agent {
+		d.state.threads[0].parent_id = strings.clone("t-boss")
+		append(&d.state.threads, Store_Thread{id = strings.clone("t-boss"), title = strings.clone("Boss"), cwd = strings.clone(dir), group_idx = 0})
+	}
 	defer {
 		for &j in d.jobs {
 			if j.pid > 0 && !j.exited do diri_proc_kill_group(j.pid)
@@ -248,10 +259,20 @@ test_live_claude_steer_real_process :: proc(t: ^testing.T) {
 	live_sync_thread(&d, &d.state.threads[0])
 	testing.expect(t, d.state.threads[0].live_ok && d.state.threads[0].steer_ok, "the app is told a steer goes in")
 
-	testing.expect_value(t, daemon_submit(&d, 0, spec, "two", dir, nil, true), Send_Choice.Live)
+	if by_agent {
+		fds: [2]posix.FD
+		posix.pipe(&fds)
+		defer {posix.close(fds[0]); posix.close(fds[1])}
+		daemon_handle_client_line(&d, i32(fds[1]), `{"op":"send","tool":true,"thread_id":"t-steer","mode":"steer","group_idx":0,"model_id":"claude-opus-5-5","prompt":"two","sender_session_id":"t-boss"}`)
+		buf: [512]u8
+		n := posix.read(fds[0], raw_data(buf[:]), len(buf))
+		testing.expect_value(t, strings.trim_space(string(buf[:max(n, 0)])), `{"ev":"mcp_result","ok":true,"delivery":"steered"}`)
+	} else {
+		testing.expect_value(t, daemon_submit(&d, 0, spec, "two", dir, nil, true), Send_Choice.Live)
+	}
 	ok = until(&d, 10_000, proc(d: ^Daemon) -> bool {
 		th := &d.state.threads[0]
-		return !th.running && len(th.messages) == 4 && strings.contains(th.messages[3].text, "steered: two")
+		return !th.running && len(th.messages) == 4 && strings.contains(th.messages[3].text, "steered: ") && strings.has_suffix(th.messages[3].text, "two")
 	})
 	th := &d.state.threads[0]
 	if !testing.expectf(t, ok, "the steer was answered at once: running=%v msgs=%d", th.running, len(th.messages)) do return

@@ -170,6 +170,7 @@ events_find_active_approval_for_thread :: proc(approvals: []Pending_Approval, th
 	if len(thread_id) == 0 do return -1, 0
 	for &pa, i in approvals {
 		if pa.thread_id != thread_id do continue
+		if pa.sending do continue // back with the reason if it doesn't arrive
 		if pa.status == .Pending || pa.status == .Failed {
 			if first_idx < 0 do first_idx = i
 			total_pending += 1
@@ -191,7 +192,7 @@ events_approval_build_spec :: proc(pa: ^Pending_Approval, cnt: int, compact: boo
 	opts_buf[0] = FF_Ask_Option{title = (pa.status == .Failed) ? "Try again" : "Approve and send"}
 	opts_buf[1] = FF_Ask_Option{title = "Edit reply"}
 	opts_buf[2] = FF_Ask_Option{title = "Dismiss"}
-	hdr := len(pa.target_label) > 0 ? pa.target_label : fmt.tprintf("External %s", pa.action_kind)
+	hdr := len(pa.target_label) > 0 ? pa.target_label : fmt.tprintf("External %s", OUTBOUND_ACTION_WIRE[pa.action_kind])
 	counter := cnt > 1 ? fmt.tprintf("1 of %d", cnt) : ""
 	return FF_Ask_Spec{
 		header     = hdr,
@@ -266,7 +267,7 @@ draw_composer_approval_card :: proc(
 	iw := max(40.0, card_r.w - pad * 2.0)
 	y := card_r.y + (compact ? 12.0 : 14.0)
 
-	hdr := len(pa.target_label) > 0 ? pa.target_label : fmt.tprintf("External %s", pa.action_kind)
+	hdr := len(pa.target_label) > 0 ? pa.target_label : fmt.tprintf("External %s", OUTBOUND_ACTION_WIRE[pa.action_kind])
 	right := card_r.x + card_r.w - pad
 	if cnt > 1 {
 		cs := fmt.tprintf("1 of %d", cnt)
@@ -436,9 +437,13 @@ events_approval_handle_click :: proc(
 	return true
 }
 
-events_view_handle_scroll :: proc(ev_ui: ^Events_View_State, mx, my, dy: f32) -> bool {
+events_view_handle_scroll :: proc(ev_ui: ^Events_View_State, mx, my, dy: f32, phase: i32 = 0) -> bool {
+	if m := &ev_ui.menu; m.open && rect_contains(m.r, mx, my) {
+		m.scroll = clamp(m.scroll - dy, 0, max(0, m.full_h - m.r.h))
+		return true
+	}
 	if ev_ui.list_vp_r.w > 0 && rect_contains(ev_ui.list_vp_r, mx, my) {
-		scroll_area_wheel(&ev_ui.scroll, dy, ev_ui.list_vp_r.h)
+		scroll_area_wheel(&ev_ui.scroll, dy, ev_ui.list_vp_r.h, phase)
 		return true
 	}
 	return false

@@ -158,6 +158,21 @@ def run_interrupt():
     complete("interrupted")
 
 
+def run_late_steer():
+    item("started", {"type": "agentMessage", "id": "m5", "text": ""})
+    delta("m5", "Pushing")
+    while True:
+        m = read()
+        if m.get("method") == "turn/steer":
+            # Turn completes right as the steer arrives, without echoing a userMessage item.
+            send({"id": m["id"], "result": {"turnId": turn_id()}})
+            break
+        handle(m)
+    delta("m5", " done.")
+    item("completed", {"type": "agentMessage", "id": "m5", "text": "Pushing done."})
+    complete()
+
+
 def run_limit():
     err = {"message": "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM.", "codexErrorInfo": "usageLimitExceeded"}
     note("error", turnId=turn_id(), willRetry=False, error=err)
@@ -192,6 +207,8 @@ def run_turn(text):
         run_deny()
     elif text == "interrupt":
         run_interrupt()
+    elif text == "late_steer":
+        run_late_steer()
     elif text == "limit":
         run_limit()
     elif text == "ask":
@@ -230,7 +247,8 @@ def handle(m):
     elif method == "skills/list":
         cwd = (p.get("cwds") or ["/tmp"])[0]
         send({"id": mid, "result": {"data": [{"cwd": cwd, "errors": [], "skills": [
-            {"name": "tidy", "description": "Tidy up imports", "path": cwd + "/.codex/skills/tidy/SKILL.md", "scope": "repo", "enabled": True}]}]}})
+            {"name": "tidy", "description": "Tidy up imports", "path": cwd + "/.codex/skills/tidy/SKILL.md", "scope": "repo", "enabled": True},
+            {"name": "pstack:poteto-mode", "description": "Stacked PR workflow", "path": cwd + "/.codex/plugins/cache/pstack-claude/pstack/1.0.0/skills/poteto-mode/SKILL.md", "scope": "user", "enabled": True, "pluginId": "pstack@pstack-claude"}]}]}})
     elif method == "thread/sample":
         assert p["threadId"] == state["thread"] and p["expectedTurnId"] == turn_id()
         assert p["effort"] == "low" and p["prompt"]
@@ -240,6 +258,15 @@ def handle(m):
         skills = [i["name"] for i in p["input"][1:] if i.get("type") == "skill"]
         send({"id": mid, "result": {"turn": {"id": "turn-%d" % (state["turn"] + 1), "items": [], "status": "inProgress"}}})
         run_turn(text + "".join(" +skill:" + n for n in skills))
+    elif method == "thread/compact/start":
+        # Recorded from codex-cli 0.172: an empty result, then the compaction runs as a turn.
+        assert p == {"threadId": state["thread"]}, p
+        send({"id": mid, "result": {}})
+        state["turn"] += 1
+        note("turn/started", turn={"id": turn_id(), "items": [], "status": "inProgress"})
+        item("started", {"type": "contextCompaction", "id": "cc1", "startedAtMs": 1, "completedAtMs": None})
+        item("completed", {"type": "contextCompaction", "id": "cc1", "startedAtMs": 1, "completedAtMs": 2})
+        complete()
     elif mid is not None and method is not None:
         send({"id": mid, "error": {"code": -32601, "message": "unexpected " + method}})
 

@@ -144,7 +144,6 @@ acp_list_for :: proc(agent: string) -> ^Acp_Model_List {
 	return l
 }
 
-@(private = "file")
 acp_models_path :: proc(agent: string) -> string {
 	return fmt.tprintf("%s/agent-models/%s.json", diri_ensure_data_dir(), agent)
 }
@@ -569,6 +568,7 @@ acp_model_resolve :: proc(query: string, allocator := context.temp_allocator) ->
 	case "google", "gemini", "antigravity", "agy": prov = .Gemini
 	case "anthropic", "claude":                    prov = .Claude
 	case "openai", "codex":                        prov = .Codex
+	case "xai", "grok", "grok-build", "cursor":    prov = .Grok
 	case: return "", false
 	}
 	for s in model_catalog_slice() {
@@ -636,5 +636,5 @@ test_acp_model_names :: proc(t: ^testing.T) {
 	R(t, "opus", "")
 	testing.expect_value(t, acp_model_label("acp:opencode/opencode-go/beam-contributor"), "beam-contributor")
 	spec := model_spec_by_id("acp:opencode/opencode-go/beam-contributor")
-	testing.expect(t, spec.provider == .Acp && spec.id == "acp:opencode/opencode-go/beam-contributor" && spec.logo_id == 4)
+	testing.expect(t, spec.provider == .Acp && spec.id == "acp:opencode/opencode-go/beam-contributor" && spec.logo_id == .OpenCode)
 }

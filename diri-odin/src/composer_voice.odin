@@ -27,7 +27,7 @@ Dictation_Phase :: enum {
 
 Dictation :: struct {
 	phase:       Dictation_Phase,
-	started_at:  f32, // app elapsed seconds when Recording began
+	started_at:  f64, // app elapsed seconds when Recording began
 	wave:        [DICT_WAVE_BARS]f32,
 	wave_acc:    f32,
 	wave_peak:   f32,
@@ -38,7 +38,7 @@ Dictation :: struct {
 	err:         [256]u8,
 	err_len:     int,
 	denied_perm: i32, // 2 = Microphone, 3 = Speech Recognition (deep-link target for "Settings")
-	last_tr:     [2048]u8, // latest cumulative transcript from the recognizer
+	last_tr:     [FIELD_CAP]u8, // latest cumulative transcript from the recognizer
 	last_tr_len: int,
 	consumed:    int, // transcript bytes already folded into `base` (user edited mid-dictation)
 }
@@ -51,13 +51,11 @@ Composer_Voice :: struct {
 	cancel_r:    Rect,
 	done_r:      Rect,
 	settings_r:  Rect,
-	// Read-aloud: which assistant message is being spoken + per-chat header speaker button
+	// Read-aloud: which assistant message is being spoken
 	read_tid:     [64]u8,
 	read_tid_len: int,
 	read_mi:      int,
-	read_quiet:   f32, // seconds TTS has reported idle (grace before clearing)
-	hdr_btn_r:    Rect,
-	hdr_btn_vis:  bool,
+	read_spoke_at: f64, // app clock when TTS was last speaking (a moment's grace before clearing)
 }
 
 g_cvoice := Composer_Voice{read_mi = -1}
@@ -109,16 +107,16 @@ dict_begin :: proc(d: ^Dictation, draft: string) {
 	dict_reset_wave(d)
 }
 
-dict_on_listening :: proc(d: ^Dictation, now: f32) {
+dict_on_listening :: proc(d: ^Dictation, now: f64) {
 	if d.phase == .Starting {
 		d.phase = .Recording
 		d.started_at = now
 	}
 }
 
-dict_elapsed :: proc(d: ^Dictation, now: f32) -> f32 {
+dict_elapsed :: proc(d: ^Dictation, now: f64) -> f32 {
 	if d.phase != .Recording && d.phase != .Transcribing do return 0
-	return max(0, now - d.started_at)
+	return f32(max(0, now - d.started_at))
 }
 
 dict_fail :: proc(d: ^Dictation, msg: string) {
@@ -148,7 +146,6 @@ dict_field_set :: proc(f: ^Text_Field, parts: ..string) -> int {
 	f.cursor = n
 	f.sel_anchor = -1
 	f.marked_len = 0
-	f.select_all = false
 	f.cursor_active = true
 	f.stick_bottom = true
 	return n
@@ -305,7 +302,7 @@ cvoice_done :: proc(app: ^App_State) {
 	dict_finish(d)
 	if !g_cvoice.sim {
 		diri_os_stt_stop()
-		tbuf: [2048]u8
+		tbuf := make([]u8, FIELD_CAP, context.temp_allocator) // all that was said so far, not the last words
 		fin := false
 		if tn := diri_os_stt_poll_transcript(raw_data(tbuf[:]), i32(len(tbuf)), &fin); tn > 0 {
 			dict_apply_transcript(d, &app.composer_field, string(tbuf[:tn]))
@@ -353,7 +350,7 @@ cvoice_escape :: proc(app: ^App_State) -> bool {
 cvoice_tick :: proc(app: ^App_State, dt: f32) -> (animating: bool) {
 	d := &g_cvoice.dict
 	if !g_cvoice.sim && (d.phase == .Starting || d.phase == .Recording) {
-		tbuf: [2048]u8
+		tbuf := make([]u8, FIELD_CAP, context.temp_allocator) // all that was said so far, not the last words
 		fin := false
 		tn := diri_os_stt_poll_transcript(raw_data(tbuf[:]), i32(len(tbuf)), &fin)
 		ebuf: [256]u8
@@ -428,30 +425,12 @@ cvoice_tick :: proc(app: ^App_State, dt: f32) -> (animating: bool) {
 	// Read-aloud bookkeeping: forget the spoken message once TTS has been quiet for a moment.
 	if g_cvoice.read_mi >= 0 {
 		if app.voice.tts_phase == .Speaking {
-			g_cvoice.read_quiet = 0
-		} else {
-			g_cvoice.read_quiet += dt
-			if g_cvoice.read_quiet > 0.35 do g_cvoice.read_mi = -1
+			g_cvoice.read_spoke_at = app.elapsed_sec
+		} else if app.elapsed_sec - g_cvoice.read_spoke_at > 0.35 {
+			g_cvoice.read_mi = -1
 		}
 	}
 	return
-}
-
-cvoice_tooltip :: proc(tt: ^Tooltip_State, mx, my: f32, blocked: bool) {
-	if blocked || tt.active do return
-	if g_cvoice.mic_r.w > 0 && rect_contains(g_cvoice.mic_r, mx, my) {
-		tt.text = "Dictate"
-		tt.anchor = g_cvoice.mic_r
-		tt.active = true
-	} else if g_cvoice.cancel_r.w > 0 && rect_contains(g_cvoice.cancel_r, mx, my) {
-		tt.text = "Cancel dictation (Esc)"
-		tt.anchor = g_cvoice.cancel_r
-		tt.active = true
-	} else if g_cvoice.done_r.w > 0 && rect_contains(g_cvoice.done_r, mx, my) {
-		tt.text = "Insert dictation"
-		tt.anchor = g_cvoice.done_r
-		tt.active = true
-	}
 }
 
 // Click routing for the composer voice controls. Returns true when consumed.
@@ -495,7 +474,7 @@ cvoice_mark_reading :: proc(tid: string, mi: int) {
 	copy(g_cvoice.read_tid[:n], tid[:n])
 	g_cvoice.read_tid_len = n
 	g_cvoice.read_mi = mi
-	g_cvoice.read_quiet = 0
+	g_cvoice.read_spoke_at = g_app.elapsed_sec
 }
 
 // Speaks one reply, or stops it when it is the one being read.
@@ -540,65 +519,11 @@ cvoice_toggle_thread_speak :: proc(app: ^App_State, tid: string) -> bool {
 	return now_on
 }
 
-@(private = "file")
-cvoice_hdr_tip :: proc(loc: Locale, on: bool) -> string {
-	switch loc {
-	case .EN: return on ? "Mute this chat" : "Read this chat aloud"
-	case .ES: return on ? "Silenciar este chat" : "Leer este chat en voz alta"
-	case .ZH: return on ? "静音此对话" : "朗读此对话"
-	}
-	return on ? "Mute this chat" : "Read this chat aloud"
-}
-
-// Per-chat speaker button in the chat header (mirrors Diri 1.0's title-bar read-aloud toggle).
-// Hidden when Read replies aloud is set to Off. Returns the updated left edge for the header trail.
-cvoice_draw_header_btn :: proc(
-	dl: ^Draw_List,
-	app: ^App_State,
-	th: ^Theme,
-	tid: string,
-	right_edge, hdr_y, hdr_h, mx, my: f32,
-	blocked: bool,
-) -> f32 {
-	g_cvoice.hdr_btn_vis = false
-	g_cvoice.hdr_btn_r = {}
-	when !HAS_VOICE do return right_edge
-	if len(tid) == 0 || app.voice.speak_mode == .Off do return right_edge
-
-	sz: f32 = 26.0
-	r := Rect{right_edge - sz, hdr_y + (hdr_h - sz) * 0.5, sz, sz}
-	g_cvoice.hdr_btn_r = r
-	g_cvoice.hdr_btn_vis = true
-
-	on := voice_thread_reads_aloud(&app.voice, tid)
-	speaking := on && cvoice_reading_thread(tid) && app.voice.tts_phase == .Speaking
-	hov := !blocked && rect_contains(r, mx, my)
-	if speaking {
-		draw_rect(dl, r, th.active_fill, 7.0, th.border, 1.0)
-	} else if on {
-		draw_rect(dl, r, hov ? th.active_fill : th.hover_fill, 7.0, th.border, 1.0)
-	} else if hov {
-		draw_rect(dl, r, th.hover_fill, 7.0)
-	}
-	col := (on || hov) ? th.text : th.text_muted
-	draw_ui_icon(dl, .Volume_Max, r.x + sz * 0.5, r.y + sz * 0.5, 13.0, col)
-	if !on {
-		for k in 0 ..< 5 {
-			f := f32(k) / 4.0
-			sx := r.x + 7.5 + f * 11.0
-			sy := r.y + 7.5 + f * 11.0
-			draw_rect(dl, Rect{sx - 1.0, sy - 1.0, 2.0, 2.0}, col, 1.0)
-		}
-	}
-	tip(r, cvoice_hdr_tip(app.locale, on), "", 67, blocked)
-	return r.x - 6.0
-}
-
-cvoice_header_click :: proc(app: ^App_State, tid: string, x, y: f32) -> bool {
-	when !HAS_VOICE do return false
-	if !g_cvoice.hdr_btn_vis || !rect_contains(g_cvoice.hdr_btn_r, x, y) do return false
-	_ = cvoice_toggle_thread_speak(app, tid)
-	return true
+// The workspace popover's switch row for the focused chat (ws_popover.odin).
+CVOICE_CHAT_LABEL := [Locale]string{
+	.EN = "Read this chat aloud",
+	.ES = "Leer este chat en voz alta",
+	.ZH = "朗读此对话",
 }
 
 cvoice_set_auto_speak :: proc(app: ^App_State, on: bool) {
@@ -651,7 +576,7 @@ draw_composer_voice :: proc(
 	th: ^Theme,
 	mx, my: f32,
 	blocked: bool,
-	now: f32,
+	now: f64,
 ) -> f32 {
 	d := &g_cvoice.dict
 	e := ease_out(g_cvoice.swap)

@@ -1,5 +1,6 @@
 package diri
 
+import "core:fmt"
 import "core:testing"
 
 // ── Tooltips: one helper for every control ──────────────────────────────────
@@ -14,22 +15,22 @@ import "core:testing"
 //
 // Cost per frame: a rect test per offered control, no allocation. Text is copied once when it changes.
 
-TIP_DELAY :: f32(0.5)
-TIP_SKIP :: f32(0.3)
+TIP_DELAY :: 0.5
+TIP_SKIP :: 0.3
 
 Tip_Machine :: struct {
 	hover_id:    u64,
-	hover_since: f32,
+	hover_since: f64,
 	visible:     bool,
 	instant:     bool, // shown without the delay: no entrance animation
-	last_hidden: f32,  // when a visible tooltip last hid (skip-delay window; 0 = never)
+	last_hidden: f64,  // when a visible tooltip last hid (skip-delay window; 0 = never)
 	pressed_id:  u64,  // pressed while hovered: stays hidden until the pointer leaves it
 }
 
 // Advances the machine for this frame's hovered control (`cand` 0 = none). Returns the seconds until
 // the pending tooltip is due (0 = nothing pending).
-tip_machine_step :: proc(m: ^Tip_Machine, cand: u64, now: f32, pressed: bool) -> (wake_in: f32) {
-	hide :: proc(m: ^Tip_Machine, now: f32) {
+tip_machine_step :: proc(m: ^Tip_Machine, cand: u64, now: f64, pressed: bool) -> (wake_in: f64) {
+	hide :: proc(m: ^Tip_Machine, now: f64) {
 		if m.visible {
 			m.visible = false
 			m.last_hidden = now
@@ -87,6 +88,9 @@ Tip_Frame :: struct {
 	sc_n:      int,
 	anchor:    Rect,
 	vis:       Spring,
+	// Web pages showing this frame. They are native views above everything drawn here.
+	pages:     [4]Rect,
+	page_n:    int,
 }
 
 g_tip: Tip_Frame
@@ -94,6 +98,14 @@ g_tip: Tip_Frame
 tip_frame_begin :: proc(mx, my: f32) {
 	g_tip.mx, g_tip.my = mx, my
 	g_tip.cand_id = 0
+	g_tip.page_n = 0
+}
+
+// A live web page is on screen at `r` this frame: the tooltip must stay off it to be seen.
+tip_page_shown :: proc(r: Rect) {
+	if g_tip.page_n >= len(g_tip.pages) do return
+	g_tip.pages[g_tip.page_n] = r
+	g_tip.page_n += 1
 }
 
 @(private = "file")
@@ -125,7 +137,7 @@ tip_hov :: proc(hov: bool, r: Rect, label: string, shortcut := "", key := 0) {
 }
 
 // Runs the timing machine. `pressed` = the mouse button is down. Returns true while animating.
-tip_frame_end :: proc(now, dt: f32, pressed: bool) -> bool {
+tip_frame_end :: proc(now: f64, dt: f32, pressed: bool) -> bool {
 	t := &g_tip
 	wake := tip_machine_step(&t.m, t.cand_id, now, pressed)
 	if wake > 0 do diri_os_request_render_after(f64(wake) * 1000.0 + 4.0)
@@ -134,10 +146,10 @@ tip_frame_end :: proc(now, dt: f32, pressed: bool) -> bool {
 		t.sc_n = copy(t.sc[:], t.cand_sc)
 		t.anchor = t.cand_r
 		t.vis.target = 1
-		if t.m.instant do t.vis.value = 1
+		if t.m.instant do t.vis = spring_init(1)
 	} else {
 		t.vis.target = 0
-		if pressed || t.m.hover_id != 0 do t.vis.value = 0 // pressed, or waiting on a new control: gone now
+		if pressed || t.m.hover_id != 0 do t.vis = spring_init(0) // pressed, or waiting on a new control: gone now
 	}
 	return spring_step(&t.vis, dt, 0.09)
 }
@@ -146,11 +158,23 @@ TIP_PT :: f32(11.5)
 TIP_H :: f32(24.0)
 TIP_GAP :: f32(6.0)
 
-// Places the tooltip below its control, above when that would leave the window; never over it.
-tip_place :: proc(anchor: Rect, w, h, vp_w, vp_h: f32) -> Rect {
+// Places the tooltip below its control, above when that would leave the window or go behind a web
+// page; never over it.
+tip_place :: proc(anchor: Rect, w, h, vp_w, vp_h: f32, pages: []Rect = nil) -> Rect {
+	behind_page :: proc(r: Rect, pages: []Rect) -> bool {
+		for p in pages {
+			if r.x < p.x + p.w && p.x < r.x + r.w && r.y < p.y + p.h && p.y < r.y + r.h do return true
+		}
+		return false
+	}
 	x := clamp(anchor.x + (anchor.w - w) * 0.5, 8.0, max(8.0, vp_w - w - 8.0))
 	y := anchor.y + anchor.h + TIP_GAP
-	if y + h > vp_h - 8.0 do y = anchor.y - h - TIP_GAP
+	above := anchor.y - h - TIP_GAP
+	if y + h > vp_h - 8.0 {
+		y = above
+	} else if behind_page({x, y, w, h}, pages) && above >= 0 && !behind_page({x, above, w, h}, pages) {
+		y = above
+	}
 	return Rect{x, y, w, h}
 }
 
@@ -162,7 +186,7 @@ draw_tip :: proc(dl: ^Draw_List, vp_w, vp_h: f32, th: ^Theme) {
 	sc := string(t.sc[:t.sc_n])
 	lw := measure_text(lbl, TIP_PT, .Regular)
 	sw: f32 = len(sc) > 0 ? measure_text(sc, TIP_PT, .Regular) + 8.0 : 0
-	r := tip_place(t.anchor, lw + sw + 18.0, TIP_H, vp_w, vp_h)
+	r := tip_place(t.anchor, lw + sw + 18.0, TIP_H, vp_w, vp_h, t.pages[:t.page_n])
 	if !t.m.instant do r = rect_scale_center(r, 0.96 + 0.04 * a)
 	bg := th.tooltip_bg
 	bg[3] *= a
@@ -238,6 +262,70 @@ test_tip_place_never_covers_control :: proc(t: ^testing.T) {
 	testing.expect(t, r.y >= 34)
 }
 
+// A web page is drawn above the app, so a tooltip over one cannot be seen.
+@(test)
+test_tip_place_stays_off_web_pages :: proc(t: ^testing.T) {
+	W, H :: f32(1000), f32(800)
+	hits :: proc(a, b: Rect) -> bool {
+		return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+	}
+	for tier in ([2]Size_Tier{.Default, .Compact}) {
+		// Two browsers, one above the other: the lower one's tooltips fit in its own header.
+		up := compute_browser_toolbar_geom(Rect{260, 49, 732, 340}, tier, true)
+		low := compute_browser_toolbar_geom(Rect{260, 430, 732, 360}, tier, true)
+		pages := [2]Rect{up.webview_r, low.webview_r}
+		for g in ([2]Browser_Toolbar_Geom{up, low}) {
+			for b in ([8]Rect{g.back_r, g.fwd_r, g.reload_r, g.pick_r, g.region_r, g.vp_r, g.rotate_r, g.ext_r}) {
+				testing.expect(t, b.w > 0)
+				r := tip_place(b, 190, TIP_H, W, H, pages[:])
+				testing.expect(t, !hits(r, pages[0]) && !hits(r, pages[1]), "clear of both pages")
+				testing.expect(t, !hits(r, b) && r.y >= 0 && r.x + r.w <= W - 8, "off the button, in the window")
+				// No page showing (a new tab, or a menu is open): below, as everywhere else.
+				testing.expect(t, tip_place(b, 190, TIP_H, W, H).y > b.y)
+			}
+		}
+	}
+}
+
+@(test)
+test_browser_buttons_say_what_they_do :: proc(t: ^testing.T) {
+	test_app_wide_lock()
+	defer test_app_wide_unlock()
+	saved_tip, saved_loc := g_tip, g_app.locale
+	defer {g_tip = saved_tip; g_app.locale = saved_loc; g_tip_browser = {}}
+	offered :: proc(g: Browser_Toolbar_Geom, r: Rect, loading := false) -> string {
+		tip_frame_begin(r.x + r.w * 0.5, r.y + r.h * 0.5)
+		tips_browser(g, loading, false)
+		return g_tip.cand_id != 0 ? g_tip.cand_lbl : ""
+	}
+	g := compute_browser_toolbar_geom(Rect{0, 0, 900, 600}, .Default, true)
+	g_app.locale = .EN
+	tip_browser_name_set("")
+	testing.expect_value(t, offered(g, g.back_r), "Back")
+	testing.expect_value(t, offered(g, g.fwd_r), "Forward")
+	testing.expect_value(t, offered(g, g.reload_r), "Reload")
+	testing.expect_value(t, offered(g, g.reload_r, true), "Stop loading")
+	testing.expect_value(t, offered(g, g.pick_r), "Pick an element for the chat")
+	testing.expect_value(t, offered(g, g.region_r), "Screenshot an area for the chat")
+	testing.expect_value(t, offered(g, g.vp_r), "Screen size")
+	testing.expect_value(t, offered(g, g.rotate_r), "Rotate")
+	testing.expect_value(t, offered(g, g.ext_r), "Open in default browser")
+	tip_browser_name_set("Helium")
+	testing.expect_value(t, offered(g, g.ext_r), "Open in Helium")
+	// Formatted label must survive a temp_allocator reset before tip_frame_end copies it.
+	free_all(context.temp_allocator)
+	testing.expect_value(t, g_tip.cand_lbl, "Open in Helium")
+	g_app.locale = .ES
+	testing.expect_value(t, offered(g, g.ext_r), "Abrir en Helium")
+	g_app.locale = .ZH
+	testing.expect_value(t, offered(g, g.ext_r), "在 Helium 中打开")
+	// Unset, it asks the system; whatever that says, there is a label.
+	g_app.locale = .EN
+	g_tip_browser = {}
+	testing.expect(t, len(offered(g, g.back_r)) > 0 && !g_tip_browser.asked, "not asked before the hover")
+	testing.expect(t, len(offered(g, g.ext_r)) > len("Open in ") && g_tip_browser.asked)
+}
+
 // ── Per-area offers (rects from this frame's draw) ──────────────────────────
 
 // Composer controls. Call right after draw_ff_input_message with its returned rects.
@@ -245,23 +333,16 @@ tips_composer :: proc(app: ^App_State, attach_r, mode_r, send_r: Rect, comp: Com
 	if blocked do return
 	loc := app.locale
 	if !dict_active(&g_cvoice.dict) do tip(attach_r, tr(loc, .Tip_Attach))
-	if !behavior_is_open(&app.beh, ID_MODE_MENU) do tip(mode_r, tr(loc, .Tip_Model))
+	if !behavior_is_open(&app.beh, ID_MODE_MENU) && chip_need_for(app, model_current(app).provider) == .None do tip(mode_r, tr(loc, .Tip_Model)) // else it says what it does (chip_need.odin)
 	has_draft := app.composer_field.len > 0 || app.composer_field.marked_len > 0 || len(app.composer_attachments) > 0
 	if comp.stop && !has_draft {
 		tip(send_r, tr(loc, .Tip_Stop), "Esc")
 	} else if has_draft && sched_composer_is_armed(app) {
 		tip(send_r, "Schedule", "↵")
 	} else if comp.busy && has_draft {
-		tip(send_r, tr(loc, comp.mode == .Steer ? .Tip_Steer : .Tip_Queue), "↵")
+		tip(send_r, tr(loc, .Tip_Queue), "↵")
 	} else {
 		tip(send_r, tr(loc, .Tip_Send), "↵")
-	}
-	fh := &app.composer_followup_hit
-	for i in 0 ..< fh.row_count {
-		row := fh.rows[i]
-		text_w := (row.steer_r.w > 0 ? row.steer_r.x : row.remove_r.x) - row.row_r.x
-		if row.remove_r.w > 0 do tip(Rect{row.row_r.x, row.row_r.y, text_w, row.row_r.h}, tr(loc, .Tip_Edit), "", i)
-		tip(row.remove_r, tr(loc, .Tip_Remove), "", i)
 	}
 	ah := &app.composer_att_hit
 	for i in 0 ..< ah.count do tip(ah.remove_rects[i], tr(loc, .Tip_Remove), "", 100 + i)
@@ -281,11 +362,37 @@ tips_browser :: proc(geom: Browser_Toolbar_Geom, loading, blocked: bool) {
 	tip(geom.back_r, tip_tr(.Tip_Back), "", 0, blocked)
 	tip(geom.fwd_r, tip_tr(.Tip_Forward), "", 0, blocked)
 	tip(geom.reload_r, tip_tr(loading ? .Tip_Stop_Loading : .Tip_Reload), "", 0, blocked)
-	if geom.pick_r.w > 0 do tip(geom.pick_r, "Pick element", "", 410, blocked)
-	if geom.region_r.w > 0 do tip(geom.region_r, "Annotate region", "", 411, blocked)
-	if geom.vp_r.w > 0 do tip(geom.vp_r, "Viewport", "", 412, blocked)
-	if geom.rotate_r.w > 0 do tip(geom.rotate_r, "Rotate viewport", "", 413, blocked)
-	tip(geom.ext_r, tip_tr(.Tip_Open_External), "", 0, blocked)
+	if geom.pick_r.w > 0 do tip(geom.pick_r, tip_tr(.Tip_Browser_Pick), "", 410, blocked)
+	if geom.region_r.w > 0 do tip(geom.region_r, tip_tr(.Tip_Browser_Region), "", 411, blocked)
+	if geom.vp_r.w > 0 do tip(geom.vp_r, tip_tr(.Tip_Browser_Size), "", 412, blocked)
+	if geom.rotate_r.w > 0 do tip(geom.rotate_r, tip_tr(.Tip_Browser_Rotate), "", 413, blocked)
+	if !blocked && rect_contains(geom.ext_r, g_tip.mx, g_tip.my) do tip(geom.ext_r, tip_open_external())
+}
+
+@(private = "file")
+g_tip_browser: struct {
+	name:  [64]u8,
+	n:     int,
+	asked: bool,
+	label: [128]u8,
+}
+
+// "Open in Helium". The system is asked for the name once, the first time the button is hovered.
+@(private = "file")
+tip_open_external :: proc() -> string {
+	b := &g_tip_browser
+	if !b.asked {
+		b.asked = true
+		b.n = clamp(int(diri_os_default_browser_name(raw_data(b.name[:]), i32(len(b.name)))), 0, len(b.name))
+	}
+	if b.n <= 0 do return tip_tr(.Tip_Open_External)
+	return fmt.bprintf(b.label[:], tip_tr(.Tip_Open_External_In), string(b.name[:b.n]))
+}
+
+// Tests name the browser themselves; "" = not known.
+tip_browser_name_set :: proc(name: string) {
+	g_tip_browser.asked = true
+	g_tip_browser.n = copy(g_tip_browser.name[:], name)
 }
 
 @(test)

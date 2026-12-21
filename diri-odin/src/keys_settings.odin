@@ -8,8 +8,6 @@ import "core:strings"
 // Problems with the file are listed above the rows, in words, with their line.
 // Changes are written to ~/.diri-odin/keybindings.json (keybindings.odin), which reloads live.
 
-SETTINGS_TAB_KEYBOARD :: 10
-
 KEYS_ROW_H :: f32(34)
 
 Keys_Ui_Msg :: enum u8 {
@@ -33,12 +31,13 @@ g_keys_ui: Keys_Ui
 // The order rows appear in: what people reach for first.
 KEYS_ROW_ORDER := [?]Key_Cmd{
 	.Palette_Open, .Session_New, .Terminal_New, .Terminal_New_Session, .Note_New, .Browser_New, .Folder_Open,
-	.History_Open, .Chat_Find, .Session_Rename, .Tab_Close, .Session_Reopen,
+	.History_Open, .Chat_Find, .Chat_Prev_Turn, .Chat_Next_Turn, .Effort_Decrease, .Effort_Increase, .Session_Rename, .Tab_Close, .Session_Reopen,
 	.Pane_Split_Right, .Pane_Split_Down, .Pane_Previous, .Pane_Next, .Pane_Left, .Pane_Right, .Pane_Up, .Pane_Down,
-	.Session_Previous, .Session_Next,
+	.Pane_Move_Left, .Pane_Move_Right, .Pane_Move_Up, .Pane_Move_Down, .Pane_Big,
+	.Session_Previous, .Session_Next, .Session_Mru_Next, .Session_Mru_Previous,
 	.Session_1, .Session_2, .Session_3, .Session_4, .Session_5, .Session_6, .Session_7, .Session_8, .Session_9,
 	.Profile_1, .Profile_2, .Profile_3, .Profile_4, .Profile_5, .Profile_6, .Profile_7, .Profile_8, .Profile_9,
-	.Sidebar_Toggle, .Sidebar_Flip, .Theme_Toggle, .Zoom_In, .Zoom_Out, .Zoom_Reset,
+	.Sidebar_Toggle, .Sidebar_Flip, .Theme_Toggle, .Privacy_Mode, .Zoom_In, .Zoom_Out, .Zoom_Reset,
 	.Canvas_Out, .Canvas_In, .Canvas_All,
 	.Settings_Open, .Settings_Keyboard,
 }
@@ -146,6 +145,8 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Session_Rename = "Rename session",
 		.Session_Previous = "Previous session",
 		.Session_Next = "Next session",
+		.Session_Mru_Next = "Switch to recent session",
+		.Session_Mru_Previous = "Switch to previous recent session",
 		.Session_1 = "Go to session 1", .Session_2 = "Go to session 2", .Session_3 = "Go to session 3",
 		.Session_4 = "Go to session 4", .Session_5 = "Go to session 5", .Session_6 = "Go to session 6",
 		.Session_7 = "Go to session 7", .Session_8 = "Go to session 8", .Session_9 = "Go to session 9",
@@ -158,6 +159,11 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Pane_Right = "Pane to the right",
 		.Pane_Up = "Pane above",
 		.Pane_Down = "Pane below",
+		.Pane_Move_Left = "Move pane left",
+		.Pane_Move_Right = "Move pane right",
+		.Pane_Move_Up = "Move pane up",
+		.Pane_Move_Down = "Move pane down",
+		.Pane_Big = "Make pane big",
 		.Terminal_New = "New terminal in split",
 		.Terminal_New_Session = "New terminal",
 		.Note_New = "New note",
@@ -166,9 +172,14 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Folder_Open = "Open folder",
 		.History_Open = "Session history",
 		.Chat_Find = "Find",
+		.Chat_Prev_Turn = "Previous turn",
+		.Chat_Next_Turn = "Next turn",
+		.Effort_Decrease = "Decrease reasoning effort",
+		.Effort_Increase = "Increase reasoning effort",
 		.Sidebar_Toggle = "Show or hide sidebar",
 		.Sidebar_Flip = "Move sidebar to the other side",
 		.Theme_Toggle = "Switch light and dark",
+		.Privacy_Mode = "Privacy mode",
 		.Zoom_In = "Zoom in",
 		.Zoom_Out = "Zoom out",
 		.Zoom_Reset = "Actual size",
@@ -186,6 +197,8 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Session_Rename = "Renombrar sesión",
 		.Session_Previous = "Sesión anterior",
 		.Session_Next = "Sesión siguiente",
+		.Session_Mru_Next = "Cambiar a sesión reciente",
+		.Session_Mru_Previous = "Cambiar a sesión reciente anterior",
 		.Session_1 = "Ir a la sesión 1", .Session_2 = "Ir a la sesión 2", .Session_3 = "Ir a la sesión 3",
 		.Session_4 = "Ir a la sesión 4", .Session_5 = "Ir a la sesión 5", .Session_6 = "Ir a la sesión 6",
 		.Session_7 = "Ir a la sesión 7", .Session_8 = "Ir a la sesión 8", .Session_9 = "Ir a la sesión 9",
@@ -198,6 +211,11 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Pane_Right = "Panel a la derecha",
 		.Pane_Up = "Panel de arriba",
 		.Pane_Down = "Panel de abajo",
+		.Pane_Move_Left = "Mover panel a la izquierda",
+		.Pane_Move_Right = "Mover panel a la derecha",
+		.Pane_Move_Up = "Mover panel arriba",
+		.Pane_Move_Down = "Mover panel abajo",
+		.Pane_Big = "Ampliar panel",
 		.Terminal_New = "Nueva terminal en división",
 		.Terminal_New_Session = "Nueva terminal",
 		.Note_New = "Nueva nota",
@@ -206,9 +224,14 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Folder_Open = "Abrir carpeta",
 		.History_Open = "Historial de sesiones",
 		.Chat_Find = "Buscar",
+		.Chat_Prev_Turn = "Turno anterior",
+		.Chat_Next_Turn = "Turno siguiente",
+		.Effort_Decrease = "Reducir esfuerzo de razonamiento",
+		.Effort_Increase = "Aumentar esfuerzo de razonamiento",
 		.Sidebar_Toggle = "Mostrar u ocultar barra",
 		.Sidebar_Flip = "Mover la barra al otro lado",
 		.Theme_Toggle = "Cambiar entre claro y oscuro",
+		.Privacy_Mode = "Modo privacidad",
 		.Zoom_In = "Ampliar",
 		.Zoom_Out = "Reducir",
 		.Zoom_Reset = "Tamaño real",
@@ -226,6 +249,8 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Session_Rename = "重命名会话",
 		.Session_Previous = "上一个会话",
 		.Session_Next = "下一个会话",
+		.Session_Mru_Next = "切换到最近会话",
+		.Session_Mru_Previous = "切换到上一个最近会话",
 		.Session_1 = "转到会话 1", .Session_2 = "转到会话 2", .Session_3 = "转到会话 3",
 		.Session_4 = "转到会话 4", .Session_5 = "转到会话 5", .Session_6 = "转到会话 6",
 		.Session_7 = "转到会话 7", .Session_8 = "转到会话 8", .Session_9 = "转到会话 9",
@@ -238,6 +263,11 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Pane_Right = "右侧面板",
 		.Pane_Up = "上方面板",
 		.Pane_Down = "下方面板",
+		.Pane_Move_Left = "面板左移",
+		.Pane_Move_Right = "面板右移",
+		.Pane_Move_Up = "面板上移",
+		.Pane_Move_Down = "面板下移",
+		.Pane_Big = "放大面板",
 		.Terminal_New = "在分屏中新建终端",
 		.Terminal_New_Session = "新建终端",
 		.Note_New = "新建笔记",
@@ -246,9 +276,14 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Folder_Open = "打开文件夹",
 		.History_Open = "会话历史",
 		.Chat_Find = "查找",
+		.Chat_Prev_Turn = "上一轮对话",
+		.Chat_Next_Turn = "下一轮对话",
+		.Effort_Decrease = "降低推理强度",
+		.Effort_Increase = "提高推理强度",
 		.Sidebar_Toggle = "展开或收起侧边栏",
 		.Sidebar_Flip = "把侧边栏移到另一侧",
 		.Theme_Toggle = "切换浅色和深色",
+		.Privacy_Mode = "隐私模式",
 		.Zoom_In = "放大",
 		.Zoom_Out = "缩小",
 		.Zoom_Reset = "实际大小",
@@ -294,7 +329,7 @@ keys_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane: Rect, th: ^The
 	vp := settings_general_vp(pane)
 	live := live && rect_contains(vp, mx, my)
 	x, w := pane.x + 28, max(f32(260), pane.w - 56)
-	y := pane.y + 72 - sa.offset
+	y := pane.y + 72 - scroll_shown(sa)
 	u.rows, u.resets = {}, {}
 
 	old_clip := dl.clip
@@ -373,7 +408,7 @@ keys_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane: Rect, th: ^The
 
 	dl.fade = old_fade
 	dl.clip = old_clip
-	sa.content_h = y + 20 - vp.y + sa.offset
+	sa.content_h = y + 20 - vp.y + scroll_shown(sa)
 	if over := max(0, sa.content_h - vp.h); sa.offset > over {
 		sa.offset = over
 		anim = true
@@ -415,8 +450,7 @@ keys_settings_click :: proc(app: ^App_State, x, y: f32) -> bool {
 keys_capture_event :: proc(app: ^App_State, ev: Event) -> bool {
 	u := &g_keys_ui
 	if u.recording == .None do return false
-	top, ok := behavior_top_overlay(&app.beh)
-	if !ok || top.id != ID_SETTINGS_DIALOG || app.settings_tab != SETTINGS_TAB_KEYBOARD {
+	if app.settings_tab != .Keyboard || !settings_on_top(app) {
 		u.recording = .None
 		return false
 	}
@@ -449,14 +483,19 @@ keys_notice_draw :: proc(dl: ^Draw_List, th: ^Theme, sheet: Rect, top_y: f32, dt
 	k := &g_keys
 	if k.notice_t <= 0 || len(k.notice) == 0 do return false
 	k.notice_t = max(0, k.notice_t - dt)
-	alpha := clamp(k.notice_t / 0.25, 0, 1)
+	notice_capsule_draw(dl, th, sheet, top_y, k.notice, k.notice_t)
+	return k.notice_t > 0
+}
+
+// One line at the top of the window that goes by itself; `left` = seconds it still has.
+notice_capsule_draw :: proc(dl: ^Draw_List, th: ^Theme, sheet: Rect, top_y: f32, text: string, left: f32) {
+	alpha := clamp(left / 0.25, 0, 1)
 	max_w := min(sheet.w - 80, 620)
-	tw := min(measure_text(k.notice, 12.5, .Regular), max_w - 28)
+	tw := min(measure_text(text, 12.5, .Regular), max_w - 28)
 	r := Rect{sheet.x + (sheet.w - tw - 28) * 0.5, top_y, tw + 28, 30}
 	bg := th.surfaces[4]; bg[3] *= alpha
 	bd := th.border_strong; bd[3] *= alpha
 	tx := th.text; tx[3] *= alpha
 	draw_rect(dl, r, bg, 15, bd, 1)
-	draw_text_ellipsized(dl, k.notice, r.x + 14, r, tw, 12.5, tx, .Regular)
-	return k.notice_t > 0
+	draw_text_ellipsized(dl, text, r.x + 14, r, tw, 12.5, tx, .Regular)
 }

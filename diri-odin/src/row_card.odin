@@ -39,6 +39,7 @@ Rc_Kind :: enum u8 {
 	Browser,
 	Note,
 	Diff,
+	Phone,
 	Draft,
 	Split_Draft,
 }
@@ -84,7 +85,8 @@ Rc_Facts :: struct {
 	host:          string, // one line: "On forge" / "forge is offline: …"
 	parent:        string,
 	pr_number:     int,
-	pr_state:      string, // OPEN / DRAFT / MERGED / CLOSED
+	pr_state:      Pr_State,
+	prs:           [Pr_State]int, // several: how many of each; empty = only the one above
 	ctx_used:      i64,
 	ctx_window:    i64,
 	preview:       string,
@@ -144,6 +146,10 @@ Rc_Str :: enum {
 	PR_Draft,
 	PR_Merged,
 	PR_Closed,
+	PRs,         // %d = how many, %s = the counts below
+	PRs_Merged,
+	PRs_Open,
+	PRs_Closed,
 	Terminal,
 	Note,
 	Changes,
@@ -173,6 +179,10 @@ RC_STRINGS := [Locale][Rc_Str]string {
 		.PR_Draft     = "Draft",
 		.PR_Merged    = "Merged",
 		.PR_Closed    = "Closed",
+		.PRs          = "%d PRs · %s",
+		.PRs_Merged   = "%d merged",
+		.PRs_Open     = "%d open",
+		.PRs_Closed   = "%d closed",
 		.Terminal     = "Terminal",
 		.Note         = "Note",
 		.Changes      = "Changes",
@@ -199,6 +209,10 @@ RC_STRINGS := [Locale][Rc_Str]string {
 		.PR_Draft     = "Borrador",
 		.PR_Merged    = "Fusionado",
 		.PR_Closed    = "Cerrado",
+		.PRs          = "%d PR · %s",
+		.PRs_Merged   = "%d fusionados",
+		.PRs_Open     = "%d abiertos",
+		.PRs_Closed   = "%d cerrados",
 		.Terminal     = "Terminal",
 		.Note         = "Nota",
 		.Changes      = "Cambios",
@@ -225,6 +239,10 @@ RC_STRINGS := [Locale][Rc_Str]string {
 		.PR_Draft     = "草稿",
 		.PR_Merged    = "已合并",
 		.PR_Closed    = "已关闭",
+		.PRs          = "%d 个 PR · %s",
+		.PRs_Merged   = "%d 个已合并",
+		.PRs_Open     = "%d 个打开",
+		.PRs_Closed   = "%d 个已关闭",
 		.Terminal     = "终端",
 		.Note         = "笔记",
 		.Changes      = "更改",
@@ -245,16 +263,17 @@ rc_span :: proc(buf: []u8, secs: i64) -> string {
 	return fmt.bprintf(buf, "%dd", m / (24 * 60))
 }
 
-rc_pr_state :: proc(state: string, loc: Locale) -> string {
+rc_pr_state :: proc(state: Pr_State, loc: Locale) -> string {
 	switch state {
-	case "OPEN":
+	case .Open:
 		return rctr(loc, .PR_Open)
-	case "DRAFT":
+	case .Draft:
 		return rctr(loc, .PR_Draft)
-	case "MERGED":
+	case .Merged:
 		return rctr(loc, .PR_Merged)
-	case "CLOSED":
+	case .Closed:
 		return rctr(loc, .PR_Closed)
+	case .Unknown:
 	}
 	return ""
 }
@@ -325,10 +344,12 @@ rc_fill :: proc(f: ^Rc_Facts, now: i64, loc: Locale, s: ^Rc_Section) {
 		if len(what) == 0 || what == strings.trim_space(f.title) do what = rctr(loc, .Terminal)
 	case .Browser:
 		what = f.url
+	case .Phone:
+		what = len(f.url) > 0 ? f.url : "Phone"
 	case .Note:
 		what = rctr(loc, .Note)
 	case .Diff:
-		what = rctr(loc, .Changes)
+		what = len(f.url) > 0 ? f.url : rctr(loc, .Changes)
 	case .Split_Draft:
 	}
 	age := ""
@@ -359,7 +380,16 @@ rc_fill :: proc(f: ^Rc_Facts, now: i64, loc: Locale, s: ^Rc_Section) {
 
 	rc_set(s, .Host, f.host)
 	if len(f.parent) > 0 do rc_set(s, .Parent, fmt.bprintf(b[:], rctr(loc, .Started_By), f.parent))
-	if f.pr_number > 0 {
+	if merged, open, closed := f.prs[.Merged], f.prs[.Open] + f.prs[.Draft], f.prs[.Closed]; merged + open + closed > 1 {
+		lb: [96]u8
+		l := strings.builder_from_bytes(lb[:])
+		words := [3]Rc_Str{.PRs_Merged, .PRs_Open, .PRs_Closed}
+		for n, i in ([3]int{merged, open, closed}) do if n > 0 {
+			if strings.builder_len(l) > 0 do strings.write_string(&l, loc == .ZH ? "，" : ", ")
+			fmt.sbprintf(&l, rctr(loc, words[i]), n)
+		}
+		rc_set(s, .PR, fmt.bprintf(b[:], rctr(loc, .PRs), merged + open + closed, strings.to_string(l)))
+	} else if f.pr_number > 0 {
 		if st := rc_pr_state(f.pr_state, loc); len(st) > 0 {
 			rc_set(s, .PR, fmt.bprintf(b[:], rctr(loc, .PR), f.pr_number, st))
 		}
@@ -417,10 +447,10 @@ rc_facts_for_agent :: proc(app: ^App_State, idx: int, section: Sbg_Section, cwd_
 	f.title = agent_title(a, app.locale)
 	woke := idx < MAX_AGENTS && c.woke[idx]
 	f.status = sbg_slot_kind(resolve_agent_status(a), woke)
-	if section == .Settled || section == .Snoozed || section == .Archived {
+	if section == .Settled || section == .Archived {
 		f.status = f.status == .Working ? .Working : .None
 	}
-	if section == .Snoozed && idx < MAX_AGENTS {
+	if section == .Settled && idx < MAX_AGENTS && c.snoozed_until[idx] > diri_now_unix() { // put off on the phone
 		f.snoozed = true
 		f.snoozed_until = c.snoozed_until[idx]
 	}
@@ -429,7 +459,7 @@ rc_facts_for_agent :: proc(app: ^App_State, idx: int, section: Sbg_Section, cwd_
 	if pi := rc_agent_by_id(app, string(a.parent_id_buf[:a.parent_id_len])); pi >= 0 && pi != idx {
 		f.parent = agent_title(&app.agents[pi], app.locale)
 	}
-	switch a.kind {
+	switch row_kind(a) {
 	case .Chat:
 		f.kind = .Chat
 		if dt := app_store_thread_for_agent(app, idx); dt != nil {
@@ -440,15 +470,17 @@ rc_facts_for_agent :: proc(app: ^App_State, idx: int, section: Sbg_Section, cwd_
 			for k := len(dt.messages) - 1; k >= 0; k -= 1 {
 				m := &dt.messages[k]
 				if m.from_user do continue
-				if p := rc_preview_line(m.text, prev_buf); len(p) > 0 {
+				if p := rc_preview_line(reply_visible_text(m), prev_buf); len(p) > 0 {
 					f.preview = p
 					break
 				}
 			}
 		} else {
-			for k := a.msg_count - 1; k >= 0; k -= 1 {
-				m := &a.msgs[k]
+			msgs := row_offline_msgs(a)
+			for k := len(msgs) - 1; k >= 0; k -= 1 {
+				m := &msgs[k]
 				if m.from_user || m.has_key do continue
+				if t := string(m.text_buf[:m.text_len]); t == STEERED_TEXT || t == TURN_STOPPED_TEXT do continue
 				if p := rc_preview_line(string(m.text_buf[:m.text_len]), prev_buf); len(p) > 0 {
 					f.preview = p
 					break
@@ -459,13 +491,14 @@ rc_facts_for_agent :: proc(app: ^App_State, idx: int, section: Sbg_Section, cwd_
 			f.branch = prt_str(r.branch_buf[:], r.branch_len)
 			if r.pr_count > 0 {
 				f.pr_number = r.prs[0].number
-				f.pr_state = prt_pr_state(&r.prs[0])
+				f.pr_state = r.prs[0].state
+				if r.pr_count > 1 && r.pr_count < PRT_MAX_PRS do f.prs = prt_count_states(r) // a full record may be missing some
 			}
 		}
 	case .Terminal:
 		f.kind = .Terminal
-		cwd := string(a.term_cwd_buf[:a.term_cwd_len])
-		if a.term_agent != .Shell do f.program = tui_agent_display_name(a.term_agent)
+		cwd := row_cwd(a)
+		if row_term_agent(a) != .Shell do f.program = tui_agent_display_name(row_term_agent(a))
 		if ts := app_term_for_agent(app, idx); ts != nil && ts.tn.valid {
 			p := &ts.tn.prog
 			if len(f.program) == 0 && !p.at_shell do f.program = term_prog_label(p)
@@ -477,10 +510,16 @@ rc_facts_for_agent :: proc(app: ^App_State, idx: int, section: Sbg_Section, cwd_
 	case .Browser:
 		f.kind = .Browser
 		if bt := app_browser_for_agent(app, idx); bt != nil do f.url = browser_tab_url(bt)
+	case .Phone:
+		f.kind = .Phone
+		if pp := app_phone_for_agent(app, idx); pp != nil && pp.has_device {
+			f.url = phone_device_surface_id(&pp.device)
+		}
 	case .Note:
 		f.kind = .Note
 	case .Diff:
 		f.kind = .Diff
+		if g_dv.mode == .Files do f.url = g_fv.doc != nil ? g_fv.doc.rel : tr(app.locale, .Launch_Files) // the folder too
 	}
 	return
 }
@@ -495,7 +534,7 @@ rc_facts_for_draft :: proc(app: ^App_State, i: int) -> (f: Rc_Facts) {
 	f.branch = string(d.branch_buf[:d.branch_len])
 	f.new_worktree = d.worktree
 	// The rest of the draft after the line used as its title.
-	body := strings.trim_space(inline_runes_to_text(user_bubble_body(hd_text(d))))
+	body := strings.trim_space(inline_runes_to_text(user_bubble_body(prompt_preview(hd_text(d)))))
 	if nl := strings.index_byte(body, '\n'); nl >= 0 do f.preview = strings.trim_space(body[nl + 1:])
 	return
 }
@@ -510,7 +549,7 @@ Row_Card :: struct {
 	// Built content
 	key:       u64,
 	fp:        u64,
-	built_at:  f32,
+	built_at:  f64,
 	locale:    Locale,
 	count:     int,
 	sec:       [RC_SECTIONS]Rc_Section,
@@ -525,7 +564,7 @@ rc_row_key :: proc(kind: Sidebar_Item_Kind, idx, split: int) -> u64 {
 
 // One step of the open/switch machine. `cand` 0 = no row; `pressed` = a click or scroll on it;
 // `yield` = a control in the row shows its own tooltip. Returns seconds until a pending open.
-rc_machine_step :: proc(m: ^Tip_Machine, cand: u64, now: f32, pressed, yield: bool) -> f32 {
+rc_machine_step :: proc(m: ^Tip_Machine, cand: u64, now: f64, pressed, yield: bool) -> f64 {
 	if yield && cand != 0 && cand == m.hover_id && m.pressed_id != cand {
 		// Step aside but stay warm, so leaving the control brings the card straight back.
 		if m.visible {
@@ -548,9 +587,9 @@ rc_fingerprint :: proc(app: ^App_State, kind: Sidebar_Item_Kind, idx, split: int
 		a := &app.agents[i]
 		mix(h, u64(resolve_agent_status(a)))
 		mix(h, u64(a.title_len))
-		mix(h, u64(a.msg_count))
+		mix(h, u64(len(row_offline_msgs(a))))
 		mix(h, u64(a.sort_ts))
-		mix(h, u64(a.term_icon))
+		if td := row_terminal(a); td != nil do mix(h, u64(td.icon))
 	}
 	switch kind {
 	case .Split:
@@ -561,6 +600,7 @@ rc_fingerprint :: proc(app: ^App_State, kind: Sidebar_Item_Kind, idx, split: int
 		}
 	case .Agent:
 		one(&h, app, idx)
+		mix(&h, u64(g_prt_gen)) // its pull requests
 	case .Draft:
 		if idx >= 0 && idx < MAX_HOME_DRAFTS {
 			mix(&h, u64(app.home_drafts.d[idx].text_len))
@@ -624,18 +664,11 @@ rc_build :: proc(app: ^App_State, sg: ^Sidebar_Geom, ri: int) {
 		si := row.split_idx
 		if si < 0 || si >= MAX_SPLITS || !app.splits[si].active do break
 		sp := &app.splits[si]
-		for pi in 0 ..< sp.pane_count {
-			ai := sp.panes[pi]
-			if split_is_draft(sp, pi) {
-				f := Rc_Facts{kind = .Split_Draft, title = tr(app.locale, .Split_New_Session)}
-				g := sp.draft_group[pi]
-				if g >= 0 && g < app.group_count do f.project = group_label(&app.groups[g], app.locale)
-				add(&f, now, app.locale)
-			} else if ai >= 0 && ai < app.agent_count {
-				f := rc_facts_for_agent(app, ai, .Active, cwd_bufs[min(pi, RC_SECTIONS - 1)][:], prev_bufs[min(pi, RC_SECTIONS - 1)][:])
-				add(&f, now, app.locale)
-			}
-		}
+		pi := -1 - row.agent_idx
+		if !split_is_draft(sp, pi) do break
+		f := Rc_Facts{kind = .Split_Draft, title = tr(app.locale, .Split_New_Session)}
+		if g := sp.draft_group[pi]; g >= 0 && g < app.group_count do f.project = group_label(&app.groups[g], app.locale)
+		add(&f, now, app.locale)
 	}
 	h := RC_PAD_Y * 2
 	for i in 0 ..< g_rc.count {
@@ -670,7 +703,7 @@ row_card_frame :: proc(dl: ^Draw_List, app: ^App_State, sg: ^Sidebar_Geom, th: ^
 	sb_visible := (app.sidebar_open && app.sidebar_open_sp.value > 0.85) || (!app.sidebar_open && app.peek_sp.value > 0.7)
 	cand: u64
 	cand_ri := -1
-	if !blocked && sb_visible && !app.sb_drag.active && !app.sb_drag.settling && rect_contains(sg.list_vp_r, mx, my) {
+	if !blocked && sb_visible && !sb_drag_floating(&app.sb_drag) && sbg_list_hit(sg, mx, my) {
 		for ri in 0 ..< sg.row_count {
 			row := sg.rows[ri]
 			if row.kind != .Agent && row.kind != .Split && row.kind != .Draft do continue
@@ -699,10 +732,10 @@ row_card_frame :: proc(dl: ^Draw_List, app: ^App_State, sg: ^Sidebar_Geom, th: ^
 		}
 		g_rc.anchor = row.r
 		g_rc.vis.target = 1
-		if g_rc.m.instant do g_rc.vis.value = 1
+		if g_rc.m.instant do g_rc.vis = spring_init(1)
 	} else {
 		g_rc.vis.target = 0
-		if blocked || app.mouse_down || scrolled || g_rc.m.hover_id != 0 || yield do g_rc.vis.value = 0
+		if blocked || app.mouse_down || scrolled || g_rc.m.hover_id != 0 || yield do g_rc.vis = spring_init(0)
 	}
 	anim = spring_step(&g_rc.vis, dt, 0.09)
 	if g_rc.vis.value > 0.02 && g_rc.count > 0 do rc_draw(dl, app, th, vp_w, vp_h)
@@ -735,8 +768,15 @@ rc_draw :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, vp_w, vp_h: f32) {
 		oy := clamp(g_rc.anchor.y + g_rc.anchor.h * 0.5, r.y, r.y + r.h)
 		r = Rect{ox + (r.x - ox) * s, oy + (r.y - oy) * s, r.w * s, r.h * s}
 	}
-	draw_shadow(dl, r, 12.0, 20.0, 8.0, Color{0, 0, 0, (th.dark ? f32(0.45) : f32(0.14)) * a})
-	draw_rect(dl, r, rc_fade(surface_color(th, 4), a), 12.0, rc_fade(th.border, a), 1.0)
+	rc_glass := glass_enabled() && !glass_workspace_covered()
+	rc_tok: Glass_Token
+	if rc_glass {
+		rc_tok = glass_surface_begin(dl, GLASS_ID_ROW_CARD, r, 12.0, alpha = a)
+	} else {
+		draw_shadow(dl, r, 12.0, 20.0, 8.0, Color{0, 0, 0, (th.dark ? f32(0.45) : f32(0.14)) * a})
+		draw_rect(dl, r, rc_fade(surface_color(th, 4), a), 12.0, rc_fade(th.border, a), 1.0)
+	}
+	defer if rc_glass do glass_surface_end(dl, rc_tok)
 	old := clip_push(dl, r)
 	defer dl.clip = old
 
@@ -832,7 +872,7 @@ test_rc_fields_chat :: proc(t: ^testing.T) {
 	testing.expect_value(t, rc_text(&s, .Preview), "Running the tests.")
 	testing.expect_value(t, s.tone, Rc_Tone.Working)
 	// Needs input, idle for 3h, a child with an open PR.
-	f = Rc_Facts{kind = .Chat, title = "Ask", status = .Input, model = "GPT-5", last_active = now - 3 * 3600, parent = "Plan release", pr_number = 412, pr_state = "OPEN"}
+	f = Rc_Facts{kind = .Chat, title = "Ask", status = .Input, model = "GPT-5", last_active = now - 3 * 3600, parent = "Plan release", pr_number = 412, pr_state = .Open}
 	rc_fill(&f, now, .EN, &s)
 	testing.expect_value(t, rc_text(&s, .Status), "Needs your input")
 	testing.expect_value(t, rc_text(&s, .Kind), "GPT-5 · 3h ago")
@@ -844,8 +884,12 @@ test_rc_fields_chat :: proc(t: ^testing.T) {
 	rc_fill(&f, now, .EN, &s)
 	testing.expect_value(t, rc_text(&s, .Status), "Failed: Rate limited")
 	testing.expect_value(t, s.tone, Rc_Tone.Failed)
+	// Several pull requests: how many of each.
+	f = Rc_Facts{kind = .Chat, title = "x", pr_number = 412, pr_state = .Open, prs = #partial {.Merged = 2, .Draft = 1}}
+	rc_fill(&f, now, .EN, &s)
+	testing.expect_value(t, rc_text(&s, .PR), "3 PRs · 2 merged, 1 open")
 	// Unknown PR state: no line.
-	f = Rc_Facts{kind = .Chat, title = "x", pr_number = 3, pr_state = ""}
+	f = Rc_Facts{kind = .Chat, title = "x", pr_number = 3}
 	rc_fill(&f, now, .EN, &s)
 	testing.expect(t, .PR not_in rc_shown(&s))
 }

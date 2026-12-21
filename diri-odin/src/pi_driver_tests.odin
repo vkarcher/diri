@@ -153,7 +153,7 @@ test_pi_models_probe_parse_and_catalog :: proc(t: ^testing.T) {
 	ids := make([dynamic]string, 0, 4, context.temp_allocator)
 	for e in entries do append(&ids, e.id)
 	testing.expect(t, slice.contains(ids[:], "acp:pi"), "pi detected in catalog")
-	testing.expect_value(t, acp_logo_for_model("acp:pi"), i32(2))
+	testing.expect_value(t, acp_logo_for_model("acp:pi"), Logo_Kind.Pi)
 	testing.expect_value(t, acp_label_for_model("acp:pi"), "Pi")
 }
 
@@ -211,7 +211,9 @@ test_pi_rpc_end_to_end_multi_turn_tools_and_resume :: proc(t: ^testing.T) {
 	testing.expect(t, pi_test_pump(&d), "turn 3 compact finished cleanly")
 	testing.expect_value(t, th.last_error, "")
 	testing.expect_value(t, th.ctx_used_tokens, i64(1200))
-	testing.expect(t, strings.contains(th.messages[5].text, "Compacted"), "compact turn replied")
+	compact_steps := strings.join(th.messages[5].steps[:], "|", context.temp_allocator)
+	testing.expect_value(t, compact_steps, "Compacted the conversation · 48k → 1.2k tokens")
+	testing.expect_value(t, th.messages[5].text, "Compacted the conversation · 48k → 1.2k tokens")
 }
 
 @(test)
@@ -307,7 +309,7 @@ test_pi_visual_screenshots :: proc(t: ^testing.T) {
 	append(&per[.Claude], Model_Entry{id = "claude-opus-4-6", label = "Claude Opus 4.6", short = "Opus 4.6", provider = .Claude, listed = true, efforts = {.Low, .Medium, .High, .Max}})
 	append(&per[.Codex], Model_Entry{id = "gpt-5.3-codex", label = "GPT-5.3 Codex", short = "Codex", provider = .Codex, listed = true, efforts = {.Low, .Medium, .High, .XHigh}})
 	append(&per[.Acp], Model_Entry{id = "acp:pi", label = "Pi", short = "Pi", provider = .Acp, listed = true})
-	st := [Agent_Provider]Model_Provider_Status{.Claude = .Ok, .Codex = .Ok, .Gemini = .Unavailable, .Acp = .Ok}
+	st := [Agent_Provider]Model_Provider_Status{.Claude = .Ok, .Codex = .Ok, .Gemini = .Unavailable, .Grok = .Unavailable, .Acp = .Ok}
 	vis_bank := model_bank_build(&per, st, diri_now_unix(), context.temp_allocator)
 	models_bank_publish(vis_bank)
 	defer models_bank_publish(prev_bank)
@@ -317,7 +319,6 @@ test_pi_visual_screenshots :: proc(t: ^testing.T) {
 	for sub_view in ([?]bool{false, true}) {
 		sel := sub_view ? "acp:pi/anthropic/claude-sonnet-4-5" : "acp:pi"
 		model_picker_open_scoped(cat, sel, .High)
-		g_picker.open = spring_init(1)
 		g_picker.slide = spring_init(1)
 		th := theme_dark()
 		dl := Draw_List{quads = quads, cap = qcap, clip = pvp}
@@ -325,8 +326,8 @@ test_pi_visual_screenshots :: proc(t: ^testing.T) {
 		draw_rect(&dl, pvp, bg)
 		pw, ph := model_picker_size(cat)
 		pr := Rect{20, 20, pw, ph}
-		trigger := Rect{20, pr.y + pr.h + 6, 120, 26}
-		_ = model_picker_draw_popup(&dl, pr, trigger, cat, sel, 0, 0, &th, 13.0, 0, true)
+		draw_surface(&dl, pr, 3, 14.0, &th, 2)
+		_ = draw_model_picker(&dl, pr, cat, sel, 0, 0, &th, 13.0, 0)
 		bg[3] = 1
 		cp := strings.clone_to_cstring(fmt.tprintf("%s/pi-picker-%s.png", out_dir, sub_view ? "models" : "root"), context.temp_allocator)
 		_ = diri_os_headless_render_png(cp, dl.count, pvp.w, pvp.h, &bg[0])

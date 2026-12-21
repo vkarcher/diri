@@ -9,6 +9,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "../sysport/posix"
@@ -545,11 +546,7 @@ test_remote_project_identity_merges_across_machines :: proc(t: ^testing.T) {
 	app.group_count = 2
 	app.groups[0].path_len = copy(app.groups[0].path_buf[:], other)
 	app.groups[1].path_len = copy(app.groups[1].path_buf[:], local)
-	defer {
-		for k in g_remote.origin_cache do delete(k)
-		delete(g_remote.origin_cache)
-		g_remote.origin_cache = nil
-	}
+	defer remote_origins_destroy()
 	testing.expect_value(t, remote_project_for_origin(app, key), local)
 	testing.expect_value(t, remote_project_for_origin(app, "github.com/nobody/nothing"), "")
 
@@ -578,7 +575,7 @@ test_remote_sidebar_children_nest_and_collapse :: proc(t: ^testing.T) {
 	copy(app.groups[0].name_buf[:], "diri"); app.groups[0].name_len = 4
 	now := i64(2_000_000_000)
 	mk :: proc(app: ^App_State, i: int, id, parent: string, ts: i64) {
-		app.agents[i] = Agent_Thread{kind = .Terminal, group = 0, term_slot = -1, browser_slot = -1, note_slot = -1, sort_ts = ts}
+		app.agents[i] = Agent_Thread{data = Terminal_Data{}, group = 0, sort_ts = ts}
 		a := &app.agents[i]
 		a.id_len = copy(a.id_buf[:], id)
 		a.parent_id_len = copy(a.parent_id_buf[:], parent)
@@ -631,7 +628,7 @@ test_sidebar_tree_collapse_persists_across_relaunch :: proc(t: ^testing.T) {
 		app.group_count = 1
 		copy(app.groups[0].name_buf[:], "diri"); app.groups[0].name_len = 4
 		mk :: proc(app: ^App_State, i: int, kind: Session_Kind, id, parent: string, ts: i64) {
-			app.agents[i] = Agent_Thread{kind = kind, group = 0, term_slot = -1, browser_slot = -1, note_slot = -1, sort_ts = ts}
+			app.agents[i] = Agent_Thread{data = session_data_empty(kind), group = 0, sort_ts = ts}
 			a := &app.agents[i]
 			a.id_len = copy(a.id_buf[:], id)
 			a.parent_id_len = copy(a.parent_id_buf[:], parent)
@@ -680,9 +677,9 @@ test_sidebar_tree_collapse_persists_across_relaunch :: proc(t: ^testing.T) {
 	copy(c.groups[0].name_buf[:], "diri"); c.groups[0].name_len = 4
 	layout_restore_from_bytes(c, transmute([]u8)string(`{"version":1,"sidebar_open":true,"splits":[],"active":{"home":""},"collapsed_trees":["dt0123456789abcdef","dt0123456789abcdef","",123,null]}`))
 	testing.expect_value(t, c.sbg.tree.count, 1)
-	c.agents[0] = Agent_Thread{kind = .Terminal, group = 0, term_slot = -1, browser_slot = -1, note_slot = -1, sort_ts = now - 10}
+	c.agents[0] = Agent_Thread{data = Terminal_Data{}, group = 0, sort_ts = now - 10}
 	c.agents[0].id_len = copy(c.agents[0].id_buf[:], "dt0123456789abcdef")
-	c.agents[1] = Agent_Thread{kind = .Terminal, group = 0, term_slot = -1, browser_slot = -1, note_slot = -1, sort_ts = now - 5}
+	c.agents[1] = Agent_Thread{data = Terminal_Data{}, group = 0, sort_ts = now - 5}
 	c.agents[1].id_len = copy(c.agents[1].id_buf[:], "dtfedcba9876543210")
 	c.agents[1].parent_id_len = copy(c.agents[1].parent_id_buf[:], "dt0123456789abcdef")
 	c.agent_count = 2
@@ -781,6 +778,88 @@ test_remote_fg_report_and_clone_lookup :: proc(t: ^testing.T) {
 	testing.expect(t, !remote_fg_apply(ts, pid, exe, argv, "/tmp", 2.0)) // same report: no change
 }
 
+// Closing a terminal on a host ends a program that ignores being asked, a few seconds later.
+@(test)
+test_remote_close_kills_what_ignores_it :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f, ok := fixture_make(t)
+	if !ok do return
+	defer fixture_destroy(&f)
+	cn := remote_conn_start("fixture")
+	defer remote_conn_stop(cn)
+	if !testing.expect(t, wait_state(cn, .Online, 30_000)) do return
+	sid := "eeee00000002"
+	file := strings.concatenate({f.home, "/pid"}, context.temp_allocator)
+	script := strings.concatenate({"trap '' HUP TERM; echo $$ > ", file, "; exec /bin/sleep 60"}, context.temp_allocator)
+	remote_conn_push(cn, Remote_Cmd{kind = .Spawn, sid = strings.clone(sid), frame = spawn_frame(sid, {"/bin/sh", "-c", script})})
+	pid := 0
+	for _ in 0 ..< 500 {
+		data, _ := os.read_entire_file_from_path(file, context.temp_allocator)
+		pid = strconv.parse_int(strings.trim_space(string(data))) or_else 0
+		if pid > 0 do break
+		time.sleep(20 * time.Millisecond)
+	}
+	if !testing.expect(t, pid > 0, "it runs on the host") do return
+	time.sleep(300 * time.Millisecond)
+	remote_conn_push(cn, Remote_Cmd{kind = .Kill, sid = strings.clone(sid)})
+	time.sleep(1500 * time.Millisecond)
+	testing.expect(t, diri_proc_start_us(i32(pid)) != 0, "it gets time to end")
+	for _ in 0 ..< 500 {
+		if diri_proc_start_us(i32(pid)) == 0 do break
+		time.sleep(20 * time.Millisecond)
+	}
+	testing.expect_value(t, diri_proc_start_us(i32(pid)), 0)
+}
+
+// The host counts the background jobs of a shell at its prompt, says when one ended without a word, and
+// closing the terminal ends them, nohup or not.
+@(test)
+test_remote_background_jobs :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f, ok := fixture_make(t)
+	if !ok do return
+	defer fixture_destroy(&f)
+	cn := remote_conn_start("fixture")
+	defer remote_conn_stop(cn)
+	if !testing.expect(t, wait_state(cn, .Online, 30_000)) do return
+	sid := "eeee00000003"
+	remote_conn_push(cn, Remote_Cmd{kind = .Spawn, sid = strings.clone(sid), frame = spawn_frame(sid, {"/bin/bash", "--norc", "--noprofile", "-i"})})
+	sv: [2]posix.FD
+	posix.socketpair(.UNIX, .STREAM, .IP, &sv)
+	remote_fd_flags(sv[0], true)
+	remote_fd_flags(sv[1], true)
+	remote_conn_push(cn, Remote_Cmd{kind = .Attach, sid = strings.clone(sid), mux_fd = sv[1], cols = 80, rows = 24})
+	defer posix.close(sv[0])
+	type :: proc(fd: posix.FD, line: string) {_ = posix.write(fd, raw_data(line), uint(len(line)))}
+	jobs :: proc(cn: ^Remote_Conn, sid: string, want: int) -> bool {
+		for _ in 0 ..< 500 {
+			sync.mutex_lock(&cn.mu)
+			got := -1
+			for e in cn.fgs do if e.sid == sid do got = e.jobs
+			sync.mutex_unlock(&cn.mu)
+			if got == want do return true
+			time.sleep(20 * time.Millisecond)
+		}
+		return false
+	}
+	testing.expect(t, jobs(cn, sid, 0), "none at first")
+	file := strings.concatenate({f.home, "/jobs-pid"}, context.temp_allocator)
+	type(sv[0], strings.concatenate({"nohup /bin/sleep 631 >/dev/null 2>&1 & echo $! > ", file, "\n"}, context.temp_allocator))
+	testing.expect(t, jobs(cn, sid, 1), "one job")
+	type(sv[0], "/bin/sleep 2 | /bin/sleep 2 &\n")
+	testing.expect(t, jobs(cn, sid, 2), "a pipeline is one more")
+	testing.expect(t, jobs(cn, sid, 1), "it ended without a word")
+	data, _ := os.read_entire_file_from_path(file, context.temp_allocator)
+	pid := strconv.parse_int(strings.trim_space(string(data))) or_else 0
+	if !testing.expect(t, pid > 1 && diri_proc_start_us(i32(pid)) != 0) do return
+	remote_conn_push(cn, Remote_Cmd{kind = .Kill, sid = strings.clone(sid)})
+	for _ in 0 ..< 500 {
+		if diri_proc_start_us(i32(pid)) == 0 do break
+		time.sleep(20 * time.Millisecond)
+	}
+	testing.expect_value(t, diri_proc_start_us(i32(pid)), 0)
+}
+
 @(test)
 test_remote_checkout_menu_layout :: proc(t: ^testing.T) {
 	sync.mutex_lock(&g_dterm_test_mu) // swaps g_remote, which other tests' frames read
@@ -794,43 +873,52 @@ test_remote_checkout_menu_layout :: proc(t: ^testing.T) {
 		delete(g_remote.hosts)
 		delete(g_remote.conns)
 	}
-	app.checkout.branch_count = 3
-	// No hosts: This Mac, Connect a host…, Local, New worktree, 3 branches.
+	defer delete(app.checkout.branches)
+	append(&app.checkout.branches, "main", "fix/a", "fix/b")
+	saved_menu := g_ckm.menu
+	defer g_ckm.menu = saved_menu
+	// Branch: this folder, then the branches.
+	g_ckm.menu = .Branch
 	L := ckm_layout(app)
-	testing.expect_value(t, L.count, 7)
-	testing.expect_value(t, L.rows[0].kind, Ckm_Kind.Machine)
-	testing.expect_value(t, L.rows[1].kind, Ckm_Kind.Connect_Host)
-	testing.expect_value(t, L.rows[2].kind, Ckm_Kind.Checkout)
-	testing.expect_value(t, ckm_initial_index(app, &L), 2)
-	for i in 1 ..< L.count do testing.expect(t, L.rows[i].y >= L.rows[i - 1].y + CKM_ROW_H)
+	testing.expect_value(t, L.count, 4)
+	testing.expect(t, !L.search, "three branches need no search")
+	testing.expect_value(t, ckm_initial_index(app, &L), 0)
+	ckm_execute(app, &L, 2)
+	testing.expect_value(t, app.checkout.mode, Checkout_Mode.New_Worktree)
+	testing.expect_value(t, checkout_selected_branch(&app.checkout), "fix/a")
+	testing.expect_value(t, ckm_initial_index(app, &L), 2) // one choice, one checkmark
+	for i in 1 ..< L.count do testing.expect(t, ckm_row(&L, i).y >= ckm_row(&L, i - 1).y + CKM_ROW_H)
 
+	// Machine: this Mac, the hosts, Connect a host….
 	append(&g_remote.hosts, Remote_Host_Entry{name = "forge"}, Remote_Host_Entry{name = "gpu-box"})
 	append(&g_remote.conns, nil, nil)
+	g_ckm.menu = .Machine
 	L = ckm_layout(app)
-	testing.expect_value(t, L.count, 9)
-	// Picking a host keeps the menu open and replaces the checkout rows with the host's clone.
-	testing.expect(t, ckm_execute(app, &L, 1))
+	testing.expect_value(t, L.count, 4)
+	testing.expect_value(t, ckm_initial_index(app, &L), 0)
+	testing.expect_value(t, L.rows[3].kind, Ckm_Kind.Connect_Host)
+	ckm_execute(app, &L, 1)
 	testing.expect_value(t, g_remote.machine, 1)
-	L = ckm_layout(app)
-	testing.expect_value(t, L.count, 5)
-	testing.expect_value(t, L.rows[4].kind, Ckm_Kind.Remote_Clone)
-	testing.expect_value(t, ckm_initial_index(app, &L), 4)
-	buf: [96]u8
-	testing.expect_value(t, ckm_pill_label(app, buf[:]), "forge") // no link: no branch claimed
-	testing.expect_value(t, ckm_pill_icon(), UI_Icon.Server)
-	testing.expect(t, ckm_execute(app, &L, 0))
+	testing.expect_value(t, ckm_initial_index(app, &L), 1)
+	testing.expect_value(t, remote_machine_label(app), "forge") // no link: no branch claimed
+
+	// The pills share a narrow pane without leaving it.
+	lg := Launchpad_Geom{project_pill_r = {0, 0, 150, 24}, checkout_pill_r = {158, 0, 130, 24}, has_checkout = true}
+	remote_machine_chip_layout(app, &lg, 10, 300)
+	testing.expect(t, lg.project_pill_r.x >= 9.9 && lg.checkout_pill_r.x + lg.checkout_pill_r.w <= 310.1)
+	testing.expect(t, lg.project_pill_r.x + lg.project_pill_r.w < lg.machine_pill_r.x && lg.machine_pill_r.x + lg.machine_pill_r.w < lg.checkout_pill_r.x)
+	ckm_execute(app, &L, 0)
 	testing.expect_value(t, g_remote.machine, 0)
-	testing.expect_value(t, ckm_pill_icon(), UI_Icon.Git_Branch_02)
 }
 
 @(test)
 test_settings_hosts_nav_position :: proc(t: ^testing.T) {
-	seen: [SETTINGS_TAB_COUNT]bool
-	for i in 0 ..< SETTINGS_TAB_COUNT do seen[settings_nav_pos(i)] = true
+	seen: [len(Settings_Tab)]bool
+	for tab in Settings_Tab do seen[settings_nav_pos(tab)] = true
 	for s in seen do testing.expect(t, s)
-	testing.expect_value(t, settings_nav_pos(SETTINGS_TAB_HOSTS), 8)
-	testing.expect_value(t, settings_nav_pos(SETTINGS_TAB_MCP), settings_nav_pos(SETTINGS_TAB_ACCOUNTS) + 1) // MCP servers under Accounts
-	testing.expect_value(t, settings_nav_pos(5), SETTINGS_TAB_COUNT - 1) // About stays last
+	testing.expect_value(t, settings_nav_pos(.Hosts), 8)
+	testing.expect_value(t, settings_nav_pos(.Mcp), settings_nav_pos(.Accounts) + 1) // MCP servers under Accounts
+	testing.expect_value(t, settings_nav_pos(.About), len(Settings_Tab) - 1) // About stays last
 }
 
 @(test)
@@ -908,6 +996,7 @@ chat_fixture_end :: proc() {
 	for e in g_remote_chat_env do delete(e)
 	delete(g_remote_chat_env)
 	g_remote_chat_env = nil
+	remote_kills_destroy()
 }
 
 @(private = "file")
@@ -1374,3 +1463,190 @@ test_remote_diri1_session_starts_once :: proc(t: ^testing.T) {
 	testing.expectf(t, read_until(fd, &a2, "still-42", 15_000), "%s", string(a2[:]))
 	posix.close(fd)
 }
+
+@(private = "file")
+chat_whole_reply :: proc(t: ^testing.T, th: ^Store_Thread) {
+	sb := strings.builder_make(context.temp_allocator)
+	for i in 1 ..= 300 do fmt.sbprintf(&sb, "w%d ", i)
+	text := th.messages[1].text
+	testing.expectf(t, strings.has_prefix(text, strings.to_string(sb)), "every delta once (got %q)", text[:min(len(text), 200)])
+	testing.expectf(t, strings.has_suffix(text, "hello there]"), "whole reply (%q)", text[max(0, len(text) - 60):])
+}
+
+// The connection is away for longer than Diri waits for a host: the agent goes on there, the chat
+// says so, and the reply is whole once it is back. Then the daemon restarts in the middle of one.
+@(test)
+test_remote_chat_turn_survives_a_long_outage :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f, ok := fixture_make(t)
+	if !ok do return
+	defer fixture_destroy(&f)
+	chat_fixture(&f, FAKE_CLAUDE_OK)
+	defer chat_fixture_end()
+	g_remote_cfg.ping_ms = 200
+	g_remote_cfg.dead_ms = 1500
+	g_remote_cfg.backoff_base_ms = 50
+	g_remote_cfg.backoff_cap_ms = 100
+	g_remote_cfg.offline_s = 1
+	ssh := g_remote_cfg.ssh_path
+
+	d: Daemon
+	chat_daemon(&d, &f)
+	defer store_state_destroy(&d.state)
+	daemon_launch_thread_turn(&d, 0, model_spec_by_id("claude-opus-5-5"), "hello there", "", nil, false)
+	th := &d.state.threads[0]
+	for _ in 0 ..< 1000 {
+		daemon_poll_jobs(&d)
+		if strings.contains(th.messages[1].text, "w60 ") do break
+		time.sleep(10 * time.Millisecond)
+	}
+	if !testing.expect(t, len(d.jobs) == 1 && len(g_rchat) == 1, "streaming") do return
+	g_remote_cfg.ssh_path = "/usr/bin/false" // no way back
+	if pid := g_rchat[0].cn.ssh_pid; pid > 1 do posix.kill(-pid, .SIGKILL)
+	_ = chat_run(&d, 3500)
+	if !testing.expect_value(t, len(d.jobs), 1) do return
+	testing.expectf(t, th.running && strings.contains(th.last_error, "can't be reached"), "it says why nothing moves (%q)", th.last_error)
+	testing.expect(t, strings.contains(th.messages[1].text, "w60 "), "what it said stays")
+
+	// The daemon restarts while the host is away: the reply is still there.
+	path := strings.concatenate({f.root, "/state.json"}, context.temp_allocator)
+	d.state_path = path
+	defer d.state_path = ""
+	defer g_rturns_sig = 0
+	g_rturns_sig = 0
+	remote_turns_sync(&d)
+	remote_chat_shutdown()
+	for &j in d.jobs {
+		if j.stdout_fd >= 0 do diri_fd_close(j.stdout_fd)
+		if j.stdin_fd > 0 do diri_fd_close(j.stdin_fd)
+		j.stdout_fd, j.stdin_fd = -1, -1
+		daemon_job_destroy(&j)
+	}
+	clear(&d.jobs)
+	testing.expect_value(t, remote_turns_adopt(&d), 1)
+	_ = chat_run(&d, 2500)
+	testing.expect(t, len(d.jobs) == 1 && strings.contains(th.messages[1].text, "w60 "), "still there after a restart")
+
+	g_remote_cfg.ssh_path = ssh
+	testing.expect(t, chat_run(&d, 30_000), "back")
+	testing.expectf(t, !th.running && len(th.last_error) == 0, "no error left (%q)", th.last_error)
+	chat_whole_reply(t, th)
+}
+
+// Says one word, waits, then more than the host keeps, then the rest.
+@(private = "file")
+FAKE_CLAUDE_BIG :: `#!/bin/sh
+IFS= read -r first
+echo '{"type":"system","subtype":"init","session_id":"sess-big"}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"w60 "}}}'
+sleep 1
+awk 'BEGIN{for(i=0;i<9000;i++) printf "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"x%d \"}}}\n",i}'
+sleep 3
+echo '{"type":"result","subtype":"success","is_error":false,"result":"the whole answer","session_id":"sess-big"}'
+cat > /dev/null
+`
+
+// More was said during the outage than the host keeps (512 KB): the chat says that some is missing.
+@(test)
+test_remote_chat_says_when_some_is_missing :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f, ok := fixture_make(t)
+	if !ok do return
+	defer fixture_destroy(&f)
+	chat_fixture(&f, FAKE_CLAUDE_BIG)
+	defer chat_fixture_end()
+	g_remote_cfg.backoff_base_ms = 50
+	g_remote_cfg.backoff_cap_ms = 100
+	ssh := g_remote_cfg.ssh_path
+	d: Daemon
+	chat_daemon(&d, &f)
+	defer store_state_destroy(&d.state)
+	daemon_launch_thread_turn(&d, 0, model_spec_by_id("claude-opus-5-5"), "hi", "", nil, false)
+	th := &d.state.threads[0]
+	for _ in 0 ..< 1000 {
+		daemon_poll_jobs(&d)
+		if strings.contains(th.messages[1].text, "w60 ") do break
+		time.sleep(5 * time.Millisecond)
+	}
+	if !testing.expect(t, len(d.jobs) == 1 && len(g_rchat) == 1, "streaming") do return
+	g_remote_cfg.ssh_path = "/usr/bin/false"
+	if pid := g_rchat[0].cn.ssh_pid; pid > 1 do posix.kill(-pid, .SIGKILL)
+	_ = chat_run(&d, 2500)
+	g_remote_cfg.ssh_path = ssh
+	testing.expect(t, chat_run(&d, 30_000), "back")
+	said := 0
+	for step in th.messages[1].steps do if strings.contains(step, "missing") do said += 1
+	testing.expect_value(t, said, 1)
+	testing.expect_value(t, th.messages[1].text, "the whole answer")
+	testing.expectf(t, len(th.last_error) == 0, "%q", th.last_error)
+}
+
+@(private = "file")
+holders_left :: proc(f: ^Fixture) -> (n: int) {
+	fis, _ := os.read_directory_by_path(strings.concatenate({f.home, "/.diri-odin-host/s"}, context.temp_allocator), -1, context.temp_allocator)
+	for fi in fis do if strings.has_suffix(fi.name, ".sock") do n += 1
+	return
+}
+
+// Stopped while the host is away: the chat is over at once, and the agent there is told when the
+// host is back, by the next daemon if this one is gone.
+@(test)
+test_remote_chat_stop_reaches_a_host_that_was_away :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f, ok := fixture_make(t)
+	if !ok do return
+	defer fixture_destroy(&f)
+	chat_fixture(&f, FAKE_CLAUDE_FOREVER)
+	defer chat_fixture_end()
+	g_remote_cfg.backoff_base_ms = 50
+	g_remote_cfg.backoff_cap_ms = 100
+	g_remote_cfg.offline_s = 1
+	ssh := g_remote_cfg.ssh_path
+	d: Daemon
+	chat_daemon(&d, &f)
+	defer store_state_destroy(&d.state)
+	d.state_path = strings.concatenate({f.root, "/state.json"}, context.temp_allocator)
+	defer d.state_path = ""
+	defer g_rturns_sig = 0
+	g_rturns_sig = 0
+	daemon_launch_thread_turn(&d, 0, model_spec_by_id("claude-opus-5-5"), "hi", "", nil, false)
+	th := &d.state.threads[0]
+	for _ in 0 ..< 1000 {
+		daemon_poll_jobs(&d)
+		if strings.contains(th.messages[1].text, "w60 ") do break
+		time.sleep(5 * time.Millisecond)
+	}
+	if !testing.expect(t, len(d.jobs) == 1 && len(g_rchat) == 1, "streaming") do return
+	testing.expect_value(t, holders_left(&f), 1)
+	g_remote_cfg.ssh_path = "/usr/bin/false"
+	if pid := g_rchat[0].cn.ssh_pid; pid > 1 do posix.kill(-pid, .SIGKILL)
+	_ = chat_run(&d, 2500)
+	testing.expectf(t, strings.contains(th.last_error, "can't be reached"), "%q", th.last_error)
+	daemon_stop_thread(&d, "t-remote")
+	testing.expect(t, chat_run(&d, 2000), "over at once")
+	testing.expectf(t, !th.running && len(th.last_error) == 0, "nothing left of the note (%q)", th.last_error)
+	remote_kills_tick(d.state_path)
+	testing.expect_value(t, len(g_rkills), 1)
+
+	remote_chat_shutdown() // the daemon is gone
+	remote_kills_destroy()
+	g_remote_cfg.ssh_path = ssh
+	remote_kills_boot(d.state_path)
+	testing.expect_value(t, len(g_rkills), 1)
+	for _ in 0 ..< 1000 {
+		remote_chat_gc(d.jobs[:])
+		remote_kills_tick(d.state_path)
+		if len(g_rkills) == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, len(g_rkills), 0)
+	testing.expect_value(t, holders_left(&f), 0)
+}
+
+@(private = "file")
+FAKE_CLAUDE_FOREVER :: `#!/bin/sh
+IFS= read -r first
+echo '{"type":"system","subtype":"init","session_id":"sess-x"}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"w60 "}}}'
+sleep 120
+`

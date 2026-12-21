@@ -25,6 +25,8 @@ import "core:testing"
 
 VOICE_SPOKEN_MARKER :: "Spoken:"
 VOICE_WAVEFORM_BARS :: 12
+VOICE_BAR_TAU :: f32(1.0 / 18.0) // a bar follows the level
+VOICE_BAR_FALL_TAU :: f32(0.033) // and falls when it stops
 VOICE_DEFAULT_RATE  :: f32(1.0)
 VOICE_MIN_RATE      :: f32(0.5)
 VOICE_MAX_RATE      :: f32(2.0)
@@ -49,9 +51,9 @@ Voice_STT_Phase :: enum {
 }
 
 // Global read-aloud policy (Settings > Notifications > Read replies aloud):
-//   Per_Chat  — default: off on every chat until toggled on in the chat header or ⌘K.
-//   All_Chats — on globally for every chat; the header speaker can mute individual chats.
-//   Off       — off everywhere; hides the chat header speaker toggle.
+//   Per_Chat  — default: off on every chat until toggled on in the workspace popover or ⌘K.
+//   All_Chats — on globally for every chat; the popover switch can mute individual chats.
+//   Off       — off everywhere; hides the popover switch.
 Voice_Speak_Mode :: enum u8 {
 	Per_Chat  = 0,
 	All_Chats = 1,
@@ -1109,6 +1111,12 @@ voice_poll_thread_completion :: proc(
 		return false
 	}
 
+	if msg_count < e.last_msg_count { // messages taken out (a rewind, a removed ghost): nothing new to read
+		e.was_running = false
+		e.last_msg_count = msg_count
+		e.last_text_len = last_text_len
+		return false
+	}
 	finished_now := e.was_running && !running
 	new_reply := !last_from_user && last_text_len > 0 &&
 		(finished_now || msg_count > e.last_msg_count || last_text_len != e.last_text_len)
@@ -1283,18 +1291,22 @@ voice_apply_stt_frame :: proc(
 		v.stt_waveform_phase += dt * 9.0
 		// Symmetric center-weighted animated equalizer bars for the composer voice pill
 		center := f32(VOICE_WAVEFORM_BARS - 1) * 0.5
+		k := ease_k(dt, VOICE_BAR_TAU)
 		for i in 0 ..< VOICE_WAVEFORM_BARS {
 			dist := math.abs(f32(i) - center) / max(center, 1.0)
 			envelope := 1.0 - dist * 0.55
 			ripple := 0.5 + 0.5 * math.sin(v.stt_waveform_phase + f32(i) * 0.85)
 			target := clamp(0.10 + clamped * envelope * (0.55 + 0.45 * ripple), 0.08, 1.0)
-			v.stt_waveform_bars[i] += (target - v.stt_waveform_bars[i]) * clamp(dt * 18.0, 0.15, 1.0)
+			v.stt_waveform_bars[i] += (target - v.stt_waveform_bars[i]) * k
 		}
-	} else if v.stt_phase == .Listening {
-		v.stt_phase = .Idle
-		v.stt_audio_level = 0
-		for i in 0 ..< VOICE_WAVEFORM_BARS {
-			v.stt_waveform_bars[i] *= 0.6
+	} else {
+		if v.stt_phase == .Listening {
+			v.stt_phase = .Idle
+			v.stt_audio_level = 0
+		}
+		if v.stt_phase == .Idle { // the bars fall once nobody is speaking
+			k := ease_k(dt, VOICE_BAR_FALL_TAU)
+			for &b in v.stt_waveform_bars do b -= b * k
 		}
 	}
 
@@ -1640,6 +1652,8 @@ test_voice_speak_mode_and_per_chat_overrides :: proc(t: ^testing.T) {
 	testing.expect(t, !voice_poll_thread_completion(&v, "t-1", true, 3, true, 12), "running turn does not speak yet")
 	testing.expect(t, voice_poll_thread_completion(&v, "t-1", false, 4, false, 55), "freshly finished turn in enabled chat speaks")
 	testing.expect(t, !voice_poll_thread_completion(&v, "t-1", false, 4, false, 55), "same reply does not repeat")
+	testing.expect(t, !voice_poll_thread_completion(&v, "t-1", false, 5, true, 9), "a follow-up shown as sent")
+	testing.expect(t, !voice_poll_thread_completion(&v, "t-1", false, 4, false, 55), "it is taken out: the reply before it is not read again")
 
 	// Disabled chat t-2 finishes a turn -> stays silent.
 	testing.expect(t, !voice_poll_thread_completion(&v, "t-2", false, 1, true, 10), "t-2 baseline")

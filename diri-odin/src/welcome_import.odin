@@ -18,11 +18,13 @@ import "core:time"
 //               (discovery.odin), as sidebar projects
 //   herdr       ~/.config/herdr session.json + sessions/*/session.json panes (format: herdr's
 //               persist snapshot v3, or older tabless workspaces), after diri/…/herdr_import.rs
+//   Rex         local Rex server sessions/windows/blocks via read-only `rex` CLI (welcome_rex.odin)
 
 Wl_Source :: enum u8 {
 	Diri1,
 	History,
 	Herdr,
+	Rex,
 }
 
 Wl_Herdr_Pane :: struct {
@@ -44,6 +46,8 @@ Wl_Plan :: struct {
 	herdr_dir:    string,
 	herdr:        [dynamic]Wl_Herdr_Pane,
 	herdr_spaces: int,
+	rex:          [dynamic]Wl_Rex_Pane,
+	rex_sessions: int,
 }
 
 wl_plan_found :: proc(p: ^Wl_Plan, s: Wl_Source) -> bool {
@@ -51,6 +55,7 @@ wl_plan_found :: proc(p: ^Wl_Plan, s: Wl_Source) -> bool {
 	case .Diri1:   return len(p.diri1.sessions) > 0 || len(p.diri1.projects) > 0 || len(p.diri1_hosts) > 0 || len(p.diri1_notes) > 0
 	case .History: return p.history != nil && p.history.project_count > 0
 	case .Herdr:   return len(p.herdr) > 0
+	case .Rex:     return len(p.rex) > 0
 	}
 	return false
 }
@@ -73,6 +78,12 @@ wl_plan_destroy :: proc(p: ^Wl_Plan) {
 		delete(h.workspace); delete(h.cwd); delete(h.label); delete(h.agent); delete(h.resume_id)
 	}
 	delete(p.herdr)
+	for &r in p.rex {
+		delete(r.server_id); delete(r.block_id); delete(r.session_id)
+		delete(r.session_label); delete(r.window_label); delete(r.block_label)
+		delete(r.cwd); delete(r.project_path); delete(r.agent); delete(r.resume_id)
+	}
+	delete(p.rex)
 	p^ = {}
 }
 
@@ -85,6 +96,7 @@ wl_plan_scan :: proc(home: string) -> Wl_Plan {
 		wl_scan_diri1(&p, h)
 		wl_scan_history(&p, h)
 		wl_scan_herdr(&p, h)
+		wl_scan_rex(&p, h)
 	}
 	p.scanned = true
 	return p
@@ -271,9 +283,12 @@ wl_scan_herdr :: proc(p: ^Wl_Plan, home: string) {
 Wl_Import :: struct {
 	running:          bool,
 	waiting_for_scan: bool, // Done came before the scan finished, or before the first state sync
-	done_at:          f32,
+	done_at:          f64,
 	added:            int, // sessions, projects, hosts and notes added
 	shown:            f32, // seconds the line has been up after finishing
+	// What each source added this run, so the first line can take it back (welcome_arrive.odin).
+	rows:             [Wl_Source][dynamic]string, // row ids
+	groups:           [Wl_Source][dynamic]string, // project paths it created
 }
 
 wl_import: Wl_Import
@@ -288,10 +303,14 @@ wl_diri1_import_off :: proc() -> bool {
 	return os.exists(wl_diri1_off_path())
 }
 
-// herdr sessions, like Diri 1.0's, are read from their source at every launch rather than
-// copied: this file says the person asked for them.
+// herdr and Rex sessions, like Diri 1.0's, are read from their source at every launch rather than
+// copied: these files say the person asked for them.
 wl_herdr_on_path :: proc() -> string {
 	return fmt.tprintf("%s/herdr_import_on", diri_data_dir(context.temp_allocator))
+}
+
+wl_rex_on_path :: proc() -> string {
+	return fmt.tprintf("%s/rex_import_on", diri_data_dir(context.temp_allocator))
 }
 
 wl_marker_set :: proc(path: string, on: bool) {
@@ -323,6 +342,43 @@ welcome_tick :: proc(app: ^App_State) {
 }
 
 @(private = "file")
+Wl_Snap :: struct {
+	ids:    map[string]bool,
+	groups: int,
+}
+
+@(private = "file")
+wl_snap :: proc(app: ^App_State) -> (s: Wl_Snap) {
+	s.ids = make(map[string]bool, app.agent_count + 1, context.temp_allocator)
+	for i in 0 ..< app.agent_count do s.ids[strings.clone(agent_id(&app.agents[i]), context.temp_allocator)] = true
+	s.groups = app.group_count
+	return
+}
+
+// Notes what `src` added since `before`.
+@(private = "file")
+wl_snap_note :: proc(app: ^App_State, src: Wl_Source, before: ^Wl_Snap) {
+	for i in 0 ..< app.agent_count {
+		id := agent_id(&app.agents[i])
+		if !(id in before.ids) do append(&wl_import.rows[src], strings.clone(id))
+	}
+	for g in before.groups ..< app.group_count {
+		append(&wl_import.groups[src], strings.clone(wl_group_path(app, g)))
+	}
+}
+
+wl_import_forget :: proc() {
+	for s in Wl_Source {
+		for x in wl_import.rows[s] do delete(x)
+		for x in wl_import.groups[s] do delete(x)
+		delete(wl_import.rows[s])
+		delete(wl_import.groups[s])
+		wl_import.rows[s] = nil
+		wl_import.groups[s] = nil
+	}
+}
+
+@(private = "file")
 wl_import_run :: proc(app: ^App_State) {
 	wl_import.waiting_for_scan = false
 	wl_import.running = true
@@ -332,6 +388,7 @@ wl_import_run :: proc(app: ^App_State) {
 	on := wl.choices.import_on
 	prev_group := app.new_chat_group
 
+	snap := wl_snap(app)
 	if wl_plan_found(p, .Diri1) {
 		wl_marker_set(wl_diri1_off_path(), !on[.Diri1])
 		if on[.Diri1] {
@@ -360,6 +417,8 @@ wl_import_run :: proc(app: ^App_State) {
 		}
 	}
 
+	wl_snap_note(app, .Diri1, &snap)
+	snap = wl_snap(app)
 	if on[.History] && p.history != nil {
 		for i in 0 ..< p.history.project_count {
 			dp := &p.history.projects[i]
@@ -370,6 +429,8 @@ wl_import_run :: proc(app: ^App_State) {
 		if g_search.ready do search_start_transcript_scan(app.elapsed_sec)
 	}
 
+	wl_snap_note(app, .History, &snap)
+	snap = wl_snap(app)
 	if len(p.herdr) > 0 do wl_marker_set(wl_herdr_on_path(), on[.Herdr])
 	if on[.Herdr] && len(p.herdr) > 0 {
 		scan := wl_herdr_as_scan(p)
@@ -377,19 +438,106 @@ wl_import_run :: proc(app: ^App_State) {
 		diri1_scan_destroy(&scan)
 	}
 
+	wl_snap_note(app, .Herdr, &snap)
+	snap = wl_snap(app)
+	if len(p.rex) > 0 do wl_marker_set(wl_rex_on_path(), on[.Rex])
+	if on[.Rex] && len(p.rex) > 0 {
+		scan := wl_rex_as_scan(p)
+		wl_import.added += apply_diri1_migration_scan(app, &scan)
+		diri1_scan_destroy(&scan)
+	}
+
+	wl_snap_note(app, .Rex, &snap)
+
 	app.new_chat_group = prev_group
-	if app.client.connected do persist_onboarding_to_daemon(app) // projects and prefs, merged by path
+	if daemon_client_connected(&app.client) do persist_onboarding_to_daemon(app) // projects and prefs, merged by path
 	wl_import.running = false
 }
 
-// At launch, after the first frame: herdr sessions again, if they were asked for.
+// The first line's source words (welcome_arrive.odin). Off: the rows that source brought leave the
+// sidebar (their entries count as closed, so a later launch does not bring them back), the projects
+// it made go once empty, and its "bring this over" marker is cleared. On: the same rows come back.
+wl_import_source_set :: proc(app: ^App_State, src: Wl_Source, on: bool) {
+	switch src {
+	case .Diri1: wl_marker_set(wl_diri1_off_path(), !on)
+	case .Herdr: wl_marker_set(wl_herdr_on_path(), on)
+	case .Rex:   wl_marker_set(wl_rex_on_path(), on)
+	case .History:
+	}
+	d := &app.d1_rows
+	if !on {
+		for id in wl_import.rows[src] {
+			i := find_agent_idx_by_id(app, id)
+			if i < 0 do continue
+			thread_draft_closed(app, td_key_agent(app, i), false) // thread_drafts.odin
+			term_row_end(app, &app.agents[i])
+			agent_row_remove(app, i)
+			if h, ok := d1_hash_of_row(id); ok {
+				if ri, ok2 := d.index[h]; ok2 {
+					d.rows[ri].closed = true
+					d.dirty = true
+				}
+			}
+		}
+		for path in wl_import.groups[src] {
+			g := wl_group_by_path(app, path)
+			if g < 0 do continue
+			empty := true
+			for k in 0 ..< app.agent_count do if app.agents[k].group == g {
+				empty = false
+				break
+			}
+			if empty do remove_project_group(app, g)
+		}
+	} else {
+		for id in wl_import.rows[src] {
+			if h, ok := d1_hash_of_row(id); ok {
+				if ri, ok2 := d.index[h]; ok2 {
+					d.rows[ri].closed = false
+					d.rows[ri].shown = false
+					d.dirty = true
+				}
+			}
+		}
+		keep := app.new_chat_group
+		for path in wl_import.groups[src] {
+			if wl_group_by_path(app, path) < 0 do _ = add_or_select_project_folder(app, path)
+		}
+		app.new_chat_group = keep
+		_ = d1_rows_show(app)
+	}
+	d1_rows_save(d)
+	sbg_mark_dirty(app, true)
+	if daemon_client_connected(&app.client) do persist_onboarding_to_daemon(app)
+}
+
+@(private = "file")
+wl_group_path :: proc(app: ^App_State, g: int) -> string {
+	if g < 0 || g >= app.group_count || app.groups[g].path_len <= 0 do return ""
+	return strings.trim_right(string(app.groups[g].path_buf[:app.groups[g].path_len]), "/")
+}
+
+@(private = "file")
+wl_group_by_path :: proc(app: ^App_State, path: string) -> int {
+	for g in 0 ..< app.group_count do if wl_group_path(app, g) == path do return g
+	return -1
+}
+
+// At launch, after the first frame: herdr and Rex sessions again, if they were asked for.
 g_wl_herdr_bg: Wl_Plan
 g_wl_herdr_in_flight: bool
+g_wl_rex_bg: Wl_Plan
+g_wl_rex_in_flight: bool
 
 welcome_launch_imports :: proc() {
-	if !os.exists(wl_herdr_on_path()) do return
-	g_wl_herdr_in_flight = true
-	diri_os_dispatch_async_bg(wl_herdr_bg_work, wl_herdr_bg_done, nil)
+	if os.exists(wl_herdr_on_path()) {
+		g_wl_herdr_in_flight = true
+		diri_os_dispatch_async_bg(wl_herdr_bg_work, wl_herdr_bg_done, nil)
+	}
+	if os.exists(wl_rex_on_path()) {
+		g_wl_rex_in_flight = true
+		diri_os_dispatch_async_bg(wl_rex_bg_work, wl_rex_bg_done, nil)
+	}
 }
 
 @(private = "file")
@@ -409,7 +557,30 @@ wl_herdr_bg_done :: proc "c" (_: rawptr) {
 	diri1_scan_destroy(&scan)
 	wl_plan_destroy(&g_wl_herdr_bg)
 	g_wl_herdr_in_flight = false
-	term_old_d1_done(&g_app) // term_family_app.odin
+	ui_imported_done(&g_app) // diri1_earlier.odin
+	diri_os_request_render()
+}
+
+@(private = "file")
+wl_rex_bg_work :: proc "c" (_: rawptr) {
+	context = runtime.default_context()
+	defer free_all(context.temp_allocator)
+	home := strings.trim_right(os.get_env("HOME", context.temp_allocator), "/")
+	if len(home) > 0 do wl_scan_rex(&g_wl_rex_bg, home)
+}
+
+@(private = "file")
+wl_rex_bg_done :: proc "c" (_: rawptr) {
+	context = runtime.default_context()
+	defer free_all(context.temp_allocator)
+	if len(g_wl_rex_bg.rex) > 0 {
+		scan := wl_rex_as_scan(&g_wl_rex_bg)
+		_ = apply_diri1_migration_scan(&g_app, &scan)
+		diri1_scan_destroy(&scan)
+	}
+	wl_plan_destroy(&g_wl_rex_bg)
+	g_wl_rex_in_flight = false
+	ui_imported_done(&g_app) // diri1_earlier.odin
 	diri_os_request_render()
 }
 

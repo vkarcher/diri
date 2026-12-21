@@ -17,6 +17,7 @@ foreign quad_ring_test_lib {
 	diri_os_headless_quad_release    :: proc(slot: i32) ---
 	diri_os_headless_atlas_reset     :: proc() ---
 	diri_os_headless_submit_async    :: proc(slot, quad_count: i32, logical_w, logical_h: f32, bg: ^f32) -> rawptr ---
+	diri_os_headless_async_done      :: proc(handle: rawptr) -> bool ---
 	diri_os_headless_async_finish    :: proc(handle: rawptr, out_bgra: [^]u8, out_cap_bytes: i32, out_w, out_h: ^i32, png_path: cstring) -> bool ---
 }
 
@@ -44,7 +45,7 @@ qr_fill_fullscreen_flash :: proc(quads: [^]Quad, qcap: i32) -> i32 {
 qr_canvas_reset :: proc() {
 	canvas_close()
 	canvas_spots_clear()
-	g_canvas.has_saved = false
+	g_canvas.saved = nil
 }
 
 @(private = "file")
@@ -122,7 +123,7 @@ test_metal_quad_ring_overlapping_canvas_frames :: proc(t: ^testing.T) {
 		th := Store_Thread{
 			id = strings.clone("qr-active"), title = strings.clone("ledger-audit"),
 			cwd = fmt.aprintf("%s/api-service", home),
-			model_id = strings.clone("claude-opus-5-5"), last_provider = strings.clone("claude"),
+			model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude,
 			updated_at = now_s - 240, live_from = -1, steer_ok = true,
 		}
 		append(&th.messages, Store_Message{from_user = true, model_id = strings.clone("claude-opus-5-5"), text = strings.clone("Summarize the invoice rounding checks.")})
@@ -133,7 +134,7 @@ test_metal_quad_ring_overlapping_canvas_frames :: proc(t: ^testing.T) {
 		th := Store_Thread{
 			id = strings.clone("qr-working"), title = strings.clone("Index Rebuild"),
 			cwd = fmt.aprintf("%s/api-service", home),
-			model_id = strings.clone("claude-opus-5-5"), last_provider = strings.clone("claude"),
+			model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude,
 			updated_at = now_s - 120, live_from = -1, running = true, steer_ok = true,
 		}
 		append(&th.messages, Store_Message{from_user = true, model_id = strings.clone("claude-opus-5-5"), text = strings.clone("Run the migration verification suite.")})
@@ -144,7 +145,7 @@ test_metal_quad_ring_overlapping_canvas_frames :: proc(t: ^testing.T) {
 		th := Store_Thread{
 			id = strings.clone("qr-other"), title = strings.clone("release-notes"),
 			cwd = fmt.aprintf("%s/web-app", home),
-			model_id = strings.clone("claude-opus-5-5"), last_provider = strings.clone("claude"),
+			model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude,
 			updated_at = now_s - 10800, live_from = -1, steer_ok = true,
 		}
 		append(&th.messages, Store_Message{model_id = strings.clone("claude-opus-5-5"), text = strings.clone("Drafted changelog entries for the upcoming release.")})
@@ -163,7 +164,7 @@ test_metal_quad_ring_overlapping_canvas_frames :: proc(t: ^testing.T) {
 		ime: [4]f32
 		dark: bool
 		diri_os_headless_frame_tick()
-		g_caret.reset_at = caret_clock_now(&g_caret) - CARET_BLINK_STOP_SEC - 1
+		g_caret.reset_at = diri_os_media_time() - CARET_BLINK_STOP_SEC - 1
 		_ = app_frame(nil, 0, QUAD_RING_W, QUAD_RING_H, 0, slot_quads, qcap, &qc, &bg, &dark, &ime)
 		return qc, bg
 	}
@@ -183,7 +184,7 @@ test_metal_quad_ring_overlapping_canvas_frames :: proc(t: ^testing.T) {
 		lt := canvas_tile_of(g_app.active_agent)
 		testing.expect(t, lt >= 0, "live tile exists")
 		tr := g_canvas.tiles[lt].r
-		g_canvas.anim = false
+		g_canvas.mode = nil
 		g_canvas.cam = canvas_cam_centered(tr.x + tr.w * 0.5, tr.y + tr.h * 0.5, 0.65, g_canvas.fr.vp)
 		// Prime glyph atlas & miniature cache once so every subsequent frame is deterministic.
 		s = diri_os_headless_quad_acquire(&q, &qcap)
@@ -229,7 +230,8 @@ test_metal_quad_ring_overlapping_canvas_frames :: proc(t: ^testing.T) {
 		q2: [^]Quad
 		qcap2: i32
 		s2 := diri_os_headless_quad_acquire(&q2, &qcap2)
-		testing.expectf(t, s2 >= 0 && s2 != s, "overlapping frame must get a different buffer slot (got %d == %d)", s2, s)
+		// The same slot is right once the GPU is done with frame k, which a fast one sometimes is.
+		testing.expectf(t, s2 >= 0 && (s2 != s || diri_os_headless_async_done(handles[k])), "overlapping frame must get a different buffer slot (got %d == %d)", s2, s)
 		_ = qr_fill_fullscreen_flash(q2, qcap2)
 		diri_os_headless_quad_release(s2)
 	}

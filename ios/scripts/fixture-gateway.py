@@ -19,9 +19,20 @@ purpose, for the app's reliability tests:
     /fixture/slow  {"path": "/api/project/icon", "seconds": 3, "times": 1}
                    the next requests to a path answer late
     /fixture/drop-streams     every open event stream ends, as in a restart
+    /fixture/tall-ask {"id": "s_palette", "of": "many"}
+                   the agent asks with more text than a phone can show: "many"
+                   options on two questions, or "one" that is very long
     /fixture/quiet {"id": "s_receipts", "title": "…"}
                    a session changes and no event says so (a lost event)
     /fixture/many  {"count": 400}   that many more sessions
+    /fixture/ask   {"id": "s_palette", "ask": {...}}   the agent asks again; no
+                   "ask" asks three questions, "ask": null withdraws it
+    GET /fixture/answers      what the app sent to /answer, oldest first
+    /fixture/code             a chat whose code blocks have long lines
+    /fixture/tables {"stream": false}  a chat whose tables hold lists and
+                   line breaks as inline HTML; streamed if asked
+    /fixture/stream {"sid": "s_long", "text": "…"}
+                   a reply arrives a few words at a time
     GET /fixture/log          how many requests each path answered with 200
 
 `--also-port N` serves a second Mac ("Laptop") on port N, with sessions of its
@@ -339,6 +350,16 @@ def build_state(settled=0, laptop=False):
             "notes": {"s_note": {"markdown": NOTE, "version": "v1"}}, "takesNotes": True}
 
 
+THREE_QUESTIONS = {"id": "ask_3", "questions": [
+    {"header": "Photos", "question": "Which photos should dim in dark mode?", "multiSelect": False, "options": [
+        {"label": "All of them", "description": "Same 85% brightness everywhere"},
+        {"label": "Only bright ones", "description": "Measure each photo when it is uploaded"}]},
+    {"header": "Code", "question": "Which code blocks get the dark theme?", "multiSelect": True, "options": [
+        {"label": "Inline code"}, {"label": "Code blocks"}, {"label": "Diffs"}]},
+    {"header": "Switch", "question": "When should the reading view switch?", "multiSelect": False, "options": [
+        {"label": "With the system"}, {"label": "At sunset"}]}]}
+
+
 def laptop_state():
     """The second Mac: few sessions, one project with the first Mac's name and id."""
     t = now()
@@ -356,6 +377,22 @@ def laptop_state():
             "notes": {}, "takesNotes": True}
 
 
+def tall_ask(of):
+    """Options whose text is taller than a phone, as agents write them."""
+    why = ("The header loads the menu code on the first hover, focus or tap. Pages stay around 11 KB until someone opens "
+           "a menu, and the first tap is kept, so no menu opens empty.")
+    if of == "one":
+        return {"id": "ask_one", "questions": [{"header": "Header", "question": "How should the header load its menus?",
+                "multiSelect": False, "options": [{"label": "Load on first use", "description": " ".join([why] * 12) + " That is all."}]}]}
+    names = ["Load on first use", "Load everywhere", "Load after the page", "Load on fast connections", "Only on product pages",
+             "Only for signed-in people", "Keep the old scripts", "Decide later"]
+    return {"id": "ask_many", "questions": [
+        {"header": "Header", "question": "How should the header load its menus on every page type, from the home page to checkout?",
+         "multiSelect": False, "options": [{"label": name, "description": why} for name in names]},
+        {"header": "Pages", "question": "Which pages should change first?", "multiSelect": True,
+         "options": [{"label": f"Group {i + 1}", "description": why} for i in range(8)]}]}
+
+
 def icon_png(side=64):
     """A shopfront: an orange square with a striped awning."""
     def pixel(x, y):
@@ -364,11 +401,42 @@ def icon_png(side=64):
         if 30 <= y < 52 and 14 <= x < 50 and not (36 <= x < 45 and y >= 36):
             return (255, 255, 255)
         return (226, 98, 38)
+    return png(side, pixel)
+
+
+def png(side, pixel):
     rows = b"".join(b"\0" + bytes(c for x in range(side) for c in pixel(x, y)) for y in range(side))
     chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
+
+def shot_png(n, side=160):
+    """A made-up screenshot: a window with a coloured bar and lines of text. The colour goes by `n`."""
+    bar = [(64, 120, 242), (236, 112, 60), (44, 160, 104), (150, 96, 220)][n % 4]
+    def pixel(x, y):
+        if y < 36:
+            return bar
+        return (196, 200, 208) if (y - 52) % 24 < 8 and 16 <= x < 144 - (y * 7) % 60 and y >= 52 else (250, 250, 252)
+    return png(side, pixel)
+
+
+TABLES_REPLY = """Both webhooks are wired up now. Where each rule lives:
+
+| Area | Rules |
+|---|---|
+| Sync | <ul><li>A change fires no `records/update` event, so the nightly sweep stays.</li><li>One change can fire several webhooks; keep the **first**.</li></ul> |
+| Retries | <ol start="2"><li>Wait 30 seconds.</li><li>Check the outbox<ul><li>sent: stop</li><li>missing: send again</li></ul></li></ol> |
+| Owner | Payments team<br>Backup: Platform |
+
+Per provider:
+
+| Provider | Events | Signing | Retries | Owner |
+|---|---|---|---|---|
+| Stripe | <ul><li>`charge.refunded`</li><li>`invoice.paid`</li></ul> | HMAC, rotated monthly | 3 tries over an hour | Payments team |
+| Shopify | `orders/create` | HMAC per shop | none, polled nightly | Platform<br>on call: Lee |
+
+Nothing else changed."""
 
 LONG_REPLY = """Here is where the time goes. The list asks for every row, sorts them, and only then keeps the first page, so the
 cost grows with the history rather than with the screen. I moved the cut before the sort.
@@ -381,6 +449,51 @@ let page = rows.prefix(40).sorted(by: \\.date)
 ```
 
 That brings the first page from 410 ms to 6 ms on the sample library."""
+
+CODE_DRAFT = """```text
+Subject: Receipts are fixed
+
+Hi Sam, a few of your customers got the same receipt twice last week. That is fixed now: a slow reply from the mail provider no longer sends a second copy.
+
+Nobody was charged twice. If you like, we can write to the 212 people who got two copies.
+```"""
+
+CODE_REPLY = f"""Here is the email, and the change behind it.
+
+{CODE_DRAFT}
+
+The change itself:
+
+```ts
+await mail.send(receipt, {{ idempotencyKey: `receipt-${{order.id}}`, timeout: 10_000, retryOn: ["refused", "unavailable"] }})
+```
+
+The same check runs in both places:
+
+```sh
+pnpm test billing --filter receipts --reporter verbose --bail --run-in-band
+```
+
+```sh
+pnpm test billing --filter receipts --reporter verbose --bail --run-in-band
+```
+
+A few lines that are hard to wrap:
+
+```text
+tab:\tcafé, naïve, résumé, déjà vu, über, Ærøskøbing
+全角の文字も折り返します。全角の文字も折り返します。全角の文字も折り返します。
+
+supercalifragilisticexpialidocious_and_then_some_more_words_without_any_space_at_all_to_break_on
+{" ".join(f"word{i}" for i in range(500))}
+```
+
+Blocks whose lines fit do not wrap:
+
+```sh
+pnpm install
+pnpm test
+```"""
 
 BUSY = "This conversation is running in another app on your Mac. Close it there first."
 NO_FILES = "Diri on your Mac is missing its files for build-box. Install Diri again to fix it."
@@ -463,6 +576,73 @@ class Fixture:
                 "surface": "chat", "model": {"id": "claude-opus-5-5", "label": "Opus 5.5"}, "paged": paged})
             self.state["messages"][sid] = long_chat()
             self.row(sid)
+
+    def add_pictures(self):
+        """A chat whose messages carry pictures, most of them with no words."""
+        if self.session("s_pictures"):
+            return
+        t, sid = now(), "s_pictures"
+        self.state["sessions"].insert(0, {
+            "id": sid, "kind": {"claudeCode": {}}, "cwd": "/Users/sam/code/storefront", "projectID": "p_store",
+            "title": "Tidy the settings page", "status": {"idle": {}}, "createdAt": t - 90 * MINUTE, "updatedAt": t,
+            "lastSeenAt": t, "pinned": False, "surface": "chat", "model": {"id": "claude-opus-5-5", "label": "Opus 5.5"}})
+        log = self.state["messages"][sid] = []
+
+        def says(text, *names, state="done"):
+            mid = f"m_{len(log) + 1}"
+            # Only pictures of a sent message have an address, as on a real Mac.
+            files = [{"name": name, **({"url": f"/api/session/{sid}/attachment/{mid}/{i}"}
+                                       if state == "done" and name.endswith(".png") else {})} for i, name in enumerate(names)]
+            log.append({"id": mid, "role": "user", "text": text, "startedAt": t - 60 * MINUTE, "state": state,
+                        **({"attachments": files} if files else {})})
+
+        def answers(text):
+            log.append({"id": f"m_{len(log) + 1}", "role": "agent", "model": "Opus 5.5", "text": text, "steps": [],
+                        "startedAt": t - 60 * MINUTE, "workedSeconds": 40, "state": "done"})
+
+        says("[Image 1]", "menu.png")
+        answers("The menu is cut off at the top. I moved it down by its own height.")
+        says("[Image 1] [Image 2]\n[Image 3]", "menu.png", "footer.png", "wide.png")
+        answers("All three line up now.")
+        says("Make [Image 1] look like [Image 2]", "menu.png", "footer.png")
+        says("", "from-phone.png")
+        says("[Image 1]", "gone.png")
+        answers("I can't open that last one.")
+        says("[Image 1]", "menu.png", state="queued")
+        self.row(sid)
+
+    def add_code(self):
+        if self.session("s_code"):
+            return
+        t = now()
+        self.state["sessions"].insert(0, {
+            "id": "s_code", "kind": {"claudeCode": {}}, "cwd": "/Users/sam/code/storefront", "projectID": "p_store",
+            "title": "Write to customers about receipts", "status": {"idle": {}}, "createdAt": t - 30 * MINUTE, "updatedAt": t,
+            "lastSeenAt": t, "pinned": False, "surface": "chat", "model": {"id": "claude-opus-5-5", "label": "Opus 5.5"}})
+        self.state["messages"]["s_code"] = [
+            {"id": "m_1", "role": "user", "text": "Draft an email to customers about the double receipts.",
+             "startedAt": t - 6 * MINUTE, "state": "done"},
+            {"id": "m_2", "role": "agent", "model": "Opus 5.5", "text": CODE_REPLY, "startedAt": t - 6 * MINUTE,
+             "workedSeconds": 48, "state": "done", "steps": []},
+            {"id": "m_3", "role": "user", "text": "Send me the draft again.", "startedAt": t - 2 * MINUTE, "state": "done"},
+            {"id": "m_4", "role": "agent", "model": "Opus 5.5", "text": CODE_DRAFT, "startedAt": t - 2 * MINUTE,
+             "workedSeconds": 3, "state": "done", "steps": []},
+        ]
+        self.row("s_code")
+
+    def add_tables(self):
+        if self.session("s_tables"):
+            return
+        t = now()
+        self.state["sessions"].insert(0, {
+            "id": "s_tables", "kind": {"claudeCode": {}}, "cwd": "/Users/sam/code/storefront", "projectID": "p_store",
+            "title": "Webhook rules", "status": {"idle": {}}, "createdAt": t - 30 * MINUTE, "updatedAt": t, "lastSeenAt": t,
+            "pinned": False, "surface": "chat", "model": {"id": "claude-opus-5-5", "label": "Opus 5.5"}})
+        self.state["messages"]["s_tables"] = [
+            {"id": "m_1", "role": "user", "text": "Where do the webhook rules live?", "startedAt": t - 30 * MINUTE, "state": "done"},
+            {"id": "m_2", "role": "agent", "model": "Opus 5.5", "text": TABLES_REPLY, "startedAt": t - 29 * MINUTE,
+             "workedSeconds": 50, "state": "done", "steps": []}]
+        self.row("s_tables")
 
     def agent_turn(self, sid, text, pause=0.25, chunk=4, wait=2):
         """A short made-up turn, so sending something looks alive."""
@@ -657,6 +837,12 @@ class Handler(BaseHTTPRequestHandler):
                     f.rules.setdefault(body["path"], []).extend([("slow", float(body.get("seconds", 3)))] * int(body.get("times", 1)))
             elif parts[1] == "drop-streams":
                 f.streams += 1
+            elif parts[1] == "tall-ask":
+                with f.lock:
+                    ask = tall_ask(body.get("of", "many"))
+                    f.session(body["id"]).update(ask=ask, status={"needsInput": {"_0": "question"}}, updatedAt=now(),
+                                                 needsInput={"kind": "question", "summary": ask["questions"][0]["question"]})
+                    f.changed(body["id"])
             elif parts[1] == "quiet":
                 with f.lock:
                     f.session(body["id"])["title"] = body["title"]
@@ -670,11 +856,36 @@ class Handler(BaseHTTPRequestHandler):
                             "createdAt": t - 900 * MINUTE, "updatedAt": t - (600 + i) * MINUTE, "lastSeenAt": t,
                             "pinned": False, "surface": "chat"})
                 f.publish("sidebar", {})
+            elif parts[1] == "ask":
+                with f.lock:
+                    s = f.session(body["id"])
+                    ask = body.get("ask", THREE_QUESTIONS)
+                    if ask:
+                        s.update(ask=ask, status={"needsInput": {"_0": "question"}}, updatedAt=now(),
+                                 needsInput={"kind": "question", "summary": ask["questions"][0]["question"]})
+                    else:
+                        s.update(status={"idle": {}}, updatedAt=now())
+                        for key in ("ask", "needsInput"):
+                            s.pop(key, None)
+                    f.changed(body["id"])
+            elif parts[1] == "answers":
+                return self.reply(f.state.get("answers", []))
             elif parts[1] == "long":  # a long chat, whole or paged like a real Mac
                 with f.lock:
                     f.add_long()
+            elif parts[1] == "pictures":  # a chat with messages that are only pictures
+                with f.lock:
+                    f.add_pictures()
+            elif parts[1] == "code":  # a chat of code blocks with long lines
+                with f.lock:
+                    f.add_code()
+            elif parts[1] == "tables":  # lists and line breaks in table cells
+                with f.lock:
+                    f.add_tables()
+                if body.get("stream"):
+                    f.agent_turn("s_tables", TABLES_REPLY, pause=0.05, chunk=2, wait=0)
             elif parts[1] == "stream":  # a long reply arrives a few words at a time
-                f.agent_turn(body.get("sid", "s_long"), " ".join(LONG_REPLY for _ in range(int(body.get("repeat", 3)))),
+                f.agent_turn(body.get("sid", "s_long"), body.get("text") or " ".join(LONG_REPLY for _ in range(int(body.get("repeat", 3)))),
                              pause=float(body.get("pause", 0.05)), chunk=int(body.get("chunk", 3)), wait=0)
             elif parts[1] == "log":
                 return self.reply(f.served)
@@ -1041,6 +1252,9 @@ class Handler(BaseHTTPRequestHandler):
                     return {"ok": True, "once": True}
                 f.state["sent"].add(body.get("id"))
                 message = {"id": f"m_{len(log) + 1}", "role": "user", "text": body.get("text", ""), "startedAt": now(), "state": "done"}
+                if body.get("attachments"):
+                    message["attachments"] = [{"name": f"{name}.png", "url": f"/api/session/{sid}/attachment/{message['id']}/{i}"}
+                                              for i, name in enumerate(body["attachments"])]
                 log.append(message)
                 f.changed(sid, message)
                 f.agent_turn(sid, "Done. I made the change where you asked and ran the tests again; everything passes.")
@@ -1065,6 +1279,11 @@ class Handler(BaseHTTPRequestHandler):
                 end = next((i for i, m in enumerate(log) if m["id"] == query.get("before")), len(log))
                 start = max(0, end - int(query.get("limit", 40)))
                 return {"messages": copy.deepcopy(log[start:end]), "hasMore": start > 0, "seq": f.state["seq"], **extra}
+            case ("GET", ["attachment", mid, n]):
+                files = next((m.get("attachments") or [] for m in log if m["id"] == mid), [])
+                if int(n) >= len(files) or files[int(n)]["name"] == "gone.png":
+                    return {"error": "no such picture"}, 404
+                return lambda: self.picture(shot_png(int(n)))
             case ("GET", ["messages", "stream"]):
                 return lambda: self.sse([], sid=sid)
             case ("POST", ["plan"]):
@@ -1089,6 +1308,7 @@ class Handler(BaseHTTPRequestHandler):
                              if allowed else "All right, I won't touch staging. I'll test against a local copy instead.")
                 return {"ok": True}
             case ("POST", ["answer"]):
+                f.state.setdefault("answers", []).append(body)
                 if (s.get("ask") or {}).get("id") != body.get("id"):
                     return {"error": "already answered"}, 409
                 for a in body.get("answers", []):

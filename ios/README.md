@@ -205,6 +205,15 @@ asks which to keep. Notes open and save without a connection. Creating one on
 the Mac needs a Diri that lists `notes` in `/api/health`; until then it stays
 on the phone. Diri 1.0 makes its own empty notes, so there the Mac is needed.
 
+## What the phone stores
+
+Notes (one JSON file each) and the paired Macs (keychain) say which version of
+their shape they are in `schemaVersion`; `Model/Stored.swift` has the rules for
+changing one. Files from before versions are brought forward when they are
+first read. A payload this build cannot read is kept as it was, in
+`notes/unreadable/` or the `gateways.unreadable` keychain item, and the reason,
+never the contents, goes to the log (`dev.dirijor.ios`, `storage`).
+
 ## Pairing link
 
 Settings › Phone access on the Mac shows the pairing code and link.
@@ -285,7 +294,7 @@ DIRI_APPLE_TEAM_ID=YOURTEAMID DIRI_BUILD_NUMBER=2 \
 ```
 
 The scripts never upload, invite testers, or overwrite an existing archive.
-The committed app icon is generated from the code-native Diri terminal mark;
-run `xcrun swift scripts/render-app-icon.swift` only when updating that artwork.
+The app icon is the Mac app's, `../diri-odin/assets/diri.icon`; Xcode compiles it
+into every size and into the Dark, Clear and Tinted styles.
 A successful unsigned build is not proof of signing, TestFlight acceptance,
 camera permission behavior, or real cellular/Tailscale connectivity.

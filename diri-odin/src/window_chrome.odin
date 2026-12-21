@@ -174,9 +174,17 @@ chrome_draw :: proc(dl: ^Draw_List, th: ^Theme, width: f32) {
 	}
 }
 
-// Close/minimise/zoom sit at view x 16/36/56 and are 14 pt wide (position_traffic_lights).
-TRAFFIC_LIGHTS_FALLBACK_RIGHT :: f32(70.0)
-TRAFFIC_LIGHTS_GAP :: f32(8.0)
+// The first light is as far from the sheet's left edge as from its top: both follow the row's centre
+// (position_traffic_lights). Window points, unzoomed; the buttons are 14 wide, 20 apart, and draw a
+// 12 pt dot.
+traffic_lights_left :: proc() -> f32 { return clamp(26.0 * chrome_zoom(), 20.0, 38.0) - 7.0 }
+TRAFFIC_LIGHTS_W :: f32(54.0)
+// From the last light to the next thing drawn in the row. An icon button is 28 wide with a 12 pt
+// glyph, so its box starts 8 closer and the glyphs stay evenly spaced.
+TRAFFIC_LIGHTS_GAP :: f32(16.0)
+TRAFFIC_LIGHTS_BTN_GAP :: f32(8.0)
+// Off macOS the window's buttons carry their own padding.
+CAPTION_GAP :: f32(8.0)
 
 // The sidebar toggle lives in the window's corner row on the sidebar's side, beside the window's
 // buttons, and stays put whether the sidebar is open or closed: the button under the pointer does not
@@ -196,21 +204,26 @@ sidebar_toggle_x :: proc(side: Sidebar_Side, width: f32) -> f32 {
 traffic_lights_inset :: proc() -> f32 {
 	if !chrome_mac() {
 		lane := chrome_left_lane()
-		return lane > 0 ? lane + TRAFFIC_LIGHTS_GAP : 0
+		return lane > 0 ? lane + CAPTION_GAP : 0
 	}
+	right := traffic_lights_right()
+	return right > 0 ? right + TRAFFIC_LIGHTS_GAP : 0
+}
+
+// Right edge of the macOS lights in logical points; 0 in full screen, where there are none.
+traffic_lights_right :: proc() -> f32 {
 	right := diri_os_traffic_lights_right()
-	if right < 0 {
-		// Headless or not yet positioned: assume the standard placement.
-		right = TRAFFIC_LIGHTS_FALLBACK_RIGHT / chrome_zoom()
-	}
-	if right <= 0 do return 0
-	return right + TRAFFIC_LIGHTS_GAP
+	// Headless or not yet positioned: where position_traffic_lights will put them.
+	if right < 0 do right = (traffic_lights_left() + TRAFFIC_LIGHTS_W) / chrome_zoom()
+	return right
 }
 
 // Where a closed left sidebar's toggle must start, clear of the buttons on that side.
 chrome_left_clear :: proc() -> f32 {
-	if chrome_mac() do return max(86.0, 84.0 / chrome_zoom())
-	return traffic_lights_inset()
+	if !chrome_mac() do return traffic_lights_inset()
+	right := traffic_lights_right()
+	// Full screen: the glyph starts where a header's text would, 14 into the sheet.
+	return right > 0 ? right + TRAFFIC_LIGHTS_BTN_GAP : shell_inset() + 6.0
 }
 
 // Where the sheet's header must end: its own right edge, or the window's buttons over it.
@@ -277,6 +290,25 @@ test_header_clear_of_traffic_lights :: proc(t: ^testing.T) {
 	testing.expect_value(t, header_content_x(300.0), f32(300.0))
 }
 
+// The lights are inset from the sheet's corner by the same amount both ways, and a session's mark is
+// closer to its title than to the lights.
+@(test)
+test_traffic_lights_spacing :: proc(t: ^testing.T) {
+	sync.mutex_lock(&g_dterm_test_mu) // sets g_chrome and the zoom that other tests' frames read
+	defer sync.mutex_unlock(&g_dterm_test_mu)
+	when ODIN_OS != .Darwin do return
+	saved, zoom := g_chrome, g_app.ui_zoom
+	defer g_chrome, g_app.ui_zoom = saved, zoom
+	g_chrome = chrome_default(.Mac)
+	for z in ([4]f32{0.85, 1.0, 1.25, 1.4}) {
+		g_app.ui_zoom = z
+		cy := clamp(26.0 * z, 20.0, 38.0)
+		edge := SHELL_INSET_MAC * z
+		testing.expectf(t, abs((traffic_lights_left() + 1 - edge) - (cy - 6 - edge)) < 0.01, "zoom %v: the first light's left and top insets match", z)
+	}
+	testing.expect(t, TOOLBAR_MARK_W - 14 + bc_metrics(.Default).pad < TRAFFIC_LIGHTS_GAP, "the mark belongs to its title")
+}
+
 @(test)
 test_split_button_clears_sidebar_toggle :: proc(t: ^testing.T) {
 	for side in Sidebar_Side {
@@ -287,7 +319,7 @@ test_split_button_clears_sidebar_toggle :: proc(t: ^testing.T) {
 			toggle := Rect{sheet.x + lay.sheet_hdr_x, cy - 14, 28, 28}
 			// The toggle stays put whether the sidebar is open or not.
 			testing.expect_value(t, toggle.x, sidebar_toggle_x(side, 1200))
-			sb := toolbar_split_btn_rect(sheet, 1200, toggle, cy)
+			sb := toolbar_corner_rect(sheet, 1200, toggle, cy)
 			overlap := sb.x < toggle.x + toggle.w && toggle.x < sb.x + sb.w
 			testing.expectf(t, !overlap, "side %v open %v: split button %v overlaps toggle %v", side, open, sb, toggle)
 			testing.expectf(t, sb.x + sb.w <= sheet.x + sheet.w, "side %v open %v: split button %v inside the sheet %v", side, open, sb, sheet)
@@ -375,7 +407,7 @@ test_chrome_buttons_never_covered :: proc(t: ^testing.T) {
 					sheet := lay.sheet_r
 					cy := toolbar_row_center_y()
 					toggle := Rect{sheet.x + lay.sheet_hdr_x, cy - 14, 28, 28}
-					ws := toolbar_split_btn_rect(sheet, W, toggle, cy) // the toolbar's right end (toolbar.odin)
+					ws := toolbar_corner_rect(sheet, W, toggle, cy) // the toolbar's right end (toolbar.odin)
 					crumb := Rect{toolbar_text_x(sheet.x, toggle), cy - 9, 40, 18}
 					search := Rect{lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 30}
 					for b in btns[:n] {

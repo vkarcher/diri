@@ -13,7 +13,7 @@ test_app :: proc(n: int) -> ^App_State {
 	copy(app.groups[0].path_buf[:], "/repo")
 	app.agent_count = n
 	for i in 0 ..< n {
-		app.agents[i] = Agent_Thread{group = 0, id_len = 2, title_len = 2, term_slot = -1, browser_slot = -1, note_slot = -1}
+		app.agents[i] = Agent_Thread{group = 0, id_len = 2, title_len = 2}
 		app.agents[i].id_buf[0] = 't'
 		app.agents[i].id_buf[1] = u8('0' + i)
 		app.agents[i].title_buf[0] = 's'
@@ -65,7 +65,8 @@ test_split_tree_insert_remove_ratio :: proc(t: ^testing.T) {
 	testing.expect_value(t, vis.pane_rects[1].h, f32(400))
 	// Clamped so no pane collapses.
 	split_resize_divider(&sp, sheet, 1, 0, 2)
-	testing.expect(t, sp.nodes[split_tree_internal_node(&sp, 1)].ratio >= 0.26, "min height kept")
+	split_compute_pane_layout(&sp, &vis, sheet, 36, 96)
+	testing.expect(t, vis.pane_folded[1] && vis.pane_rects[1].h == SPLIT_FOLD_H, "pushed past its least height a pane keeps its title")
 
 	// Equal reset: the column side spans one slot along the row, so the row splits 50/50.
 	split_reset_weights(&sp)
@@ -93,6 +94,8 @@ test_split_tree_insert_remove_ratio :: proc(t: ^testing.T) {
 
 @(test)
 test_split_cmd_d_draft_panes :: proc(t: ^testing.T) {
+	test_app_wide_lock()
+	defer test_app_wide_unlock()
 	app := test_app(3)
 	defer free(app)
 
@@ -144,6 +147,8 @@ test_split_cmd_d_draft_panes :: proc(t: ^testing.T) {
 
 @(test)
 test_layout_encode_decode_round_trip :: proc(t: ^testing.T) {
+	test_app_wide_lock()
+	defer test_app_wide_unlock()
 	a := test_app(4)
 	defer free(a)
 	testing.expect(t, split_open_draft(a, .Row))   // [t0 | draft]
@@ -192,6 +197,8 @@ test_layout_encode_decode_round_trip :: proc(t: ^testing.T) {
 
 @(test)
 test_layout_restore_missing_sessions :: proc(t: ^testing.T) {
+	test_app_wide_lock()
+	defer test_app_wide_unlock()
 	app := test_app(3)
 	defer free(app)
 	doc := `{"version":1,"splits":[
@@ -221,12 +228,12 @@ test_layout_restore_missing_sessions :: proc(t: ^testing.T) {
 
 	// Split 2: a bad tree falls back to an equal row; the terminal comes back as a lazy record.
 	ti := -1
-	for i in 0 ..< app.agent_count do if app.agents[i].kind == .Terminal do ti = i
+	for i in 0 ..< app.agent_count do if row_kind(&app.agents[i]) == .Terminal do ti = i
 	testing.expect(t, ti >= 0, "terminal pane restored")
 	tsi, _ := find_split_for_agent(app, ti)
 	testing.expect(t, tsi >= 0 && tsi != si)
-	testing.expect_value(t, app.agents[ti].term_slot, -1)
-	testing.expect_value(t, string(app.agents[ti].term_cwd_buf[:app.agents[ti].term_cwd_len]), "/repo")
+	testing.expect(t, row_terminal(&app.agents[ti]).slot == nil)
+	testing.expect_value(t, row_cwd(&app.agents[ti]), "/repo")
 	testing.expect_value(t, app.agents[ti].group, 0)
 	testing.expect_value(t, app.splits[tsi].nodes[0].dir, Split_Dir.Row)
 
@@ -267,7 +274,7 @@ test_split_put_every_side :: proc(t: ^testing.T) {
 	// Along the whole split.
 	testing.expect(t, split_put(app, 3, 0, .Above, whole = true))
 	split_tree_rects(sp, Rect{0, 0, 800, 600}, &rects)
-	testing.expect_value(t, at(app, sp, &rects, 3), Rect{0, 0, 800, 200})
+	testing.expect_value(t, at(app, sp, &rects, 3), Rect{0, 0, 800, 300})
 
 	// Moving a pane inside its split keeps the count.
 	testing.expect(t, split_put(app, 3, 1, .Right))

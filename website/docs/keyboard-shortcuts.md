@@ -36,6 +36,8 @@ In a search list, <kbd>↑</kbd> <kbd>↓</kbd> move, <kbd>Return</kbd> opens an
 | --- | --- |
 | <kbd>⌘</kbd><kbd>D</kbd> | Split right |
 | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd> | Split below |
+| <kbd>⌥</kbd><kbd>⇧</kbd><kbd>⌘</kbd> and an arrow key | Move the part of a split that way |
+| <kbd>⇧</kbd><kbd>⌘</kbd><kbd>Return</kbd> | Make the part of a split big, or show them all |
 | <kbd>⌘</kbd><kbd>W</kbd> | Close the session |
 | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> | Reopen the last closed session |
 
@@ -45,8 +47,8 @@ After you click a row in the sidebar:
 | --- | --- |
 | <kbd>⌘</kbd>-click, <kbd>⇧</kbd>-click | Select several |
 | <kbd>⇧</kbd><kbd>↑</kbd> or <kbd>⇧</kbd><kbd>↓</kbd> | Extend the selection |
-| <kbd>⌘</kbd><kbd>A</kbd> | Select all |
-| <kbd>⌫</kbd> | Settle, or close if already settled |
+| <kbd>⌘</kbd><kbd>A</kbd> | With rows selected, select all |
+| <kbd>⌫</kbd> | Settle, or close if already settled. Asks first for five or more |
 | <kbd>⌘</kbd><kbd>Z</kbd> | Undo |
 
 ## Write a message

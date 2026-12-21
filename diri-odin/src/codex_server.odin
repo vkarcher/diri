@@ -207,7 +207,7 @@ codex_server_policy :: proc(m: Perm_Mode) -> (approval, sandbox: string) {
 @(private = "file")
 cx_send :: proc(job: ^Daemon_Job, line: string) -> bool {
 	if job.stdin_fd <= 0 do return false
-	if !daemon_send_line(job.stdin_fd, line) {
+	if !daemon_job_send_line(job.stdin_fd, line) { // daemon_out.odin: queued, never waits for the agent
 		diri_fd_close(job.stdin_fd)
 		job.stdin_fd = -1
 		return false
@@ -346,11 +346,30 @@ cx_start_turn :: proc(job: ^Daemon_Job) {
 	_ = cx_send_input(job, "turn/start", r.use_fresh ? r.fresh_prompt : r.prompt, r.images)
 }
 
+// The whole message is "/compact" (Codex's command takes no instructions).
+codex_is_compact_command :: proc(text: string) -> bool {
+	return strings.equal_fold(strings.trim_space(text), "/compact")
+}
+
 // turn/start, or turn/steer into the turn that is running.
 @(private = "file")
 cx_send_input :: proc(job: ^Daemon_Job, method, text, images: string) -> bool {
 	r := job.codex
 	steer := method == "turn/steer"
+	if !steer && len(r.thread_id) > 0 && len(images) == 0 && codex_is_compact_command(text) {
+		// /compact is Codex's own command, not a prompt: it runs as a turn of its own.
+		ps := strings.builder_make(context.temp_allocator)
+		strings.write_string(&ps, `{"threadId":`)
+		json_write_str(&ps, r.thread_id)
+		strings.write_byte(&ps, '}')
+		id := cx_request(job, "thread/compact/start", strings.to_string(ps))
+		if job.stdin_fd <= 0 do return false
+		r.phase = .Turn
+		r.turn_open = true
+		r.sample_id = 0
+		r.turn_req_id = id
+		return true
+	}
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, `{"threadId":`)
 	json_write_str(&sb, r.thread_id)
@@ -422,16 +441,20 @@ cx_live_start :: proc(job: ^Daemon_Job, m: ^Live_Msg) -> bool {
 	return cx_send_input(job, "turn/start", m.text, m.images)
 }
 
-// Messages the ended turn never read start the next one.
+// Messages the ended turn never read start the next one. Tool steers (`no_resend`) are dropped
+// instead so a late steer never opens a fresh turn (agent_send.odin).
 @(private = "file")
-cx_resend_unread :: proc(job: ^Daemon_Job) {
+cx_resend_unread :: proc(d: ^Daemon, job: ^Daemon_Job) {
 	r := job.codex
 	r.resend_at_ms = 0
+	_ = live_drop_no_resend(d, job)
 	for &m in job.live.msgs {
-		if m.taken do continue
+		if m.taken || m.own do continue
 		if !cx_live_start(job, &m) do return
 		return
 	}
+	if len(job.live.children) > 0 do live_settle(d, job, true)
+	else do cx_close(job)
 }
 
 // What belongs to one reply (live_point_at).
@@ -497,7 +520,11 @@ cx_adopt_thread :: proc(d: ^Daemon, job: ^Daemon_Job, res: json.Object) -> bool 
 	id := json_obj_str(t, "id", "")
 	if len(id) == 0 do return false
 	cx_set(&r.thread_id, id)
-	if tidx := store_find_thread(&d.state, job.thread_id); tidx >= 0 do thread_set_provider_sid(&d.state.threads[tidx], .Codex, id)
+	if tidx := store_find_thread(&d.state, job.thread_id); tidx >= 0 {
+		th := &d.state.threads[tidx]
+		thread_set_provider_sid(th, .Codex, id)
+		turn_resume_on_sid(d, th, .Codex, id)
+	}
 	return true
 }
 
@@ -523,11 +550,15 @@ cx_on_response :: proc(d: ^Daemon, job: ^Daemon_Job, id: int, obj: json.Object) 
 			return
 		}
 		_ = cx_send(job, `{"jsonrpc":"2.0","method":"initialized"}`)
-		if len(job.remote_host) == 0 && len(r.cwd) > 0 {
+		if len(job.remote_host) == 0 {
 			sb := strings.builder_make(context.temp_allocator)
-			strings.write_string(&sb, `{"cwds":[`)
-			json_write_str(&sb, r.cwd)
-			strings.write_string(&sb, `]}`)
+			if len(r.cwd) > 0 {
+				strings.write_string(&sb, `{"cwds":[`)
+				json_write_str(&sb, r.cwd)
+				strings.write_string(&sb, `],"forceReload":true}`)
+			} else {
+				strings.write_string(&sb, `{"forceReload":true}`)
+			}
 			r.skills_id = cx_request(job, "skills/list", strings.to_string(sb))
 		}
 		if len(r.load_sid) > 0 {
@@ -567,7 +598,7 @@ cx_on_response :: proc(d: ^Daemon, job: ^Daemon_Job, id: int, obj: json.Object) 
 		for s, i in r.steer_ids {
 			if s != id do continue
 			ordered_remove(&r.steer_ids, i)
-			if is_err && r.phase == .Turn do r.resend_at_ms = cx_now_ms() // the turn had just ended
+			if is_err && r.phase == .Turn && live_unread(job) > 0 do r.resend_at_ms = cx_now_ms() // the turn had just ended
 			break
 		}
 	}
@@ -728,8 +759,6 @@ cx_item_label :: proc(it: ^Codex_Item, item: json.Object) -> string {
 		return "Subagent task"
 	case "imageGeneration":
 		return "Generated an image"
-	case "contextCompaction":
-		return "Compacted context"
 	}
 	return ""
 }
@@ -868,7 +897,7 @@ cx_find_step_idx :: proc(job: ^Daemon_Job, item_id: string) -> int {
 
 @(private = "file")
 cx_turn_msg :: proc(d: ^Daemon, job: ^Daemon_Job) -> (^Store_Thread, ^Store_Message) {
-	tidx := store_find_thread(&d.state, job.thread_id)
+	tidx := store_find_thread_near(&d.state, job.thread_id, &job.thread_at)
 	if tidx < 0 do return nil, nil
 	th := &d.state.threads[tidx]
 	if job.msg_idx < 0 || job.msg_idx >= len(th.messages) do return th, nil
@@ -1058,6 +1087,15 @@ cx_on_item :: proc(d: ^Daemon, job: ^Daemon_Job, params: json.Object, completed:
 	case "reasoning":
 		if completed && r.thought_item == id do cx_end_thought(r)
 		return
+	case "contextCompaction": // compaction.odin
+		th, msg := cx_turn_msg(d, job)
+		if th == nil || msg == nil do return
+		if r.thought_step >= 0 do cx_end_thought(r)
+		if len(msg.text) > 0 do daemon_demote_text_into_steps(d, th, job, msg)
+		job.had_tool_steps = true
+		if completed do compaction_end(d, th, job.msg_idx, 0, 0, json_obj_str(item, "status", "") == "failed")
+		else do compaction_begin(d, th, job.msg_idx)
+		return
 	case "agentMessage":
 		it := cx_item_find(r, id)
 		cx_set(&it.kind, kind)
@@ -1208,6 +1246,10 @@ cx_on_notification :: proc(d: ^Daemon, job: ^Daemon_Job, method: string, params:
 			msg := strings.trim_space(json_obj_str(eo, "message", ""))
 			if len(msg) == 0 do msg = "Codex could not finish this turn."
 			cx_note_error(d, job, msg, cx_error_is_limit(eo))
+		}
+		if !job.stopped_by_user {
+			_ = live_drop_no_resend(d, job)
+			if live_unread(job) == 0 do r.resend_at_ms = 0
 		}
 		switch {
 		case job.stopped_by_user || len(r.error) > 0 || job.limit.hit:
@@ -1530,7 +1572,7 @@ codex_server_job_tick :: proc(d: ^Daemon, job: ^Daemon_Job) {
 		if job.live.idle && len(job.live.children) == 0 do cx_close(job)
 	}
 	if r.resend_at_ms > 0 && now >= r.resend_at_ms && r.phase == .Turn && !r.turn_open {
-		if live_unread(job) > 0 do cx_resend_unread(job)
+		if live_unread(job) > 0 do cx_resend_unread(d, job)
 		else do r.resend_at_ms = 0
 	}
 	late := (r.phase == .Closing && now - r.close_at_ms > CODEX_SERVER_CLOSE_GRACE_MS) ||

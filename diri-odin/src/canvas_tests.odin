@@ -192,8 +192,7 @@ canvas_test_app :: proc(n := 7) -> ^App_State {
 	app.agent_count = n
 	for i in 0 ..< n {
 		a := &app.agents[i]
-		a.kind = .Terminal
-		a.term_slot, a.browser_slot, a.note_slot = -1, -1, -1
+		a.data = Terminal_Data{}
 		a.group = groups[i]
 		a.id_len = copy(a.id_buf[:], fmt.tprintf("t-canvas-%d", i))
 		a.title_len = copy(a.title_buf[:], fmt.tprintf("Session %d", i))
@@ -207,7 +206,7 @@ canvas_test_app :: proc(n := 7) -> ^App_State {
 canvas_test_reset :: proc() {
 	canvas_close()
 	canvas_spots_clear()
-	g_canvas.has_saved = false
+	g_canvas.saved = nil
 }
 
 @(test)
@@ -296,7 +295,7 @@ canvas_drag_moves_a_tile_and_click_lands :: proc(t: ^testing.T) {
 	for e in evs do testing.expect(t, canvas_event(app, e, fr))
 	r1 := g_canvas.tiles[ti].r
 	testing.expect(t, near(r1.x - r0.x, 80 / g_canvas.cam.z, 0.05) && near(r1.y - r0.y, 40 / g_canvas.cam.z, 0.05), "the tile follows the pointer")
-	testing.expect(t, !g_canvas.anim && app.active_agent == 2, "a drag is not a click")
+	testing.expect(t, !canvas_flying() && app.active_agent == 2, "a drag is not a click")
 	k := canvas_spot_find("t-canvas-3")
 	testing.expect(t, k >= 0 && near(g_canvas.spots[k].x * g_canvas.tw, r1.x, 0.05), "and stays there")
 	canvas_layout_ensure(app, sheet)
@@ -309,7 +308,59 @@ canvas_drag_moves_a_tile_and_click_lands :: proc(t: ^testing.T) {
 	app.agents[3].archived = false
 	_ = canvas_event(app, Event{kind = .Mouse_Down, x = cx, y = cy}, fr)
 	_ = canvas_event(app, Event{kind = .Mouse_Up, x = cx, y = cy}, fr)
-	testing.expect(t, g_canvas.anim && g_canvas.land == 3)
+	f, flying := g_canvas.mode.(Canvas_Flight)
+	testing.expect(t, flying && f.land == 3)
+}
+
+// Dragged half over another tile and let go, a tile stays in front; the next one picked up goes over it.
+@(test)
+canvas_tile_let_go_stays_in_front :: proc(t: ^testing.T) {
+	test_app_wide_lock()
+	defer test_app_wide_unlock()
+	defer free_all(context.temp_allocator)
+	canvas_test_reset()
+	defer canvas_test_reset()
+	app := canvas_test_app()
+	defer free(app)
+	sheet := Rect{260, 10, 1000, 780}
+	fr := canvas_frame_make(sheet, Rect{0, 0, 250, 800}, 1270, 800, 40, 30, 300)
+	app.active_agent = 2
+	testing.expect(t, canvas_open_here(app, fr))
+	g_canvas.cam = canvas_cam_fit(g_canvas.bounds, sheet, 48, 1)
+	mid :: proc(sheet: Rect, i: int) -> (f32, f32) {
+		r := canvas_rect_w2s(g_canvas.cam, sheet, g_canvas.tiles[i].r)
+		return r.x + r.w * 0.5, r.y + r.h * 0.5
+	}
+	band :: proc(app: ^App_State, i: int) -> Canvas_Band {
+		b: [MAX_AGENTS]Canvas_Band
+		canvas_tile_bands(app, b[:])
+		return b[i]
+	}
+	a, b := canvas_tile_of(1), canvas_tile_of(3)
+	if a > b do a, b = b, a // a draws under b when nothing moved
+	ax, ay := mid(sheet, a)
+	bx, by := mid(sheet, b)
+	_ = canvas_event(app, Event{kind = .Mouse_Down, x = ax, y = ay}, fr)
+	_ = canvas_event(app, Event{kind = .Mouse_Move, x = bx, y = by}, fr)
+	testing.expect_value(t, band(app, a), Canvas_Band.Dragged)
+	_ = canvas_event(app, Event{kind = .Mouse_Up, x = bx, y = by}, fr)
+	testing.expect(t, band(app, a) == .Put_Down && band(app, b) == .Rest, "let go, it stays in front")
+
+	// A press where they overlap takes the one in front.
+	x, y := mid(sheet, a)
+	_ = canvas_event(app, Event{kind = .Mouse_Down, x = x, y = y}, fr)
+	press, pressed := g_canvas.pointer.(Canvas_Press)
+	on, on_tile := press.on.(Canvas_Tile_Idx)
+	testing.expect(t, pressed && on_tile && int(on) == a)
+	_ = canvas_event(app, Event{kind = .Mouse_Move, x = ax, y = ay}, fr)
+	_ = canvas_event(app, Event{kind = .Mouse_Up, x = ax, y = ay}, fr)
+
+	// The other one moves: it is the one in front now.
+	_ = canvas_event(app, Event{kind = .Mouse_Down, x = bx, y = by}, fr)
+	_ = canvas_event(app, Event{kind = .Mouse_Move, x = bx + 40, y = by}, fr)
+	testing.expect(t, band(app, b) == .Dragged && band(app, a) == .Put_Down, "in hand, over put down, over the rest")
+	_ = canvas_event(app, Event{kind = .Mouse_Up, x = bx + 40, y = by}, fr)
+	testing.expect(t, band(app, b) == .Put_Down && band(app, a) == .Rest)
 }
 
 @(test)
@@ -327,12 +378,12 @@ canvas_momentum_glides_and_stops :: proc(t: ^testing.T) {
 
 	// A fast pinch out: after the fingers lift it carries on, slows, and stops; then nothing.
 	for i in 0 ..< 8 {
-		ev := Event{kind = .Magnify, x = 700, y = 400, dx = -0.06, key = Key_Code(i == 0 ? CANVAS_MAG_BEGAN : 2)}
+		ev := Event{kind = .Magnify, x = 700, y = 400, dx = -0.06, key = Key_Code(i == 0 ? CANVAS_MAG_BEGAN : 2), timestamp_s = 1 + f64(i) / 120}
 		testing.expect(t, canvas_event(app, ev, fr))
 		_ = canvas_tick(app, 1.0 / 120)
 	}
 	z_lift := g_canvas.cam.z
-	_ = canvas_event(app, Event{kind = .Magnify, x = 700, y = 400, key = Key_Code(CANVAS_MAG_ENDED)}, fr)
+	_ = canvas_event(app, Event{kind = .Magnify, x = 700, y = 400, key = Key_Code(CANVAS_MAG_ENDED), timestamp_s = 1 + 8.0 / 120}, fr)
 	frames := 0
 	for canvas_tick(app, 1.0 / 120) && frames < 600 do frames += 1
 	testing.expectf(t, frames > 5 && frames < 240, "glides for a moment (%d frames)", frames)
@@ -356,21 +407,74 @@ canvas_momentum_glides_and_stops :: proc(t: ^testing.T) {
 	testing.expect(t, canvas_open_here(app, fr))
 	g_canvas.cam = canvas_zoom_about(g_canvas.cam, sheet, 760, 400, 0.2, 0.01, 1)
 	far_x, far_y: f32 = 1240, 780 // open water at the corner of the window
-	_ = canvas_event(app, Event{kind = .Mouse_Down, x = far_x, y = far_y}, fr)
-	g_canvas.press_tile = -1
-	g_canvas.press_isle = -1
+	_ = canvas_event(app, Event{kind = .Mouse_Down, x = far_x, y = far_y, timestamp_s = 2}, fr)
+	if p, ok := &g_canvas.pointer.(Canvas_Press); ok do p.on = nil
 	for i in 1 ..= 6 {
-		_ = canvas_event(app, Event{kind = .Mouse_Move, x = far_x - f32(i) * 12, y = far_y}, fr)
+		_ = canvas_event(app, Event{kind = .Mouse_Move, x = far_x - f32(i) * 12, y = far_y, timestamp_s = 2 + f64(i) / 120}, fr)
 		_ = canvas_tick(app, 1.0 / 120)
 	}
-	testing.expect(t, g_canvas.panning)
-	_ = canvas_event(app, Event{kind = .Mouse_Up, x = far_x - 72, y = far_y}, fr)
+	_, panning := g_canvas.pointer.(Canvas_Pan)
+	testing.expect(t, panning)
+	_ = canvas_event(app, Event{kind = .Mouse_Up, x = far_x - 84, y = far_y, timestamp_s = 2 + 7.0 / 120}, fr)
+	thrown, gliding := g_canvas.mode.(Canvas_Glide)
+	testing.expectf(t, gliding && abs(thrown.vx + 1440) < 1, "as fast as it was thrown: 12 pt every 1/120 s (%v)", thrown.vx)
 	x0 := g_canvas.cam.x
 	frames = 0
 	for canvas_tick(app, 1.0 / 120) && frames < 600 do frames += 1
 	testing.expectf(t, frames > 5 && frames < 300, "glides (%d frames)", frames)
 	testing.expect(t, g_canvas.cam.x > x0, "the way it was thrown")
 	testing.expect(t, !canvas_tick(app, 1.0 / 120))
+}
+
+// One thing moves the camera at a time, and one thing is under the pointer.
+@(test)
+canvas_modes_replace_each_other :: proc(t: ^testing.T) {
+	test_app_wide_lock()
+	defer test_app_wide_unlock()
+	defer free_all(context.temp_allocator)
+	canvas_test_reset()
+	defer canvas_test_reset()
+	app := canvas_test_app()
+	defer free(app)
+	sheet := Rect{260, 10, 1000, 780}
+	fr := canvas_frame_make(sheet, Rect{0, 0, 250, 800}, 1270, 800, 40, 30, 300)
+	app.active_agent = 2
+	testing.expect(t, canvas_open_here(app, fr) && g_canvas.mode == nil && g_canvas.pointer == nil)
+
+	// Flying, then two fingers: the pinch has it. Lifted, the next frame has it glide; a click's flight ends that.
+	canvas_key(app, .All, fr)
+	testing.expect(t, canvas_flying())
+	_ = canvas_event(app, Event{kind = .Magnify, x = 700, y = 400, dx = -0.06, key = Key_Code(CANVAS_MAG_BEGAN)}, fr)
+	_, pinching := g_canvas.mode.(Canvas_Pinch)
+	testing.expect(t, pinching && !canvas_flying(), "the fingers take over from the flight")
+	for _ in 0 ..< 6 {
+		_ = canvas_tick(app, 1.0 / 120)
+		_ = canvas_event(app, Event{kind = .Magnify, x = 700, y = 400, dx = -0.06, key = Key_Code(2)}, fr)
+	}
+	_ = canvas_event(app, Event{kind = .Magnify, x = 700, y = 400, key = Key_Code(CANVAS_MAG_ENDED)}, fr)
+	_, lifted := g_canvas.mode.(Canvas_Lifted)
+	testing.expect(t, lifted)
+	_ = canvas_tick(app, 1.0 / 120)
+	_, gliding := g_canvas.mode.(Canvas_Glide)
+	testing.expect(t, gliding)
+	canvas_key(app, .All, fr)
+	testing.expect(t, canvas_flying(), "a key's flight ends the glide")
+
+	// Landed is the last word: what arrives before the next frame can't keep the canvas open.
+	g_canvas.mode = Canvas_Landed{}
+	canvas_set_mode(Canvas_Glide{vx = 100})
+	_, landed := g_canvas.mode.(Canvas_Landed)
+	testing.expect(t, landed)
+	_ = canvas_tick(app, 1.0 / 120)
+	testing.expect(t, !g_canvas.open && g_canvas.mode == nil)
+
+	// A right click while the plane is being dragged: the drag is over, and nothing is thrown.
+	testing.expect(t, canvas_open_here(app, fr))
+	pan := Canvas_Pan{last_x = 700, last_y = 400}
+	for i in 0 ..= 6 do vel_push(&pan.vel, 610 + f32(i) * 15, 400, 5 + f64(i) / 60)
+	g_canvas.pointer = pan
+	_ = canvas_event(app, Event{kind = .Right_Mouse_Down, x = 700, y = 400}, fr)
+	testing.expect(t, g_canvas.pointer == nil && g_canvas.mode == nil)
 }
 
 @(test)
@@ -405,7 +509,8 @@ canvas_open_zoom_out_and_back :: proc(t: ^testing.T) {
 	testing.expect(t, !g_canvas.open, "landed")
 	testing.expect_value(t, last.z, f32(1)) // the last canvas frame is the session at zoom 1
 	testing.expect_value(t, app.active_agent, 2)
-	testing.expect(t, g_canvas.has_saved && near(g_canvas.saved.z, CANVAS_Z_FIRST), "the overview is remembered")
+	saved, has_saved := g_canvas.saved.?
+	testing.expect(t, has_saved && near(saved.z, CANVAS_Z_FIRST), "the overview is remembered")
 	testing.expect_value(t, len(g_canvas.minis), 0)
 
 	// Pinching in on a session never opens the canvas.
@@ -438,7 +543,7 @@ cv_frame :: proc(ev: []Event = nil) -> (wants: bool, quads: []Quad) {
 	diri_os_headless_frame_tick()
 	// A steady caret: the blink runs on the wall clock, so two frames compared quad for quad could
 	// straddle a toggle on a slow runner (a Linux CI flake: 384 vs 383 quads, the caret).
-	g_caret.reset_at = caret_clock_now(&g_caret) - CARET_BLINK_STOP_SEC - 1
+	g_caret.reset_at = diri_os_media_time() - CARET_BLINK_STOP_SEC - 1
 	wants = app_frame(raw_data(ev), i32(len(ev)), CANVAS_TW, CANVAS_TH, 1.0 / 120, q, qcap, &qc, &bg, &dark, &ime)
 	return wants, q[:qc]
 }
@@ -507,7 +612,7 @@ canvas_one_object_from_far_out_to_the_session :: proc(t: ^testing.T) {
 	for i in 0 ..< 9 {
 		g := i % 3 == 0 ? "web" : "api"
 		id := fmt.aprintf("c-%d", i)
-		th := Store_Thread{id = id, title = fmt.aprintf("Fix the ledger rounding %d", i), cwd = fmt.aprintf("%s/%s", home, g), model_id = strings.clone("claude-opus-5-5"), last_provider = strings.clone("claude"), updated_at = i64(100 - i), live_from = -1, steer_ok = true}
+		th := Store_Thread{id = id, title = fmt.aprintf("Fix the ledger rounding %d", i), cwd = fmt.aprintf("%s/%s", home, g), model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude, updated_at = i64(100 - i), live_from = -1, steer_ok = true}
 		append(&th.messages, Store_Message{from_user = true, model_id = strings.clone("claude-opus-5-5"), text = strings.clone("Why does a long invoice drift by a cent?")})
 		append(&th.messages, Store_Message{model_id = strings.clone("claude-opus-5-5"), text = strings.clone("The rounding happens per line, so long invoices drift by a cent. I changed `sum_lines()` to keep integer cents.\n\n- one\n- two")})
 		append(&d.state.threads, th)
@@ -552,7 +657,7 @@ canvas_one_object_from_far_out_to_the_session :: proc(t: ^testing.T) {
 		prev_z: f32 = 0
 		steps := 0
 		for z := f32(1); z > 0.06; z *= 0.985 {
-			g_canvas.anim = false
+			g_canvas.mode = nil
 			g_canvas.cam = canvas_cam_centered(ccx, ccy, z, vp)
 			_, _ = cv_frame()
 			p := g_canvas.probe
@@ -599,7 +704,7 @@ canvas_one_object_from_far_out_to_the_session :: proc(t: ^testing.T) {
 	sr := canvas_rect_w2s(g_canvas.cam, vp, lt)
 	px, py := sr.x + sr.w * 0.5, sr.y + sr.h * 0.5
 	_, _ = cv_frame([]Event{{kind = .Mouse_Down, x = px, y = py}, {kind = .Mouse_Up, x = px, y = py}})
-	testing.expect(t, g_canvas.anim, "flying in")
+	testing.expect(t, canvas_flying(), "flying in")
 	g_app.mouse_x, g_app.mouse_y = 0, 0
 	last := make([dynamic]Quad)
 	defer delete(last)
@@ -806,13 +911,26 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	for canvas_tick(app, 1.0 / 120) {}
 	items: [CTX_MENU_MAX]Ctx_Menu_Item
 
+	// ⌘A, ⌫: these are terminals, which would end, so it asks first and nothing has moved until then.
+	_ = canvas_event(app, Event{kind = .Key_Down, key = .A, mods = MOD_CMD}, fr)
+	testing.expect_value(t, canvas_sel_count(app), 6)
+	_ = canvas_event(app, Event{kind = .Key_Down, key = .Backspace}, fr)
+	testing.expect(t, sbc_confirm_on_top(app) && app.sbc.ids_n == 6)
+	testing.expect_value(t, app.agent_count, 7)
+	testing.expect(t, sbc_confirm_key(app, Event{kind = .Key_Down, key = .Escape}))
+	testing.expect(t, !sbc_confirm_on_top(app))
+	testing.expect_value(t, canvas_sel_count(app), 6)
+	sbsel_clear(app)
+	for i in 0 ..< app.agent_count do app.agents[i].data = Chat_Data{} // chats from here on: closed, they are kept
+	sbsel_clear(app)
+
 	// ⇧-click adds a tile to the selection (and takes it out again); nothing lands.
 	x, y := tile_center(3)
 	for _ in 0 ..< 3 {
 		_ = canvas_event(app, Event{kind = .Mouse_Down, x = x, y = y, mods = MOD_SHIFT}, fr)
 		_ = canvas_event(app, Event{kind = .Mouse_Up, x = x, y = y, mods = MOD_SHIFT}, fr)
 	}
-	testing.expect(t, !g_canvas.anim, "a ⇧-click does not fly")
+	testing.expect(t, !canvas_flying(), "a ⇧-click does not fly")
 	testing.expect(t, sbsel_has(app, "t-canvas-3") && app.sbsel.count == 1)
 	for ai in ([]int{1, 4}) {
 		x, y = tile_center(ai)
@@ -827,32 +945,31 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	testing.expect(t, canvas_take_menu(), "a menu was asked for")
 	testing.expect_value(t, app.ctx_menu.target_kind, Ctx_Target_Kind.Agent)
 	n := build_ctx_menu_items(app, &items)
-	testing.expect(t, has_item(items[:n], .Settle_Session, "Settle 3 sessions"))
 	testing.expect(t, has_item(items[:n], .Close_Session, "Close 3 sessions"))
 
 	// ⌘K offers the same items, by name.
 	cmds: [48]Cmd_Entry
 	app.ctx_menu = {}
 	app.sbsel.ctx_bulk = false
-	cn := canvas_cmd_append(app, "settle", &cmds, 0)
-	testing.expect(t, cn == 1 && cmds[0].kind == .Canvas_Action && cmds[0].label == "Settle 3 sessions")
+	cn := canvas_cmd_append(app, "close 3", &cmds, 0)
+	testing.expect(t, cn == 1 && cmds[0].kind == .Canvas_Action && cmds[0].label == "Close 3 sessions")
 
-	// Settling them from the menu: they leave the plane and fade where they were; nothing else moves.
+	// Closing them from the menu: they leave the plane and fade where they were; nothing else moves.
 	before: [8]Rect
 	for i in 0 ..< g_canvas.n do before[g_canvas.tiles[i].agent] = g_canvas.tiles[i].r
 	x, y = tile_center(3)
 	_ = canvas_event(app, Event{kind = .Right_Mouse_Down, x = x, y = y}, fr)
 	_ = canvas_take_menu()
 	n = build_ctx_menu_items(app, &items)
-	execute_ctx_action(app, .Settle_Session)
-	for ai in ([]int{1, 3, 4}) do testing.expectf(t, sbg_settled_now(app, ai), "%d settled", ai)
+	execute_ctx_action(app, .Close_Session)
+	for ai in ([]int{1, 3, 4}) do testing.expectf(t, sbg_settled_now(app, ai), "%d closed", ai)
 	testing.expect_value(t, app.sbsel.count, 0)
 	sbg_ensure(app, {})
 	_ = canvas_tick(app, 1.0 / 120)
 	testing.expect_value(t, g_canvas.n, 3)
 	testing.expect_value(t, g_canvas.nghost, 3)
 	for i in 0 ..< g_canvas.n do testing.expect_value(t, g_canvas.tiles[i].r, before[g_canvas.tiles[i].agent])
-	testing.expect(t, g_canvas.open && !g_canvas.anim, "the camera stays")
+	testing.expect(t, g_canvas.open && !canvas_flying(), "the camera stays")
 	frames := 0
 	for canvas_tick(app, 1.0 / 120) && frames < 600 do frames += 1
 	testing.expectf(t, frames > 20 && frames < 40, "the gaps fade in a quarter second (%d frames)", frames)
@@ -864,7 +981,7 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	_ = canvas_take_menu()
 	testing.expect_value(t, app.ctx_menu.target_idx, 5)
 	n = build_ctx_menu_items(app, &items)
-	testing.expect(t, has_item(items[:n], .Rename_Session) && has_item(items[:n], .Settle_Session, "Settle") && has_item(items[:n], .Close_Session, "Close session"))
+	testing.expect(t, has_item(items[:n], .Rename_Session) && has_item(items[:n], .Close_Session, "Close session"))
 	app.ctx_menu = {}
 
 	// ⇧-drag over open water selects what the rectangle touches.
@@ -875,7 +992,7 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	_ = canvas_event(app, Event{kind = .Mouse_Down, x = sx, y = sy, mods = MOD_SHIFT}, fr)
 	_ = canvas_event(app, Event{kind = .Mouse_Move, x = (sx + ex) * 0.5, y = (sy + ey) * 0.5, mods = MOD_SHIFT}, fr)
 	_ = canvas_event(app, Event{kind = .Mouse_Move, x = ex, y = ey, mods = MOD_SHIFT}, fr)
-	testing.expect(t, g_canvas.lasso)
+	testing.expect(t, canvas_lassoing())
 	lr := Rect{min(sx, ex), min(sy, ey), abs(ex - sx), abs(ey - sy)}
 	want := 0
 	for i in 0 ..< g_canvas.n {
@@ -886,13 +1003,13 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, want >= 1)
 	_ = canvas_event(app, Event{kind = .Mouse_Up, x = ex, y = ey, mods = MOD_SHIFT}, fr)
-	testing.expect(t, !g_canvas.lasso && g_canvas.open && !g_canvas.anim)
+	testing.expect(t, !canvas_lassoing() && g_canvas.open && !canvas_flying())
 	// Esc clears the selection before it leaves the canvas.
 	_ = canvas_event(app, Event{kind = .Key_Down, key = .Escape}, fr)
 	testing.expect_value(t, app.sbsel.count, 0)
 	testing.expect(t, g_canvas.open)
 
-	// ⌫ settles the chosen tile.
+	// ⌫ closes the chosen tile.
 	g_canvas.cam = canvas_cam_fit(g_canvas.bounds, sheet, 48, 1)
 	x, y = tile_center(0)
 	_ = canvas_event(app, Event{kind = .Mouse_Down, x = x, y = y, mods = MOD_SHIFT}, fr)
@@ -900,7 +1017,7 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	_ = canvas_event(app, Event{kind = .Key_Down, key = .Backspace}, fr)
 	testing.expect(t, sbg_settled_now(app, 0))
 
-	// An island's menu: a new session there, settle what is done, collapse.
+	// An island's menu: a new session there, close what is done, collapse.
 	sbg_ensure(app, {})
 	for i := 0; canvas_tick(app, 1.0 / 120) && i < 600; i += 1 {}
 	wi := -1
@@ -912,7 +1029,7 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.ctx_menu.target_kind, Ctx_Target_Kind.Island)
 	testing.expect_value(t, app.ctx_menu.target_idx, 1)
 	n = build_ctx_menu_items(app, &items)
-	testing.expect(t, has_item(items[:n], .New_Session) && has_item(items[:n], .Settle_Done, "Settle all done") && has_item(items[:n], .Collapse_Island, "Collapse"))
+	testing.expect(t, has_item(items[:n], .New_Session) && has_item(items[:n], .Settle_Done, "Close all done") && has_item(items[:n], .Collapse_Island, "Collapse"))
 	web := 0
 	for i in 0 ..< g_canvas.n do if g_canvas.tiles[i].group == 1 do web += 1
 	keep_r := g_canvas.tiles[canvas_tile_of(2)].r
@@ -937,7 +1054,7 @@ canvas_menu_and_selection_act_like_the_sidebar :: proc(t: ^testing.T) {
 	g_canvas.quiet = true
 	app.active_agent = 2
 	_ = canvas_tick(app, 1.0 / 120)
-	testing.expect(t, g_canvas.open && !g_canvas.anim, "the camera stays")
+	testing.expect(t, g_canvas.open && !canvas_flying(), "the camera stays")
 }
 
 // The session drawn small on its tile hands its loaders to Core Animation (ca_marks.odin) by index

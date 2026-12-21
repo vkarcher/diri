@@ -110,6 +110,18 @@ struct ChatMessage: Codable, Hashable, Identifiable, Sendable {
     var isQueued: Bool { state == "queued" }
     var isUser: Bool { role == "user" }
     var isStreaming: Bool { state == "streaming" }
+
+    /// The text to show. Empty when it only points at the message's own
+    /// pictures ("[Image 1] [Image 2]"): those stand alone, without a bubble.
+    var shownText: String {
+        let files = attachments ?? []
+        guard files.contains(where: { $0.url != nil }) else { return text }
+        let rest = text.replacing(#/\[Image ([1-9][0-9]{0,3})\]/#) { match in
+            guard let number = Int(match.1), number <= files.count, files[number - 1].url != nil else { return String(match.0) }
+            return ""
+        }
+        return rest.allSatisfy(\.isWhitespace) ? "" : text
+    }
 }
 
 struct ChatTodo: Codable, Hashable, Sendable {
@@ -251,6 +263,14 @@ extension DiriClient {
                                        body: ["id": ask, "answers": list]))
     }
 
+    /// However the agent that asked is answered.
+    func answer(_ ask: AgentAsk, _ answers: [(question: String, labels: [String], text: String?)], sessionID: String) async throws {
+        guard ask.isTerminalMenu else { return try await answer(ask: ask.id, answers: answers, sessionID: sessionID) }
+        guard let label = answers.first?.labels.first,
+              let index = ask.questions.first?.options.firstIndex(where: { $0.label == label }) else { return }
+        try await input(Array(String(index + 1).utf8), to: sessionID, batchID: UUID().uuidString)
+    }
+
     func stop(sessionID: String) async throws {
         _ = try await send(try request("/api/session/\(escape(sessionID))/stop", method: "POST"))
     }
@@ -366,6 +386,8 @@ extension DiriClient {
             case "high": "High"
             case "xhigh": "Extra high"
             case "max": "Max"
+            case "ultra": "Ultra"
+            case "persistent": "Persistent"
             case "default": "Default"
             default: raw.capitalized
             }

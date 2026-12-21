@@ -159,6 +159,7 @@ final class AppModel {
     private func setGateways(_ list: [Gateway]) {
         gateways = list
         notes.forget(gatewaysExcept: Set(list.map(\.id)))
+        ChatRegistry.shared.forget(gatewaysExcept: Set(list.map(\.id)))
         if persists { GatewayStore.save(list, to: store) }
         restart()
     }
@@ -467,7 +468,7 @@ final class AppModel {
             // A newer client for this gateway asks again itself.
             guard clients[id] === client else { return true }
             payloads[id] = payload
-            if afterReady, awaitingList.remove(id) != nil, payload.sessions.contains(where: { $0.surface != nil }) {
+            if afterReady, awaitingList.remove(id) != nil, payload.sessions.contains(where: { $0.origin == .odin }) {
                 following.insert(id)
             }
         } catch DiriClient.Failure.unauthorized {
@@ -561,6 +562,14 @@ final class AppModel {
     /// that owns the session, whichever gateway is live.
     func client(for sessionID: String) -> DiriClient? {
         sessionOwner[sessionID].flatMap { clients[$0] } ?? liveClient
+    }
+
+    func gateway(of sessionID: String) -> String? { sessionOwner[sessionID] }
+
+    /// That Mac's list is here and the session isn't on it.
+    func isClosed(_ sessionID: String, on gateway: String?) -> Bool {
+        guard let gateway, let list = payloads[gateway] else { return false }
+        return !list.sessions.contains { $0.id == sessionID }
     }
 
     private var features: [String: Set<String>] = [:]
@@ -704,10 +713,9 @@ final class AppModel {
         try await requireClient(sessionID).answer(ask: ask, answers: answers, sessionID: sessionID)
     }
 
-    /// Picks a numbered option in a terminal agent's own menu.
-    func pickTerminalOption(_ index: Int, sessionID: String) async throws {
+    func answer(_ ask: AgentAsk, _ answers: [(question: String, labels: [String], text: String?)], sessionID: String) async throws {
         defer { Task { await refreshOwner(of: sessionID) } }
-        try await requireClient(sessionID).input(Array(String(index + 1).utf8), to: sessionID, batchID: UUID().uuidString)
+        try await requireClient(sessionID).answer(ask, answers, sessionID: sessionID)
     }
 
     func stop(_ id: String) async throws {

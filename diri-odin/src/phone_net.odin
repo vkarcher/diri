@@ -105,6 +105,7 @@ Phone_Service :: struct {
 	seq:       u64, // atomic
 	watch:     bool, // atomic: an app file changed; the supervisor noticed
 	paired:    bool, // atomic: a phone used a pairing code
+	used_day:  i64,  // atomic: UTC day a paired phone last asked for something
 }
 
 g_phone: Phone_Service
@@ -725,6 +726,7 @@ conn_thread :: proc(c: ^Phone_Conn) {
 			return
 		}
 		c.authed = true
+		if day := analytics_day_of(now_unix_ms()); sync.atomic_exchange(&g_phone.used_day, day) != day do phone_wake_fd(g_phone.main_w) // phone_state_tick tells the app
 		if a.device != c.device {
 			delete(c.device)
 			c.device = strings.clone(a.device)
@@ -884,7 +886,7 @@ phone_base64 :: proc(b: []u8, allocator := context.temp_allocator) -> string {
 
 // Runs a program and returns its stdout, up to `limit` bytes and `timeout_ms`. The whole process
 // group ends when either runs out or the gateway stops.
-phone_run :: proc(argv: []string, cwd: string, limit: int, timeout_ms: i64, cancel: ^bool = nil) -> (out: string, code: int, ok: bool) {
+phone_run :: proc(argv: []string, cwd: string, limit: int, timeout_ms: i64, cancel: ^bool = nil, errs: ^string = nil) -> (out: string, code: int, ok: bool) {
 	cargv := make([]cstring, len(argv) + 1, context.temp_allocator)
 	for a, i in argv do cargv[i] = strings.clone_to_cstring(a, context.temp_allocator)
 	pid, ofd, efd: i32
@@ -892,6 +894,8 @@ phone_run :: proc(argv: []string, cwd: string, limit: int, timeout_ms: i64, canc
 	defer diri_fd_close(ofd)
 	defer diri_fd_close(efd)
 	buf := make([dynamic]u8, context.temp_allocator)
+	ebuf := make([dynamic]u8, context.temp_allocator)
+	defer if errs != nil do errs^ = string(ebuf[:])
 	deadline := dterm_now_ms() + timeout_ms
 	chunk: [8192]u8 = ---
 	oeof, eeof := false, false
@@ -918,6 +922,7 @@ phone_run :: proc(argv: []string, cwd: string, limit: int, timeout_ms: i64, canc
 				eeof = n < 0
 				break
 			}
+			if errs != nil && len(ebuf) < 8192 do append(&ebuf, ..chunk[:n])
 		}
 	}
 	ec: i32

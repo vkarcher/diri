@@ -30,7 +30,7 @@ import "core:time"
 // the main thread at most once a second, and at once when a draft is sent or its chat is closed.
 
 THREAD_DRAFT_CAP       :: 64
-THREAD_DRAFT_SAVE_SEC  :: f32(1.0)
+THREAD_DRAFT_SAVE_SEC  :: 1.0
 THREAD_DRAFT_PASTE_MAX :: 1 << 20 // pasted text written to disk, all drafts together, newest first; the rest lasts until quit
 
 @(private = "file") TD_PANE :: "pane:"
@@ -58,7 +58,7 @@ Thread_Drafts :: struct {
 	path:       string, // "" = not kept (tests, headless renders)
 	sig:        u64, // the composer when last looked at
 	dirty:      bool,
-	last_write: f32,
+	last_write: f64,
 	writing:    bool,
 	write_done: u32, // atomic: the worker is past the rename
 	write_again: bool,
@@ -87,13 +87,17 @@ td_key_pane :: proc(serial: u32) -> Td_Key {
 td_key_home :: proc(path: string) -> Td_Key {return td_key_make(TD_HOME, path)}
 
 td_key_agent :: proc(app: ^App_State, idx: int) -> Td_Key {
-	if idx < 0 || idx >= app.agent_count || app.agents[idx].kind != .Chat do return {}
+	if idx < 0 || idx >= app.agent_count || row_kind(&app.agents[idx]) != .Chat do return {}
 	return td_key_make(agent_id(&app.agents[idx]))
 }
 
 // The surface on screen.
 td_key_shown :: proc(app: ^App_State) -> Td_Key {
-	if app.active_agent >= 0 && app.active_agent < app.agent_count do return td_key_agent(app, app.active_agent)
+	if app.active_agent >= 0 && app.active_agent < app.agent_count {
+		k := td_key_agent(app, app.active_agent)
+		cgo_key(app, &k) // composer_go.odin: the line of the chat the box is at
+		return k
+	}
 	if app.split_home_draft != 0 do return td_key_pane(app.split_home_draft)
 	if i := hd_current(app); i >= 0 {
 		d := &app.home_drafts.d[i]
@@ -106,6 +110,12 @@ td_key_shown :: proc(app: ^App_State) -> Td_Key {
 td_find :: proc(s: ^Thread_Drafts, key: string) -> int {
 	for &e, i in s.d do if e.key == key do return i
 	return -1
+}
+
+// Row `idx` has words that were not sent.
+thread_draft_has :: proc(app: ^App_State, idx: int) -> bool {
+	k := td_key_agent(app, idx)
+	return k.len > 0 && td_find(&app.thread_drafts, td_str(&k)) >= 0
 }
 
 @(private = "file")
@@ -142,7 +152,7 @@ td_has_chips :: proc(app: ^App_State) -> bool {return app == &g_app}
 @(private = "file")
 td_offset_out :: proc(app: ^App_State, raw: string, off: int) -> int {
 	if off < 0 do return -1
-	return len(composer_inline_export(app, raw[:clamp(off, 0, len(raw))]))
+	return len(composer_inline_export(app, raw[:clamp(off, 0, len(raw))], .Mark))
 }
 
 // And back.
@@ -152,7 +162,7 @@ td_offset_in :: proc(app: ^App_State, raw: string, off: int) -> int {
 	i, e := 0, 0
 	for i < len(raw) && e < off {
 		if _, ok := inline_tok_at(raw, i); ok {
-			e += len(composer_inline_export(app, raw[i:i + 4]))
+			e += len(composer_inline_export(app, raw[i:i + 4], .Mark))
 			i += 4
 		} else {
 			e += 1
@@ -183,10 +193,9 @@ td_capture :: proc(app: ^App_State, home: bool, old := -1) -> (e: Thread_Draft) 
 		if same do e.body.pastes, s.d[old].body.pastes = s.d[old].body.pastes, e.body.pastes
 	}
 	if !home {
-		e.body.text = strings.clone(composer_inline_export(app, raw), h)
+		e.body.text = strings.clone(composer_inline_export(app, raw, .Mark), h)
 		e.cursor = td_offset_out(app, raw, field_cursor(f))
-		if f.select_all do e.anchor = 0
-		else if f.cursor_active do e.anchor = td_offset_out(app, raw, f.sel_anchor)
+		if f.cursor_active do e.anchor = td_offset_out(app, raw, f.sel_anchor)
 		e.atts = make([dynamic]string, 0, len(app.composer_attachments), h)
 		for a in app.composer_attachments do append(&e.atts, strings.clone(a, h))
 	}
@@ -202,6 +211,7 @@ td_empty :: proc(e: ^Thread_Draft) -> bool {
 // Keeps what the composer holds under `key`; an empty composer leaves no draft.
 @(private = "file")
 td_store :: proc(app: ^App_State, key: string) {
+	if cgo_key_is_queue(key) do return // composer_go.odin: a waiting message, kept in the queue
 	s := &app.thread_drafts
 	h := td_alloc()
 	old := td_find(s, key)
@@ -247,21 +257,26 @@ td_clear_composer :: proc(app: ^App_State, home: bool) {
 @(private = "file")
 td_load :: proc(app: ^App_State, i: int) {
 	e := &app.thread_drafts.d[i]
-	if td_has_chips(app) do stash_parts_apply(&e.body)
 	e.closed = false
-	if strings.has_prefix(e.key, TD_HOME) do return
+	if strings.has_prefix(e.key, TD_HOME) {
+		if td_has_chips(app) do stash_parts_apply(app, &e.body)
+		return
+	}
 	f := &app.composer_field
 	if len(e.atts) > 0 {
-		composer_load_prompt(app, e.body.text, e.atts[:])
+		quotes: u32
+		for q in e.body.quotes do if q.n > 0 && q.n <= INLINE_QUOTE_MAX do quotes |= 1 << u32(q.n)
+		composer_load_prompt(app, e.body.text, e.atts[:], len(e.body.quotes) > 0 ? quotes : nil) // none beside it: they are in the text
 	} else if len(e.body.text) > 0 {
 		_ = field_append_text(f, e.body.text, true)
 	}
+	if strings.has_prefix(e.key, TD_PANE) && len(e.body.quotes) == 0 do composer_quotes_absorb(app) // it was a home draft: its quotes are in its text
+	if td_has_chips(app) do stash_parts_apply(app, &e.body)
 	raw := field_str(f)
 	if len(raw) == 0 do return
 	f.cursor = clamp(td_offset_in(app, raw, e.cursor), 0, f.len)
 	f.sel_anchor = min(td_offset_in(app, raw, e.anchor), f.len)
 	f.cursor_active = true
-	f.select_all = f.sel_anchor == 0 && f.cursor == f.len
 	f.stick_bottom = f.cursor == f.len
 }
 
@@ -279,6 +294,7 @@ thread_draft_leave :: proc(app: ^App_State, next: Td_Key = {}) {
 	}
 	was := s.bound
 	ask_ui_composer_leave(app, td_str(&was)) // ask_ui.odin: a question's typed answer is not a draft
+	cgo_edit_leave(app, td_str(&was)) // composer_go.odin: an edited waiting message keeps its changes
 	s.bound = {}
 	td_store(app, td_str(&was))
 	td_clear_composer(app, strings.has_prefix(td_str(&was), TD_HOME))
@@ -309,12 +325,18 @@ thread_draft_bind :: proc(app: ^App_State) {
 	if td_empty(&extra) do return
 	f := &app.composer_field // and follows the chat's own draft when it has one
 	for a in extra.atts do _ = composer_add_attachment(app, a, false)
-	if td_has_chips(app) do stash_parts_apply(&extra.body)
+	from := f.len
 	if txt := strings.trim_space(extra.body.text); len(txt) > 0 {
-		f.cursor, f.sel_anchor, f.select_all = f.len, -1, false
+		f.cursor, f.sel_anchor = f.len, -1
 		if f.len > 0 do _ = field_append_text(f, "\n\n", true)
+		from = f.len
 		_ = field_append_text(f, txt, true)
+	} else if len(extra.body.quotes) > 0 && f.len > 0 {
+		f.cursor, f.sel_anchor = f.len, -1
+		_ = field_append_text(f, "\n\n", true)
+		from = f.len
 	}
+	if td_has_chips(app) do stash_parts_apply(app, &extra.body, from)
 }
 
 // submit_prompt, start and end. The send reads the composer while it creates and shows sessions, so
@@ -340,7 +362,8 @@ thread_draft_closed :: proc(app: ^App_State, key: Td_Key, undo: bool) {
 	key := key
 	k := td_str(&key)
 	if len(k) == 0 do return
-	if td_str(&s.bound) == k do thread_draft_leave(app)
+	if td_str(&s.bound) == k || cgo_key_of_thread(td_str(&s.bound), k) do thread_draft_leave(app)
+	if !undo do thread_draft_drop_places(app, k)
 	i := td_find(s, k)
 	if i < 0 do return
 	if undo {
@@ -350,6 +373,12 @@ thread_draft_closed :: proc(app: ^App_State, key: Td_Key, undo: bool) {
 		td_remove(s, i)
 	}
 	if !s.hold do thread_drafts_save(app)
+}
+
+// The notes written along chat `tid` (composer_go.odin): sent, or closed with it.
+thread_draft_drop_places :: proc(app: ^App_State, tid: string) {
+	s := &app.thread_drafts
+	#reverse for &e, i in s.d do if cgo_key_of_thread(e.key, tid) do td_remove(s, i)
 }
 
 // The same surface under a new name: a new chat got its real id, or a home draft moved to another project.
@@ -369,13 +398,64 @@ thread_draft_rename :: proc(app: ^App_State, from, to: Td_Key) {
 	s.dirty = true
 }
 
-// What is kept under `key`: its text, with images as "[Image N]", and their files.
+// A project's draft goes on as a pane: home_drafts.odin kept its words, this its pasted text and chips.
+thread_draft_from_home :: proc(app: ^App_State, from, to: Td_Key, text: string, atts: []string) {
+	s := &app.thread_drafts
+	from, to := from, to
+	h := td_alloc()
+	if td_find(s, td_str(&from)) >= 0 do thread_draft_rename(app, from, to)
+	else if len(text) == 0 && len(atts) == 0 do return
+	else {
+		if s.d == nil do s.d = make([dynamic]Thread_Draft, 0, 8, h)
+		append(&s.d, Thread_Draft{key = strings.clone(td_str(&to), h)})
+	}
+	i := td_find(s, td_str(&to))
+	if i < 0 do return
+	e := &s.d[i]
+	delete(e.body.text, h)
+	e.body.text = strings.clone(text, h)
+	e.body.created_at = diri_now_unix()
+	for a in e.atts do delete(a, h)
+	delete(e.atts)
+	e.atts = make([dynamic]string, 0, len(atts), h)
+	for a in atts do append(&e.atts, strings.clone(a, h))
+	e.cursor, e.anchor, e.closed = len(text), -1, false
+	s.dirty = true
+}
+
+// What is kept under `key`: its text, with images as "[Image N]" and quotes in place, and their files.
 thread_draft_words :: proc(app: ^App_State, key: Td_Key) -> (text: string, atts: []string, ok: bool) {
 	key := key
 	i := key.len > 0 ? td_find(&app.thread_drafts, td_str(&key)) : -1
 	if i < 0 do return
 	e := &app.thread_drafts.d[i]
-	return e.body.text, e.atts[:], true
+	text = e.body.text
+	#reverse for &q in e.body.quotes do if q.n <= 0 { // from before they had a place: first, in order
+		words := len(q.prefix) > 0 ? strings.concatenate({q.prefix, "\n", q.text}, context.temp_allocator) : q.text
+		text = inline_quote_put(text, 0, 0, words, 0)
+	}
+	for &q in e.body.quotes {
+		mark := inline_ref_text(.Quote, q.n)
+		at := strings.index(text, mark)
+		if q.n <= 0 || at < 0 do continue
+		words := len(q.prefix) > 0 ? strings.concatenate({q.prefix, "\n", q.text}, context.temp_allocator) : q.text
+		text = inline_quote_put(text, at, at + len(mark), words, q.n)
+	}
+	return text, e.atts[:], true
+}
+
+thread_draft_quotes_drop :: proc(app: ^App_State, key: Td_Key) {
+	key := key
+	i := key.len > 0 ? td_find(&app.thread_drafts, td_str(&key)) : -1
+	if i < 0 do return
+	e := &app.thread_drafts.d[i]
+	for &q in e.body.quotes {
+		delete(q.text, td_alloc())
+		delete(q.who, td_alloc())
+		delete(q.prefix, td_alloc())
+	}
+	clear(&e.body.quotes)
+	app.thread_drafts.dirty = true
 }
 
 // The first line of an unsent draft, for a split pane that isn't focused. "" = none.
@@ -384,10 +464,10 @@ thread_draft_preview :: proc(app: ^App_State, key: Td_Key) -> string {
 	i := key.len > 0 ? td_find(&app.thread_drafts, td_str(&key)) : -1
 	if i < 0 do return ""
 	e := &app.thread_drafts.d[i]
-	s := strings.trim_space(e.body.text)
+	s := strings.trim_space(inline_drop_quote_marks(e.body.text, e.body.quotes[:]))
 	if len(s) == 0 && len(e.body.quotes) > 0 do s = strings.trim_space(e.body.quotes[0].text)
 	if len(s) == 0 && len(e.body.pastes) > 0 do s = paste_format_label(len(e.body.pastes[0]), paste_count_lines(e.body.pastes[0]))
-	if len(s) == 0 && len(e.atts) > 0 do s = e.atts[0][strings.last_index_byte(e.atts[0], '/') + 1:]
+	if len(s) == 0 && len(e.atts) > 0 do s = att_base_name(e.atts[0])
 	if nl := strings.index_byte(s, '\n'); nl >= 0 do s = strings.trim_space(s[:nl])
 	return s
 }
@@ -410,10 +490,16 @@ td_hash :: proc(b: []u8, h: u64) -> u64 {
 @(private = "file")
 td_composer_sig :: proc(app: ^App_State) -> u64 {
 	h := td_hash(app.thread_drafts.bound.buf[:app.thread_drafts.bound.len], 0)
-	h = td_hash(transmute([]u8)field_str(&app.composer_field), h)
+	txt := field_str(&app.composer_field)
+	if ca := composer_text_analysis_for_field(&app.composer_field, txt); ca != nil {
+		g := ca.text_gen
+		h = td_hash(([^]u8)(&g)[:size_of(g)], h)
+	} else {
+		h = td_hash(transmute([]u8)txt, h)
+	}
 	for a in app.composer_attachments do h = td_hash(transmute([]u8)a, h)
 	if td_has_chips(app) {
-		n := [?]u64{u64(g_cq.n), u64(uintptr(raw_data(g_cq.ser))), u64(g_paste_chips.n), g_ctx_chips.gen}
+		n := [?]u64{u64(g_cq.n), u64(g_paste_chips.n), g_ctx_chips.gen}
 		h = td_hash(([^]u8)(&n)[:size_of(n)], h)
 		for i in 0 ..< g_paste_chips.n do h = h * 31 + u64(uintptr(raw_data(g_paste_chips.chips[i].text)))
 	}

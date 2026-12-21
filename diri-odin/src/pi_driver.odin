@@ -155,7 +155,7 @@ pi_run_free :: proc(j: ^Daemon_Job) {
 @(private = "file")
 pi_send :: proc(job: ^Daemon_Job, line: string) -> bool {
 	if job.stdin_fd <= 0 do return false
-	if !daemon_send_line(job.stdin_fd, line) {
+	if !daemon_job_send_line(job.stdin_fd, line) { // daemon_out.odin: queued, never waits for the agent
 		diri_fd_close(job.stdin_fd)
 		job.stdin_fd = -1
 		return false
@@ -195,7 +195,7 @@ pi_effort_wire :: proc(e: Effort_Level) -> string {
 	case .Low:     return "low"
 	case .Medium:  return "medium"
 	case .High:    return "high"
-	case .XHigh, .Max, .Ultra: return "xhigh"
+	case .XHigh, .Max, .Ultra, .Persistent: return "xhigh"
 	}
 	return ""
 }
@@ -455,6 +455,7 @@ pi_save_session :: proc(d: ^Daemon, job: ^Daemon_Job, r: ^Pi_Run) {
 			th.acp_sid = strings.clone(sid)
 			changed = true
 		}
+		turn_resume_on_sid(d, th, .Acp, sid)
 		if changed do daemon_save_state(d)
 	}
 }
@@ -564,7 +565,7 @@ pi_close :: proc(job: ^Daemon_Job) {
 	r.phase = .Closing
 	r.close_at_ms = pi_now_ms()
 	if job.stdin_fd > 0 {
-		diri_fd_close(job.stdin_fd)
+		daemon_job_close_stdin(job.stdin_fd) // daemon_out.odin: after what is queued
 		job.stdin_fd = -1
 	}
 }
@@ -580,6 +581,7 @@ pi_takes_input :: proc(job: ^Daemon_Job) -> bool {
 pi_live_send :: proc(job: ^Daemon_Job, m: ^Live_Msg, busy: bool) -> bool {
 	r := job.pi
 	if !pi_takes_input(job) do return false
+	if m.no_resend && r.phase == .Settling do return false // turn already ended; don't open a new one for a tool steer (agent_send.odin)
 	id := pi_next_id(r)
 	delete(m.key)
 	m.key = id
@@ -921,11 +923,15 @@ pi_handle_response :: proc(d: ^Daemon, job: ^Daemon_Job, root: json.Object) {
 			return
 		}
 		if r.is_compact_turn {
+			// The compaction step is the reply (compaction_end above); a Pi without those events
+			// still says it happened.
 			if tidx := store_find_thread(&d.state, job.thread_id); tidx >= 0 {
 				th := &d.state.threads[tidx]
 				if job.msg_idx >= 0 && job.msg_idx < len(th.messages) {
 					msg := &th.messages[job.msg_idx]
-					pi_emit_text_delta(d, th, job, msg, "Compacted conversation context.")
+					done := false
+					for st in msg.steps do if strings.has_prefix(st, COMPACTED_LABEL) || st == COMPACT_FAILED_LABEL do done = true
+					if !done do compaction_end(d, th, job.msg_idx, 0, 0, false)
 				}
 			}
 			pi_request_settle_barrier(job)
@@ -1140,19 +1146,18 @@ pi_job_line :: proc(d: ^Daemon, job: ^Daemon_Job, line: string) {
 		}
 		pi_update_tool_step(d, th, job, msg, t, imgs)
 
+	case "compaction_start":
+		compaction_begin(d, th, job.msg_idx) // compaction.odin
+
 	case "compaction_end":
-		if job.msg_idx >= 0 && job.msg_idx < len(th.messages) {
-			msg := &th.messages[job.msg_idx]
-			if msg_step_append(msg, "Compacted conversation", {kind = .Other}) {
-				daemon_broadcast_step(d, th.id, job.msg_idx, "Compacted conversation", {kind = .Other})
-			}
-		}
+		before, after: i64
 		if res, has_res := root["result"].(json.Object); has_res {
-			if tok := json_obj_i64(res, "estimatedTokensAfter", 0); tok > 0 {
-				th.ctx_used_tokens = tok
-				if r.context_window > 0 do th.ctx_window_tokens = r.context_window
-			}
+			before = json_obj_i64(res, "tokensBefore", 0)
+			after = json_obj_i64(res, "estimatedTokensAfter", 0)
+			if after > 0 && r.context_window > 0 do th.ctx_window_tokens = r.context_window
 		}
+		failed := json_obj_bool(root, "aborted", false) || len(json_obj_str(root, "errorMessage", "")) > 0
+		compaction_end(d, th, job.msg_idx, before, after, failed)
 
 	case "auto_retry_start":
 		if job.msg_idx >= 0 && job.msg_idx < len(th.messages) {

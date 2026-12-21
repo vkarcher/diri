@@ -205,13 +205,13 @@ phone_chat_copy :: proc(d: ^Daemon, q: ^Phone_Chat_Snap) {
 			continue
 		}
 		o.user, o.worked, o.atts = m.from_user, m.worked_secs, len(m.attachments)
-		o.text = strings.clone(phone_clip(m.text, PHONE_CHAT_BYTES), al)
+		o.text = strings.clone(phone_clip(m.from_user ? prompt_strip_side(m.text) : m.text, PHONE_CHAT_BYTES), al)
 		for s in m.steps do if k := subagent_record_kind(s); k == 0 || k == 'S' do o.steps += 1
 		o.asked = make([]Message_Ask_Answer, len(m.asked), al)
 		for a, j in m.asked do o.asked[j] = {question = strings.clone(a.question, al), answer = strings.clone(a.answer, al), denied = a.denied}
 	}
 	q.queued = make([]string, len(th.queued), al)
-	for &m, i in th.queued do q.queued[i] = strings.clone(phone_clip(m.prompt, 400), al)
+	for &m, i in th.queued do q.queued[i] = strings.clone(phone_clip(prompt_strip_side(m.prompt), 400), al)
 	q.approvals = len(th.tool_approvals)
 	front := ""
 	if q.approvals > 0 {
@@ -495,7 +495,8 @@ phone_chat_draw_msg :: proc(m: ^Phone_Chat_Msg, cols: int, out: ^[dynamic]Phone_
 		return
 	}
 	text := strings.trim_space(m.text)
-	if len(text) > 0 {
+	stopped := text == TURN_STOPPED_TEXT
+	if len(text) > 0 && !stopped {
 		pen_flush(&p)
 		pen_markdown(&p, text)
 	}
@@ -511,8 +512,8 @@ phone_chat_draw_msg :: proc(m: ^Phone_Chat_Msg, cols: int, out: ^[dynamic]Phone_
 		}
 		p.indent = 0
 	}
-	if !m.live && (m.worked > 0 || m.steps > 0) {
-		s := m.worked > 0 ? fmt.tprintf("Worked %s", phone_duration(m.worked)) : "Done"
+	if !m.live && (m.worked > 0 || m.steps > 0 || stopped) {
+		s := m.worked > 0 ? fmt.tprintf(stopped ? "Stopped after %s" : "Worked %s", phone_duration(m.worked)) : stopped ? "Stopped" : "Done"
 		if m.steps > 0 do s = fmt.tprintf("%s · %d step%s", s, m.steps, m.steps == 1 ? "" : "s")
 		pen_text(&p, s, PC_DIM)
 		pen_flush(&p)
@@ -907,10 +908,11 @@ phone_chat_do :: proc(d: ^Daemon, q: ^Phone_Chat_Do) {
 		}
 		if len(q.effort) > 0 {
 			spec := model_spec_by_id(target)
+			effort_reload() // the app may have written it since
 			if q.effort == "default" {
-				effort_select(spec.provider, .Default)
+				effort_choose(spec, .Default)
 			} else if e, ok_e := effort_parse(q.effort); ok_e {
-				effort_select(spec.provider, effort_clamp(spec, e))
+				effort_choose(spec, effort_clamp(spec, e))
 			} else {
 				return
 			}

@@ -27,6 +27,7 @@ import "core:testing"
 import "core:time"
 
 SEND_INSTANT_TIMEOUT_MS :: 15_000
+SEND_INSTANT_DAEMON_WAIT_MS :: 60_000 // a daemon slow to start after a restart
 
 Provisional_Phase :: enum u8 {
 	Creating, // waiting for the worktree; nothing sent yet
@@ -54,6 +55,7 @@ Provisional_Send :: struct {
 	perm:         Perm_Mode, // the ⌘T mode pick, sent as the chat's own (approvals_ui.odin)
 	error_dismissed: bool,   // the failure was read and closed (chat_error_card.odin)
 	code_mode:    bool,      // the picker's Code Mode pick, sent with the first prompt (code_mode.odin)
+	waits_daemon: bool,      // .Creating, ready to go, and no daemon to take it yet (send_instant_tick)
 }
 
 @(private = "file")
@@ -126,12 +128,12 @@ si_make_thread :: proc(p: ^Provisional_Send) -> Store_Thread {
 	}
 	um := Store_Message{from_user = true, model_id = strings.clone(p.model_id), text = strings.clone(p.prompt)}
 	for a in p.attachments do append(&um.attachments, strings.clone(a))
-	if len(um.attachments) > 0 do um.att_refs = ATT_REFS_V1 // inline_images.odin
+	um.att_refs = att_refs_for(um.text, len(um.attachments)) // inline_images.odin
 	append(&th.messages, um)
 	if !failed {
 		append(&th.messages, Store_Message{model_id = strings.clone(p.model_id), text = strings.clone(""), started_at = p.created_unix})
 	}
-	for f in p.followups do append(&th.messages, Store_Message{from_user = true, model_id = strings.clone(p.model_id), text = strings.clone(f)})
+	for f in p.followups do append(&th.messages, Store_Message{from_user = true, model_id = strings.clone(p.model_id), text = strings.clone(f), att_refs = att_refs_for(f, 0)})
 	return th
 }
 
@@ -171,6 +173,7 @@ send_instant_overlay :: proc(c: ^Daemon_Client) {
 si_set_failed :: proc(c: ^Daemon_Client, p: ^Provisional_Send) {
 	p.phase = .Failed
 	p.error_dismissed = false
+	usage_turn_not_sent(p.id) // analytics_usage.odin
 	if ti := store_find_thread(&c.state, p.id); ti >= 0 {
 		store_thread_destroy(&c.state.threads[ti])
 		c.state.threads[ti] = si_make_thread(p)
@@ -181,7 +184,12 @@ si_set_failed :: proc(c: ^Daemon_Client, p: ^Provisional_Send) {
 
 @(private = "file")
 si_dispatch :: proc(c: ^Daemon_Client, p: ^Provisional_Send) {
-	ok := c.connected && daemon_client_send_prompt(c, p.id, p.group, p.model_id, p.prompt, p.cwd, p.attachments[:], "auto", p.effort, p.remote, p.jid)
+	p.waits_daemon = c.expected && !daemon_client_connected(c)
+	if p.waits_daemon { // the daemon is still coming up: goes out the moment it answers
+		p.sent_at = time.tick_now()
+		return
+	}
+	ok := daemon_client_connected(c) && daemon_client_send_prompt(c, p.id, p.group, p.model_id, p.prompt, p.cwd, p.attachments[:], nil, p.effort, p.remote, p.jid)
 	if ok {
 		for f, fi in p.followups do _ = daemon_client_send_prompt(c, p.id, p.group, p.model_id, f, p.cwd, msg_id = fi < len(p.followup_jids) ? p.followup_jids[fi] : "")
 		for f in p.followups do delete(f)
@@ -221,6 +229,8 @@ send_instant_begin :: proc(c: ^Daemon_Client, group: int, model_id, prompt, cwd:
 	c.has_state = true
 	c.dirty_version += 1
 	c.roster_version += 1
+	usage_turn_start(pp.id) // analytics_usage.odin
+	analytics_record_chat(model_id) // here, not at the send: that one already has an id (analytics.odin)
 	if !defer_send do si_dispatch(c, pp)
 	return pp.id
 }
@@ -249,7 +259,10 @@ send_instant_hold_followup :: proc(c: ^Daemon_Client, tid, prompt: string) -> bo
 	journal_gui_record_send(c, fjid, tid, p.group, p.model_id, prompt, p.cwd, nil, p.remote)
 	append(&p.followup_jids, fjid)
 	retry := p.phase == .Failed // typing again on a session that didn't start: send both prompts
-	if retry do p.phase = .Creating
+	if retry {
+		p.phase = .Creating
+		usage_turn_start(tid)
+	}
 	if ti := store_find_thread(&c.state, tid); ti >= 0 {
 		store_thread_destroy(&c.state.threads[ti])
 		c.state.threads[ti] = si_make_thread(p)
@@ -273,8 +286,17 @@ send_instant_forget :: proc(c: ^Daemon_Client, id: string) {
 // Once per frame (free when nothing is in flight): unconfirmed sends fail visibly instead of hanging.
 send_instant_tick :: proc(c: ^Daemon_Client) {
 	for &p in c.provisional {
+		if p.phase == .Creating && p.waits_daemon {
+			if daemon_client_connected(c) {
+				si_dispatch(c, &p)
+			} else if time.duration_milliseconds(time.tick_since(p.sent_at)) > SEND_INSTANT_DAEMON_WAIT_MS {
+				p.waits_daemon = false
+				si_set_failed(c, &p)
+			}
+			continue
+		}
 		if p.phase != .Sent do continue
-		if !c.connected || time.duration_milliseconds(time.tick_since(p.sent_at)) > SEND_INSTANT_TIMEOUT_MS {
+		if !daemon_client_connected(c) || time.duration_milliseconds(time.tick_since(p.sent_at)) > SEND_INSTANT_TIMEOUT_MS {
 			si_set_failed(c, &p)
 		}
 	}
@@ -316,8 +338,7 @@ send_instant_start :: proc(app: ^App_State, group: int, model_id, prompt, cwd: s
 	anc := len(anc_id) > 0 ? find_agent_idx_by_id(app, anc_id) : -1
 	if split_draft_claim(app, idx) {
 	} else if !split_put(app, idx, anc, .Right) {
-		app.active_agent = idx
-		app_set_active_thread_id(app, id)
+		_ = app_set_active(app, idx)
 	}
 	expand_project_if_valid(app, group)
 	return id
@@ -333,6 +354,7 @@ send_instant_retry :: proc(c: ^Daemon_Client, p: ^Provisional_Send) {
 	}
 	p.phase = .Creating
 	p.error_dismissed = false
+	usage_turn_start(p.id)
 	inject_at(&c.state.threads, 0, si_make_thread(p))
 	si_dispatch(c, p)
 	c.dirty_version += 1
@@ -440,6 +462,79 @@ test_send_instant_failure_and_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, store_find_thread(&c.state, id), -1)
 }
 
+// A session started before the daemon is up shows its own prompt and goes out once it answers.
+@(test)
+test_send_instant_waits_for_a_daemon_still_starting :: proc(t: ^testing.T) {
+	c: Daemon_Client
+	daemon_client_init(&c, "", "", "")
+	c.expected = true
+	defer daemon_client_destroy(&c)
+	_ = daemon_client_apply_line(&c, si_state_line(si_thread_json("t-old", "older", 1, false)))
+	id := strings.clone(send_instant_begin(&c, 0, "claude-haiku-4-5", "hello", "", nil, .Default, false))
+	defer delete(id)
+	send_instant_tick(&c)
+	testing.expect(t, send_instant_find(&c, id).phase == .Creating, "held, not failed")
+	ti := store_find_thread(&c.state, id)
+	testing.expect(t, ti >= 0 && c.state.threads[ti].messages[0].text == "hello")
+	testing.expect(t, send_instant_hold_followup(&c, id, "and this"))
+
+	fds: [2]posix.FD
+	testing.expect(t, posix.pipe(&fds) == .OK)
+	defer posix.close(fds[0])
+	c.fd = i32(fds[1])
+	send_instant_tick(&c)
+	testing.expect(t, send_instant_find(&c, id).phase == .Sent)
+	buf: [8192]u8
+	n := posix.read(fds[0], raw_data(buf[:]), len(buf))
+	got := string(buf[:max(n, 0)])
+	testing.expect(t, strings.contains(got, id) && strings.contains(got, "hello") && strings.contains(got, "and this"), got)
+	send_instant_tick(&c)
+	testing.expect(t, send_instant_find(&c, id).phase == .Sent, "sent once")
+}
+
+// 2.0.11: Enter before the daemon was up made a row with no id, which drew another session's chat and
+// lost the prompt.
+@(test)
+test_submit_before_the_daemon_is_up_shows_its_own_prompt :: proc(t: ^testing.T) {
+	app := new(App_State)
+	defer free(app)
+	app.locale = .EN
+	app.notes_hydrated = true
+	app.active_agent, app.prev_active_agent = -1, -1
+	app.split_vis.resizing_div = -1
+	daemon_client_init(&app.client, "", "", "")
+	defer daemon_client_destroy(&app.client)
+	app.client.expected = true
+	_ = daemon_client_apply_line(&app.client, `{"ev":"state","state":{"version":1,"prefs":{"onboarding_completed":true},"groups":[{"name":"A","path":""}],"threads":[{"id":"t-old","group_idx":0,"title":"old","updated_at":9,"messages":[{"from_user":true,"text":"another chat"}]}]}}`)
+	sync_app_from_daemon(app)
+	_ = app_set_active(app, -1)
+
+	submit_prompt(app, "testing")
+	live := app_active_store_thread(app)
+	testing.expect(t, live != nil && live.id != "t-old" && len(live.messages) > 0 && live.messages[0].text == "testing", "the new session shows its own prompt")
+	testing.expect_value(t, len(app.client.provisional), 1)
+
+	// An existing chat can't take it yet: the words stay in the box.
+	select_agent(app, find_agent_idx_by_id(app, "t-old"))
+	_ = field_append_text(&app.composer_field, "keep me")
+	submit_prompt(app, field_str(&app.composer_field))
+	testing.expect_value(t, field_str(&app.composer_field), "keep me")
+}
+
+@(test)
+test_daemon_slow_to_start_is_looked_for_again :: proc(t: ^testing.T) {
+	// The first look failed and nothing was ever connected: still due.
+	testing.expect(t, daemon_reconnect_due(true, false, false, 10_000, 0))
+	testing.expect(t, !daemon_reconnect_due(true, false, false, 10_000, 9_000), "every 2 s")
+	testing.expect(t, !daemon_reconnect_due(true, false, true, 10_000, 0), "one look at a time")
+	testing.expect(t, !daemon_reconnect_due(true, true, false, 10_000, 0))
+	testing.expect(t, !daemon_reconnect_due(false, false, false, 10_000, 0), "headless renders never do")
+	// One that was just started gets time to come up before another is.
+	testing.expect(t, !daemon_spawn_due(30_000, 20_000))
+	testing.expect(t, daemon_spawn_due(40_000, 20_000))
+	testing.expect(t, daemon_spawn_due(30_000, 0))
+}
+
 @(test)
 test_send_instant_followup_held_until_sent :: proc(t: ^testing.T) {
 	c: Daemon_Client
@@ -468,7 +563,6 @@ test_send_instant_enter_never_shows_previous :: proc(t: ^testing.T) {
 	testing.expect(t, posix.pipe(&fds) == .OK)
 	defer posix.close(fds[0])
 	app.client.fd = i32(fds[1]) // the daemon end of the socket: writes succeed, nothing answers yet
-	app.client.connected = true
 	prefs := `"prefs":{"onboarding_completed":true}`
 	groups := `"groups":[{"name":"A","path":"/a"},{"name":"B","path":"/b"}]`
 	echo := proc(prefs, groups, threads: string) -> string {
@@ -493,7 +587,7 @@ test_send_instant_enter_never_shows_previous :: proc(t: ^testing.T) {
 	testing.expect(t, thread_id_is_client_proposed(id), id)
 	testing.expect_value(t, app_active_thread_id(app), id)
 	testing.expect_value(t, agent_id(&app.agents[0]), id)
-	testing.expect(t, app.agents[0].is_thinking)
+	testing.expect(t, row_working(&app.agents[0]))
 	live := app_active_store_thread(app)
 	testing.expect(t, live != nil && live.messages[0].text == "write the release notes")
 	home_draft_frame_sync(app)

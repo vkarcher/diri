@@ -8,7 +8,8 @@ package diri
 // missed, so the turn carries on. The CLI runs with the host's own login: no local token, MCP
 // config or attachment path is sent.
 //
-// The Holder runs the CLI in a PTY, so lines end in "\r\n"; remote_chat_clean_line strips that.
+// The Holder runs the CLI in a PTY, so lines end in "\r\n"; remote_chat_clean_line strips that. On a
+// Windows host it runs on pipes (FLAG_PLAIN).
 //
 // Claude reads its prompt and AskUserQuestion answers as stream-json on stdin (ask_user.odin), here
 // written into the same session stream; the Holder feeds them to a stdin pipe (FLAG_PIPE_STDIN),
@@ -17,6 +18,7 @@ package diri
 // and counts as a clean exit.
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -85,7 +87,7 @@ remote_chat_start :: proc(host, sid, agent, title: string, argv: []string, cwd, 
 	frame := make([dynamic]u8)
 	rp.write_spawn(&frame, rp.Spawn_Req{
 		sid = sid, agent = agent, title = title, argv = argv, cwd = cwd, origin = origin,
-		env = env[:], cols = 400, rows = 50, flags = pipe_stdin ? rp.FLAG_PIPE_STDIN : 0,
+		env = env[:], cols = 400, rows = 50, flags = rp.FLAG_PLAIN | (pipe_stdin ? rp.FLAG_PIPE_STDIN : 0),
 	})
 	remote_conn_push(cn, Remote_Cmd{kind = .Spawn, sid = strings.clone(sid), frame = frame[:]})
 	remote_conn_push(cn, Remote_Cmd{kind = .Attach, sid = strings.clone(sid), mux_fd = sv[1], cols = 400, rows = 50, chat = true})
@@ -96,14 +98,24 @@ remote_chat_start :: proc(host, sid, agent, title: string, argv: []string, cwd, 
 // Ends the Holder of a finished or stopped turn.
 remote_chat_kill :: proc(host, sid: string) {
 	for &l in g_rchat do if l.host == host {
+		if remote_conn_state(l.cn) != .Online {
+			remote_kills_add(host, sid, diri_now_unix()) // remote_kills.odin: told when it is back
+		}
 		remote_conn_push(l.cn, Remote_Cmd{kind = .Kill, sid = strings.clone(sid)})
 		remote_conn_wake(l.cn)
 		return
 	}
 }
 
-// How the turn ended, once it has. A host that stays unreachable ends the turn with its error.
-remote_chat_poll :: proc(host, sid: string, offline_since: ^i64) -> (done: bool, code: i32, msg: string) {
+@(private = "file")
+remote_chat_offline_s :: proc() -> i64 {
+	return g_remote_cfg.offline_s > 0 ? i64(g_remote_cfg.offline_s) : REMOTE_CHAT_OFFLINE_S
+}
+
+// How the turn ended, once it has. A host that can't be reached ends a turn that never started, with
+// its error. One that `started` goes on there without the connection: only the host says it is over.
+remote_chat_poll :: proc(host, sid: string, offline_since: ^i64, started := false) -> (done: bool, code: i32, msg: string) {
+	started_there := started
 	for &l in g_rchat {
 		if l.host != host do continue
 		cn := l.cn
@@ -119,9 +131,10 @@ remote_chat_poll :: proc(host, sid: string, offline_since: ^i64) -> (done: bool,
 		sync.mutex_unlock(&cn.mu)
 		if done do return
 		if remote_conn_state(cn) == .Offline {
-			now := diri_now_unix()
+			now := max(diri_awake_ms() / 1000, 1) // asleep isn't waiting
 			if offline_since^ == 0 do offline_since^ = now
-			if now - offline_since^ >= REMOTE_CHAT_OFFLINE_S {
+			if sync.atomic_load(&cn.fatal) do started_there = false // only the person can fix this one
+			if !started_there && now - offline_since^ >= remote_chat_offline_s() {
 				err := remote_conn_err(cn)
 				return true, -1, len(err) > 0 ? err : strings.concatenate({host, " is offline"}, context.temp_allocator)
 			}
@@ -133,6 +146,62 @@ remote_chat_poll :: proc(host, sid: string, offline_since: ^i64) -> (done: bool,
 	return true, -1, "No connection"
 }
 
+REMOTE_CHAT_AWAY :: " can't be reached."
+
+// Before the turn ends too: whatever it ended with, this isn't it.
+remote_chat_note_clear :: proc(th: ^Store_Thread, job: ^Daemon_Job) {
+	if len(job.remote_host) == 0 || !strings.has_prefix(th.last_error, fmt.tprintf("%s%s", job.remote_host, REMOTE_CHAT_AWAY)) do return
+	delete(th.last_error)
+	th.last_error = ""
+}
+
+// Says so in the chat while its host is out of reach, and takes it back.
+remote_chat_offline_note :: proc(d: ^Daemon, job: ^Daemon_Job) {
+	away := job.offline_since != 0 && diri_awake_ms() / 1000 - job.offline_since >= remote_chat_offline_s()
+	if away == job.offline_said do return
+	ti := store_find_thread(&d.state, job.thread_id)
+	if ti < 0 do return
+	th := &d.state.threads[ti]
+	if away && len(th.last_error) == 0 {
+		why := ""
+		for &l in g_rchat do if l.host == job.remote_host do why = remote_conn_err(l.cn)
+		th.last_error = fmt.aprintf("%s%s The agent keeps working there, and its reply shows up here when the connection is back.%s%s",
+			job.remote_host, REMOTE_CHAT_AWAY, len(why) > 0 ? "\n" : "", why)
+	} else if !away {
+		remote_chat_note_clear(th, job)
+	}
+	job.offline_said = away
+	daemon_save_state(d)
+	daemon_broadcast_state(d)
+}
+
+// The first output of a turn picked up after a restart: it starts over, so what was saved goes now
+// and not before, when the host might never have answered.
+remote_chat_replay_starts :: proc(d: ^Daemon, job: ^Daemon_Job) {
+	job.remote_replay = false
+	ti := store_find_thread(&d.state, job.thread_id)
+	if ti < 0 do return
+	th := &d.state.threads[ti]
+	if job.msg_idx < 0 || job.msg_idx >= len(th.messages) do return
+	live_empty_message(&th.messages[job.msg_idx])
+	if job.live.replay_ms > 0 do job.live.replay_ms = live_now_ms() + LIVE_REPLAY_MS // it starts now
+	daemon_broadcast_state(d)
+}
+
+// Written by the link into a chat's stream where the host no longer had what was said
+// (remote_conn.odin).
+REMOTE_CHAT_GAP :: `{"type":"diri_gap"}`
+
+remote_chat_on_gap :: proc(d: ^Daemon, job: ^Daemon_Job) {
+	ti := store_find_thread(&d.state, job.thread_id)
+	if ti < 0 do return
+	th := &d.state.threads[ti]
+	if job.msg_idx < 0 || job.msg_idx >= len(th.messages) do return
+	meta := Step_Meta{kind = .Narration, status = .Done}
+	said := "Some of what happened here is missing: it was more than the host keeps"
+	if msg_step_append(&th.messages[job.msg_idx], said, meta) do daemon_broadcast_step(d, th.id, job.msg_idx, said, meta)
+}
+
 // Called once per daemon loop with whether any remote turn is running per host: links with no
 // turn for REMOTE_CHAT_IDLE_S are stopped (Holders on the host are unaffected).
 remote_chat_gc :: proc(jobs: []Daemon_Job) {
@@ -141,7 +210,7 @@ remote_chat_gc :: proc(jobs: []Daemon_Job) {
 		l := &g_rchat[i]
 		busy := false
 		for &j in jobs do if j.remote_host == l.host {busy = true; break}
-		if busy {
+		if busy || remote_kills_wait_for(l.host) {
 			l.busy = true
 		} else if l.busy {
 			l.busy = false
@@ -238,7 +307,7 @@ remote_chat_sync_hosts :: proc(app: ^App_State) {
 // Host of any sidebar row: a remote terminal's record, or a chat thread's host. "" = this Mac.
 remote_row_host :: proc(a: ^Agent_Thread) -> string {
 	if remote_agent_is(a) do return remote_agent_host(a)
-	if a.kind == .Chat && len(g_rchat_hosts) > 0 {
+	if row_kind(a) == .Chat && len(g_rchat_hosts) > 0 {
 		if h, ok := g_rchat_hosts[string(a.id_buf[:a.id_len])]; ok do return h
 	}
 	return ""
@@ -259,12 +328,9 @@ remote_chat_eof_tick :: proc(job: ^Daemon_Job) -> bool {
 	return true
 }
 
-// Cached remote `diri-cua` binary path per SSH host (populated lazily via `diri-cua bootstrap`).
-g_rchat_cua_bins: map[string]string
-
-// Ensures `diri-cua` is bootstrapped on `host` and returns provider CLI flags that inject
+// Returns provider CLI flags that inject
 // `diri-computer-use` MCP into a remote chat turn (Claude inline --mcp-config JSON or Codex -c).
-// Fails soft (returns nil) if offline or unsupported so remote chats never fail to start.
+// Fails soft (returns nil) if offline, unsupported or not known yet, so remote chats never fail to start or wait.
 remote_chat_cua_extra_args :: proc(
 	host: string,
 	provider: Agent_Provider,
@@ -274,21 +340,10 @@ remote_chat_cua_extra_args :: proc(
 ) -> []string {
 	if len(host) == 0 || !remote_valid_target(host) || len(g_remote_chat_env) > 0 do return nil
 	if provider != .Claude && provider != .Codex do return nil
+	for l in g_rchat do if l.host == host && remote_conn_is_windows(l.cn) do return nil // it is put there by a shell script
 
-	remote_bin, cached := g_rchat_cua_bins[host]
-	if !cached {
-		local_cua, found := computer_use_discover_binary("", context.temp_allocator)
-		if !found || len(local_cua) == 0 || !computer_use_is_native_binary(local_cua) do return nil
-		st, stdout_b, _, perr := proc_exec(
-			os.Process_Desc{command = {local_cua, "bootstrap", host}},
-			context.temp_allocator,
-		)
-		if perr != nil || !st.exited || st.exit_code != 0 do return nil
-		path := strings.trim_space(string(stdout_b))
-		if len(path) == 0 || !strings.has_prefix(path, "/") do return nil
-		g_rchat_cua_bins[strings.clone(host)] = strings.clone(path)
-		remote_bin = g_rchat_cua_bins[host]
-	}
+	remote_bin := remote_cua_path(host) // remote_cua.odin
+	if len(remote_bin) == 0 do return nil
 
 	extra := make([dynamic]string, 0, 6, allocator)
 	switch provider {
@@ -301,7 +356,7 @@ remote_chat_cua_extra_args :: proc(
 		if cua_args, ok_c := computer_use_codex_cli_flags(remote_bin, allocator, "", "", title, "Codex", true); ok_c {
 			for ca in cua_args do append(&extra, ca)
 		}
-	case .Gemini, .Acp:
+	case .Gemini, .Grok, .Acp:
 	}
 	return extra[:]
 }

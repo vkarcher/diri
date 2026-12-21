@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:time"
 
 // ── Accounts: several logins per agent, switched for every session ──────────
 // Same model as Diri 1.0 (diri/ACCOUNTS.md, PR #394): one shared conversation home per agent
@@ -186,19 +187,76 @@ accounts_gemini_email :: proc(data: []u8) -> string {
 	return json_obj_str(root, "id_token_email", "")
 }
 
+// agy's login file under `home`. Some agy installs save it as `antigravity-oauth-token-unified`,
+// others as `antigravity-oauth-token`, and each reads only its own. The one that exists, the
+// newer when both do; with neither, the older name, which every agy before 1.6 reads.
+gemini_token_path :: proc(home: string) -> string {
+	unified := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token-unified", home)
+	legacy := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token", home)
+	fu, eu := os.stat(unified, context.temp_allocator)
+	fl, el := os.stat(legacy, context.temp_allocator)
+	if eu != nil do return legacy
+	if el != nil do return unified
+	return time.diff(fl.modification_time, fu.modification_time) >= 0 ? unified : legacy
+}
+
 // Reads a Gemini account slot's token file, promoting one written by `env HOME=<slot> agy login`.
 accounts_gemini_slot_token :: proc(s: ^Accounts_Store, a: ^Account) -> ([]u8, bool) {
 	dir := accounts_slot_dir(s, a)
 	direct := fmt.tprintf("%s/antigravity-oauth-token", dir)
 	if data, ok := acc_read_regular(direct); ok do return data, true
-	nested := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token", dir)
-	if data, ok := acc_read_regular(nested); ok {
+	if data, ok := acc_read_regular(gemini_token_path(dir)); ok {
 		own := accounts_own_slot_dir(s, a)
 		acc_mkdirs(own)
 		_ = acc_write_private(fmt.tprintf("%s/antigravity-oauth-token", own), data)
 		return data, true
 	}
 	return nil, false
+}
+
+// Grok Build auth.json (~/.grok/auth.json or ~/.cursor/sdk/auth.json):
+// extracts stable account identity and email without ever exposing secrets.
+accounts_grok_identity :: proc(data: []u8) -> (ident, email: string) {
+	val, err := json.parse(data, allocator = context.temp_allocator)
+	if err != .None do return
+	root, ok := val.(json.Object)
+	if !ok do return
+	// Cursor SDK auth.json shape: {"apiKey": "...", "email": "..."}
+	if len(json_obj_str(root, "apiKey", "")) > 0 {
+		email = json_obj_str(root, "email", "")
+		ident = len(email) > 0 ? email : "cursor-sdk"
+		return
+	}
+	// Grok CLI auth.json shape: {"https://auth.x.ai::client": {"key":"...", "email":"...", "user_id":"..."}}
+	best_xai := false
+	for map_k, entry_v in root {
+		eo, is_eo := entry_v.(json.Object)
+		if !is_eo || len(json_obj_str(eo, "key", "")) == 0 do continue
+		issuer := json_obj_str(eo, "oidc_issuer", map_k)
+		is_xai := strings.has_prefix(issuer, "https://auth.x.ai")
+		uid := json_obj_str(eo, "user_id", json_obj_str(eo, "principal_id", ""))
+		em := json_obj_str(eo, "email", "")
+		if len(em) == 0 || len(uid) == 0 {
+			for tok_k in ([2]string{"id_token", "key"}) {
+				jwt := json_obj_str(eo, tok_k, "")
+				parts := strings.split(jwt, ".", context.temp_allocator)
+				if len(parts) < 2 do continue
+				pv, perr := json.parse(acc_b64url(parts[1]), allocator = context.temp_allocator)
+				if perr != .None do continue
+				if po, is_o := pv.(json.Object); is_o {
+					if len(em) == 0 do em = json_obj_str(po, "email", "")
+					if len(uid) == 0 do uid = json_obj_str(po, "sub", "")
+				}
+			}
+		}
+		id_cand := len(uid) > 0 ? uid : (len(em) > 0 ? em : map_k)
+		if len(ident) == 0 || (is_xai && !best_xai) {
+			ident = id_cand
+			email = em
+			best_xai = is_xai
+		}
+	}
+	return
 }
 
 // Re-reads which accounts have a login and whose it is. Cheap: a few small files.
@@ -235,6 +293,19 @@ accounts_refresh :: proc(s: ^Accounts_Store) -> (changed: bool) {
 					delete(a.ident)
 					a.ident = strings.clone(em)
 					changed = true
+				}
+			}
+		case .Grok:
+			if data, ok := acc_read_regular(fmt.tprintf("%s/auth.json", accounts_slot_dir(s, &a))); ok {
+				id, em := accounts_grok_identity(data)
+				if len(id) > 0 || len(em) > 0 {
+					has = true
+					email = em
+					if len(id) > 0 && id != a.ident {
+						delete(a.ident)
+						a.ident = strings.clone(id)
+						changed = true
+					}
 				}
 			}
 		}
@@ -449,16 +520,48 @@ accounts_signin_cmd :: proc(s: ^Accounts_Store, a: ^Account) -> string {
 	replace_str(&a.store, "")
 	dir := accounts_own_slot_dir(s, a)
 	acc_mkdirs(dir)
-	#partial switch a.provider {
-	case .Claude:
-		if a.builtin do return "claude auth login"
-		return fmt.tprintf("env CLAUDE_SECURESTORAGE_CONFIG_DIR='%s' CLAUDE_CONFIG_DIR='%s' claude auth login", dir, dir)
-	case .Codex:
-		return fmt.tprintf("env CODEX_HOME='%s' codex login", dir)
-	case .Gemini:
-		return fmt.tprintf("env HOME='%s' agy login", dir)
+	if a.provider == .Claude && a.builtin do return "claude auth login"
+	return accounts_signin_text(a.provider, dir)
+}
+
+Signin_Shell :: enum {
+	Posix,
+	PowerShell, // 5.1 and 7: what shell_argv (paths.odin) starts on Windows
+}
+
+SIGNIN_SHELL :: Signin_Shell.PowerShell when ODIN_OS == .Windows else Signin_Shell.Posix
+
+// The line typed into the sign-in tab's shell: the agent's own login, pointed at `dir`. PowerShell has
+// no `env`, so there the variables are set around the login and put back, even after Ctrl+C.
+accounts_signin_text :: proc(p: Agent_Provider, dir: string, shell := SIGNIN_SHELL) -> string {
+	vars: [2]string
+	login: string
+	#partial switch p {
+	case .Claude: vars, login = {"CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"}, "claude auth login"
+	case .Codex:  vars, login = {"CODEX_HOME", ""}, "codex login"
+	case .Gemini: vars, login = {"HOME", shell == .PowerShell ? "USERPROFILE" : ""}, "agy login" // agy is a Go program: on Windows its home is USERPROFILE
+	case .Grok:   vars, login = {"GROK_HOME", ""}, "grok login"
+	case: return ""
 	}
-	return ""
+	if shell == .PowerShell {
+		q := strings.builder_make(context.temp_allocator)
+		for r in dir {
+			switch r {
+			case '\'', '\u2018', '\u2019', '\u201a', '\u201b': strings.write_rune(&q, r) // each of these ends a quoted string unless doubled
+			}
+			strings.write_rune(&q, r)
+		}
+		list := fmt.tprintf("$env:%s", vars[0])
+		set := list
+		if len(vars[1]) > 0 {
+			list = fmt.tprintf("$env:%s, $env:%s", vars[0], vars[1])
+			set = fmt.tprintf("$env:%s = $env:%s", vars[0], vars[1])
+		}
+		return strings.concatenate({"$was = ", list, "; try { ", set, " = '", strings.to_string(q), "'; ", login, " } finally { ", list, " = $was }"}, context.temp_allocator)
+	}
+	q, _ := strings.replace_all(dir, "'", `'\''`, context.temp_allocator)
+	if len(vars[1]) > 0 do return fmt.tprintf("env %s='%s' %s='%s' %s", vars[0], q, vars[1], q, login)
+	return fmt.tprintf("env %s='%s' %s", vars[0], q, login)
 }
 
 // A new account waiting for its sign-in. The first one also records the login in use now, so
@@ -483,12 +586,22 @@ accounts_add :: proc(s: ^Accounts_Store, p: Agent_Provider) -> (id: string, cmd:
 			}
 		case .Gemini:
 			// Keep the login agy uses now in a slot of its own.
-			if data, rok := acc_read_regular(fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token", home)); rok {
+			if data, rok := acc_read_regular(gemini_token_path(home)); rok {
 				cur := acc_new(s, .Gemini, "Gemini account")
 				dir := accounts_slot_dir(s, cur)
 				acc_mkdirs(dir)
 				if acc_write_private(fmt.tprintf("%s/antigravity-oauth-token", dir), data) {
 					replace_str(&s.active[.Gemini], cur.id)
+				}
+			}
+		case .Grok:
+			// Keep the login Grok Build uses now in a slot of its own.
+			if data, rok := acc_read_regular(fmt.tprintf("%s/.grok/auth.json", home)); rok {
+				cur := acc_new(s, .Grok, "Grok Build account")
+				dir := accounts_slot_dir(s, cur)
+				acc_mkdirs(dir)
+				if acc_write_private(fmt.tprintf("%s/auth.json", dir), data) {
+					replace_str(&s.active[.Grok], cur.id)
 				}
 			}
 		}
@@ -499,21 +612,14 @@ accounts_add :: proc(s: ^Accounts_Store, p: Agent_Provider) -> (id: string, cmd:
 	case .Claude: label = fmt.tprintf("Claude account %d", n)
 	case .Codex:  label = fmt.tprintf("Codex account %d", n)
 	case .Gemini: label = fmt.tprintf("Gemini account %d", n)
+	case .Grok:   label = fmt.tprintf("Grok Build account %d", n)
 	}
 	a := acc_new(s, p, label)
 	dir := accounts_slot_dir(s, a)
 	acc_mkdirs(dir)
 	_ = accounts_refresh(s)
 	_ = accounts_save(s)
-	#partial switch p {
-	case .Claude:
-		cmd = fmt.tprintf("env CLAUDE_SECURESTORAGE_CONFIG_DIR='%s' CLAUDE_CONFIG_DIR='%s' claude auth login", dir, dir)
-	case .Codex:
-		cmd = fmt.tprintf("env CODEX_HOME='%s' codex login", dir)
-	case .Gemini:
-		cmd = fmt.tprintf("env HOME='%s' agy login", dir)
-	}
-	return a.id, cmd, true
+	return a.id, accounts_signin_text(p, dir), true
 }
 
 acc_provider_from :: proc(s: string) -> (Agent_Provider, bool) {
@@ -521,6 +627,7 @@ acc_provider_from :: proc(s: string) -> (Agent_Provider, bool) {
 	case "claude": return .Claude, true
 	case "codex":  return .Codex, true
 	case "gemini": return .Gemini, true
+	case "grok":   return .Grok, true
 	}
 	return .Claude, false
 }
@@ -581,9 +688,30 @@ accounts_activate :: proc(s: ^Accounts_Store, to: ^Account) -> bool {
 			_ = acc_write_private(fmt.tprintf("%s/previous-auth.json", bdir), cur_data)
 		}
 		if !acc_write_private(live, src) do return false
+	} else if p == .Grok {
+		home := accounts_home(s)
+		live := fmt.tprintf("%s/.grok/auth.json", home)
+		cur_data, have_cur := acc_read_regular(live)
+		if from := accounts_find(s, s.active[.Grok]); from != nil && from.id != to.id && have_cur {
+			id, _ := accounts_grok_identity(cur_data)
+			if len(from.ident) == 0 || id == from.ident {
+				dir := accounts_own_slot_dir(s, from)
+				acc_mkdirs(dir)
+				_ = acc_write_private(fmt.tprintf("%s/auth.json", dir), cur_data)
+			}
+		}
+		src, ok := acc_read_regular(fmt.tprintf("%s/auth.json", accounts_slot_dir(s, to)))
+		if !ok do return false
+		acc_mkdirs(fmt.tprintf("%s/.grok", home))
+		if have_cur {
+			bdir := fmt.tprintf("%s/logins/grok", s.dir)
+			acc_mkdirs(bdir)
+			_ = acc_write_private(fmt.tprintf("%s/previous-auth.json", bdir), cur_data)
+		}
+		if !acc_write_private(live, src) do return false
 	} else if p == .Gemini {
 		home := accounts_home(s)
-		live := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token", home)
+		live := gemini_token_path(home)
 		cur_data, have_cur := acc_read_regular(live)
 		if from := accounts_find(s, s.active[.Gemini]); from != nil && from.id != to.id && have_cur {
 			em := accounts_gemini_email(cur_data)
@@ -831,6 +959,7 @@ accounts_client_apply :: proc(obj: json.Object) -> bool {
 			if ao, is_o := av.(json.Object); is_o {
 				accounts_parse_obj(&g_accounts_view.store, ao)
 				g_accounts_view.version += 1
+				models_account_changed() // model_refresh.odin
 				return true
 			}
 		}

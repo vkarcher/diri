@@ -181,6 +181,20 @@ lim_line_texts :: proc(provider: Agent_Provider, obj: json.Object, out: ^[dynami
 				return true
 			}
 		}
+	case .Grok:
+		switch typ {
+		case "error":
+			if m := json_obj_str(obj, "message", ""); len(m) > 0 do append(out, m)
+			if ev, ok := obj["error"]; ok {
+				if eo, is_o := ev.(json.Object); is_o do append(out, json_obj_str(eo, "message", ""))
+			}
+			return true
+		case "result":
+			if json_obj_bool(obj, "is_error", false) || json_obj_str(obj, "subtype", "") == "error" {
+				if m := json_obj_str(obj, "error", json_obj_str(obj, "result", "")); len(m) > 0 do append(out, m)
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -578,6 +592,7 @@ limit_format_time :: proc(buf: []u8, at, now: i64) -> string {
 
 limit_write_thread_json :: proc(sb: ^strings.Builder, t: ^Store_Thread) {
 	l := &t.limit
+	if t.auto.network && t.auto.at > 0 do fmt.sbprintf(sb, ",\"network_at\":%d,\"network_n\":%d", t.auto.at, t.auto.n) // auto_resume.odin
 	if l.resume_at > 0 {
 		fmt.sbprintf(sb, ",\"limit_at\":%d", l.resume_at)
 		if l.reset_known do strings.write_string(sb, ",\"limit_known\":true")
@@ -593,6 +608,7 @@ limit_write_thread_json :: proc(sb: ^strings.Builder, t: ^Store_Thread) {
 limit_parse_thread_json :: proc(obj: json.Object, t: ^Store_Thread) {
 	l := &t.limit
 	l.resume_at = json_obj_i64(obj, "limit_at", 0)
+	if at := json_obj_i64(obj, "network_at", 0); at > 0 do t.auto = {at = at, n = json_obj_int(obj, "network_n", 0), network = true}
 	l.reset_known = json_obj_bool(obj, "limit_known", false)
 	l.switching = json_obj_bool(obj, "limit_switch", false)
 	l.resumed_at = json_obj_i64(obj, "limit_resumed", 0)
@@ -805,8 +821,8 @@ g_limit_switch_id: [64]u8
 g_limit_switch_len: int
 
 // "Usage limit · resumes at 15:00", with one action when another account of that agent is free.
-limit_draw_banner :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_Thread, x, y, w: f32, th: ^Theme, mx, my: f32) -> f32 {
-	g_limit_switch_r = {}
+limit_draw_banner :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_Thread, x, y, w: f32, vp: Rect, th: ^Theme, mx, my: f32, blocked: bool, focused := true) -> f32 {
+	if focused do g_limit_switch_r = {} // a split's other chats leave the focused one's button alone
 	if live == nil || !limit_paused(&live.limit) do return 0
 	r := Rect{x, y, w, LIMIT_BANNER_H}
 	draw_rect(dl, r, th.hover_fill, 10.0, th.border, 1.0)
@@ -817,10 +833,12 @@ limit_draw_banner :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_Thread, 
 			label := fmt.tprintf(ltr(app.locale, .Switch_To), acc.name)
 			bw := measure_text(label, 12.5, .Medium) + 20.0
 			br := Rect{r.x + r.w - bw - 6.0, r.y + 5.0, bw, r.h - 10.0}
-			if rect_contains(br, mx, my) do draw_rect(dl, br, th.active_fill, 7.0)
+			if !blocked && rect_contains(br, mx, my) do draw_rect(dl, br, th.active_fill, 7.0)
 			draw_text_centered_y(dl, label, br.x + 10.0, br, 12.5, th.text, .Medium)
-			g_limit_switch_r = br
-			g_limit_switch_len = copy(g_limit_switch_id[:], acc.id)
+			if focused {
+				g_limit_switch_r = rect_intersect(br, vp)
+				g_limit_switch_len = copy(g_limit_switch_id[:], acc.id)
+			}
 			act_w = bw + 6.0
 		}
 	}
@@ -908,7 +926,7 @@ limit_alerts_tick :: proc(app: ^App_State, br: ^Notify_Bridge) {
 	now := diri_now_unix()
 	for i in 0 ..< app.agent_count {
 		a := &app.agents[i]
-		if a.kind != .Chat || n >= MAX_AGENTS do continue
+		if row_kind(a) != .Chat || n >= MAX_AGENTS do continue
 		dt := app_store_thread_for_agent(app, i)
 		if dt == nil do continue
 		id := agent_id(a)

@@ -973,7 +973,7 @@ Close_Row :: struct {
 }
 
 // Closing from the phone is closing the tab on the Mac: a chat goes to the history, a note's file
-// stays, and while the app runs ⌘Z brings any of them back.
+// stays, and while the app runs ⌘Z brings them back. What runs in a terminal ends.
 @(private = "file")
 kill :: proc(res: ^Phone_Response, id: string, surface: Phone_Surface) {
 	if surface == .Chat {
@@ -1035,7 +1035,7 @@ transcript :: proc(r: ^Phone_Request, res: ^Phone_Response, id: string, surface:
 				if len(m.text) == 0 && i == n - 1 do continue // nothing said yet
 				if strings.builder_len(q.json) > len(`{"available":true,"turns":[`) do strings.write_byte(&q.json, ',')
 				strings.write_string(&q.json, m.from_user ? `{"role":"user","text":` : `{"role":"agent","text":`)
-				phone_json_str(&q.json, m.text)
+				phone_json_str(&q.json, m.from_user ? prompt_strip_side(m.text) : m.text)
 				if m.from_user do strings.write_string(&q.json, `,"turn":null}`)
 				else do fmt.sbprintf(&q.json, `,"turn":%d}`, turn)
 			}

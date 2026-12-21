@@ -237,7 +237,7 @@ resolve_codex_creds :: proc(s: ^Accounts_Store, acc: ^Account, home: string) -> 
 @(private = "file")
 resolve_gemini_creds :: proc(s: ^Accounts_Store, acc: ^Account, home: string) -> (slot: string, data: []u8, ok: bool) {
 	slot = "default"
-	live := fmt.tprintf("%s/.gemini/antigravity-cli/antigravity-oauth-token", home)
+	live := gemini_token_path(home)
 	if acc == nil {
 		d, lok := read_regular_small(live)
 		return slot, d, lok
@@ -252,6 +252,26 @@ resolve_gemini_creds :: proc(s: ^Accounts_Store, acc: ^Account, home: string) ->
 		}
 	}
 	d, sok := accounts_gemini_slot_token(s, acc)
+	return slot, d, sok
+}
+
+@(private = "file")
+resolve_grok_creds :: proc(s: ^Accounts_Store, acc: ^Account, home: string) -> (slot: string, data: []u8, ok: bool) {
+	slot = "default"
+	live := fmt.tprintf("%s/.grok/auth.json", home)
+	if acc == nil {
+		d, lok := read_regular_small(live)
+		return slot, d, lok
+	}
+	if rp.valid_slot(acc.id) do slot = acc.id
+	if s.active[.Grok] == acc.id {
+		if d, lok := read_regular_small(live); lok {
+			id, _ := accounts_grok_identity(d)
+			if len(acc.ident) == 0 || id == acc.ident do return slot, d, true
+			mem.zero_slice(d)
+		}
+	}
+	d, sok := read_regular_small(fmt.tprintf("%s/auth.json", accounts_slot_dir(s, acc)))
 	return slot, d, sok
 }
 
@@ -280,6 +300,7 @@ remote_auth_resolve :: proc(s: ^Accounts_Store, host: string, p: Agent_Provider)
 	case .Claude: slot, data, ok = resolve_claude_creds(s, acc, home)
 	case .Codex:  slot, data, ok = resolve_codex_creds(s, acc, home)
 	case .Gemini: slot, data, ok = resolve_gemini_creds(s, acc, home)
+	case .Grok:   slot, data, ok = resolve_grok_creds(s, acc, home)
 	}
 	if !ok || len(data) == 0 || len(data) > rp.SYNC_AUTH_MAX_BYTES {
 		return Remote_Auth_Payload{mode = .None, provider = p}
@@ -338,7 +359,8 @@ remote_auth_provider_for_tui :: proc(k: Tui_Agent_Kind) -> (Agent_Provider, bool
 	#partial switch k {
 	case .Claude: return .Claude, true
 	case .Codex:  return .Codex, true
-	case .Gemini: return .Gemini, true
+	case .Gemini, .Antigravity: return .Gemini, true // the token is Antigravity's
+	case .Grok, .Cursor: return .Grok, true
 	}
 	return .Claude, false
 }

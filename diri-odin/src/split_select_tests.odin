@@ -210,15 +210,19 @@ test_split_select_and_host_launch :: proc(t: ^testing.T) {
 
 	// 3. The other pane is focused: one drag focuses it and selects.
 	tpr := g_app.split_vis.pane_rects[1]
+	tm := term_compute_viewport_metrics(Rect{tpr.x, tpr.y + 44, tpr.w, tpr.h - 44})
 	tx := tpr.x + 14
-	ty := tpr.y + 44 + 30
+	ty := tm.oy + 1.5 * tm.cell_h // the second row, whatever the font's line height
 	sel_drag("term", tx, ty, tx + 110, ty)
 	testing.expect_value(t, g_app.active_agent, find_agent_idx_by_id(&g_app, shell_id))
 	tsel := term_extract_selected_text(ts, context.temp_allocator)
 	testing.expectf(t, strings.contains(tsel, "passed"), "terminal text selected (%q)", tsel)
-	for _ in 0 ..< 2 do sel_frame()
+	focus_split_pane(&g_app, si, 0) // a chat says where its words are while it is the focused pane
 	sc.offset = max(0, sc.content_h - vp.h)
+	for _ in 0 ..< 2 do sel_frame()
 	line2, text2, ok2 := sel_line("newline")
+	focus_split_pane(&g_app, si, 1)
+	for _ in 0 ..< 2 do sel_frame()
 	defer delete(text2)
 	if !testing.expect(t, ok2, "paragraph on screen") do return
 	sel_drag("back", line2.x - 2, line2.y + line2.h * 0.5, line2.x + line2.w + 2, line2.y + line2.h * 0.5)

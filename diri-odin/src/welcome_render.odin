@@ -113,37 +113,52 @@ wl_render_main :: proc(out: string) -> int {
 		wl.intro_t = t
 		wl_r_shot(fmt.tprintf("intro-%.1fs", t))
 	}
-	wl.intro_on = false
-	wl_r_settle()
-
-	for s in Wl_Section {
-		if !wl_section_here(s) do continue
-		wl_set_section(s)
-		wl_r_settle()
-		sc := wl_scene_for(s)
-		wl.scene_t = WL_SCENE_LEN[sc] > 0 ? WL_SCENE_KEYS[sc][2] : 3
-		wl.fade_t = 10
-		wl_r_shot(fmt.tprintf("chapter-%02d-%s", int(s) + 1, WL_SECTION_NAME[s]))
+	// The arrival (welcome_arrive.odin): the ribbon goes to the box as the rows show, frame by frame.
+	wl.intro_t = ARRIVE_AT - 1.0 / 60
+	for i := 0; i < 400 && (g_app.onboarding.active || g_arrive.on); i += 1 {
+		_ = wl_r_frame(nil, 1.0 / 60)
+		free_all(context.temp_allocator)
+		if g_arrive.on && g_arrive.flying && i % 4 == 0 do wl_r_png(fmt.tprintf("arrive-%03d", int(g_arrive.t * 1000)))
+		else if g_arrive.on && !g_arrive.flying && i % 8 == 0 do wl_r_png(fmt.tprintf("arrive-hold-%02d", i))
 	}
-
-	// Look: a preset, then "Your theme".
-	wl_set_section(.Look)
-	wl_look_pick_preset(.Rose_Pine)
-	wl_r_settle()
-	wl_r_shot("look-preset-rose-pine")
-	wl_activate(WL_ID_SWATCH_CUSTOM)
-	wl_r_settle()
-	wl_r_shot("look-your-theme")
-	wl_look_pick_preset(.Tokyo_Night)
-	wl.choices.mode = .Dark
-	wl.choices.sidebar_right = true
-	wl.choices.start_in = .Chat
-	wl_r_settle()
-
-	// Done: the app takes over, the imports run.
-	wl_activate(WL_ID_DONE)
-	wl_r_settle(90)
+	wl_r_settle(30)
 	wl_r_shot("after-done")
+
+	// The first line: a source pointed at, taken back, brought again; a theme pointed at.
+	fl_shot :: proc(kind: First_Line_Hit, v: int, name: string, click := false) {
+		for k in 0 ..< g_first.hit_n {
+			if g_first.hit_k[k] != kind || g_first.hit_v[k] != v do continue
+			r := g_first.hit_r[k]
+			_ = wl_r_frame({Event{kind = .Mouse_Move, x = r.x + r.w * 0.5, y = r.y + r.h * 0.5}}, 1.0 / 60)
+			if click {
+				_ = wl_r_frame({Event{kind = .Mouse_Down, x = r.x + r.w * 0.5, y = r.y + r.h * 0.5}, Event{kind = .Mouse_Up, x = r.x + r.w * 0.5, y = r.y + r.h * 0.5}}, 1.0 / 60)
+			}
+			wl_r_settle(20)
+			wl_r_shot(name)
+			return
+		}
+		fmt.eprintln("render-welcome: no", kind, v, "in the first line")
+	}
+	fl_shot(.Source, int(Wl_Source.Herdr), "line-point-source")
+	fl_shot(.Source, int(Wl_Source.Herdr), "line-source-off", click = true)
+	fl_shot(.Source, int(Wl_Source.Herdr), "line-source-on", click = true)
+	fl_shot(.Theme, int(Theme_Preset.Rose_Pine), "line-point-theme")
+	_ = wl_r_frame({Event{kind = .Mouse_Move, x = 10, y = 400}}, 1.0 / 60)
+	wl_r_settle(20)
+	g_wl_bk.phase = .Preview
+	g_wl_bk.manifest = Backup_Manifest{version = BACKUP_VERSION, source_home = "/Users/alice", chat_count = 14, term_count = 6, note_count = 3}
+	g_wl_bk.to_home = strings.clone("/Users/bob")
+	g_wl_bk.reloc = true
+	wl_r_settle(10)
+	wl_r_shot("line-backup-preview")
+	g_wl_bk = {}
+	g_app.dark_mode = false
+	themes_bump()
+	wl_r_settle(10)
+	wl_r_shot("line-light")
+	g_app.dark_mode = true
+	themes_bump()
+	wl_r_settle(10)
 
 	// Settings shows the choices: General (sidebar, language, new sessions), then Appearance.
 	_ = wl_r_frame({Event{kind = .Key_Down, key = .Comma, mods = MOD_CMD}}, 1.0 / 60)
@@ -152,7 +167,7 @@ wl_render_main :: proc(out: string) -> int {
 		append(&g_app.client.state.approval_rules, Approval_Rule{project = strings.clone("/Users/sam/code/atlas"), tool = strings.clone(tool)})
 	}
 	wtc_view_fixture(WTC_RENDER_FIXTURE) // worktree_cleanup_ui.odin
-	g_app.settings_tab = 0
+	g_app.settings_tab = .General
 	g_login.items[.App] = {status = .Off, busy = true} // no main loop here to bring macOS's answer
 	wl_r_settle()
 	wl_r_shot("settings-general")
@@ -171,11 +186,11 @@ wl_render_main :: proc(out: string) -> int {
 		_ = wtc_settings_click(&g_app, 1, 1)
 	}
 	settings_open_sub(&g_app, .None)
-	g_app.settings_tab = 1
+	g_app.settings_tab = .Appearance
 	wl_r_settle()
 	wl_r_shot("settings-appearance")
 	// Computer use: one permission still off, then everything set up. No real checks here.
-	g_app.settings_tab = SETTINGS_TAB_CUA
+	g_app.settings_tab = .Computer_Use
 	g_app.computer_use.status = .Ready
 	g_cua_set.looking, g_bext.in_flight = true, true
 	g_cua_set.ax, g_cua_set.sr, g_bext.status = .Granted, .Denied, .Not_Set_Up
@@ -193,7 +208,7 @@ wl_render_main :: proc(out: string) -> int {
 	_ = wl_r_frame(nil, 1.0 / 60)
 	wl_r_shot("settings-computer-use-learned")
 	// Phone access: off, the app's code, then a made-up pairing code.
-	g_app.settings_tab = SETTINGS_TAB_PHONE
+	g_app.settings_tab = .Phone
 	wl_r_phone(`{"enabled":false,"state":"off","link":""}`)
 	wl_r_settle()
 	wl_r_shot("settings-phone-off")
@@ -210,18 +225,18 @@ wl_render_main :: proc(out: string) -> int {
 	wl_r_shot("settings-phone-no-tailscale")
 	for l in ([]Locale{.ES, .ZH}) {
 		g_app.locale = l
-		g_app.settings_tab = SETTINGS_TAB_CUA
+		g_app.settings_tab = .Computer_Use
 		g_cua_set.sr, g_bext.status = .Denied, .Not_Set_Up
 		wl_r_settle()
 		wl_r_shot(fmt.tprintf("settings-computer-use-%v", l))
-		g_app.settings_tab = SETTINGS_TAB_PHONE
+		g_app.settings_tab = .Phone
 		g_phone_set.show_app = true
 		wl_r_settle()
 		wl_r_shot(fmt.tprintf("settings-phone-app-%v", l))
 	}
 	// About in the build that replaced Diri 1.0 (go_back.odin), in each language, light and dark.
 	go_back_init(wl_r.out, wl_r.out)
-	g_app.settings_tab = 0
+	g_app.settings_tab = .General
 	g_app.settings_scroll.offset = 1e6 // the bottom of General
 	for l in ([]Locale{.EN, .ES, .ZH}) do for dark in ([]bool{true, false}) {
 		g_app.locale, g_app.dark_mode = l, dark
@@ -344,7 +359,7 @@ cua_ob_render_main :: proc(out: string) -> int {
 		g_cua_set.sr = .Denied
 		g_cua_set.looking = true // prevent background spawn during headless capture
 		_ = wl_r_frame({Event{kind = .Key_Down, key = .Comma, mods = MOD_CMD}}, 1.0 / 60)
-		g_app.settings_tab = SETTINGS_TAB_CUA
+		g_app.settings_tab = .Computer_Use
 		wl_r_settle(20)
 		wl_r_shot(fmt.tprintf("08-settings-cua-%s", tag))
 		for g_app.beh.overlay_count > 0 do behavior_dismiss_top(&g_app.beh)
@@ -371,5 +386,111 @@ cua_ob_render_main :: proc(out: string) -> int {
 	}
 
 	fmt.printf("rendered cua onboarding shots into %s\n", out)
+	return 0
+}
+
+// `diri-odin --render-backup-flow OUT`: headless PNGs of the full Mac-to-Mac transfer flow
+// across Welcome onboarding and Settings › General › Transfer & backup (dark & light).
+backup_flow_render_main :: proc(out: string) -> int {
+	os.make_directory(out)
+	home := fmt.aprintf("%s/home", strings.trim_right(out, "/"))
+	if !strings.has_prefix(home, "/") || strings.has_prefix(home, "/tmp") || strings.has_prefix(home, "/private/tmp") {
+		fmt.eprintln("render-backup-flow: give an absolute OUT outside /tmp")
+		return 2
+	}
+	wl_mkdir_all(home)
+	os.set_env("HOME", home)
+
+	if !diri_os_headless_init(2.0, 1.0) {
+		fmt.eprintln("render-backup-flow: Metal unavailable")
+		return 1
+	}
+	wl_r.quads = diri_os_headless_quad_buf(&wl_r.cap)
+	wl_r.out = out
+	g_welcome_headless = true
+	app_init()
+	perf_init(replay = true)
+	themes_store_init(themes_default_path())
+	g_app.locale = .EN
+	g_app.dark_mode = true
+	g_themes.builtin_auto = false
+	g_themes.selected = -1
+
+	sample := Backup_Manifest{
+		version          = BACKUP_VERSION,
+		source_home      = "/Users/alice",
+		source_os        = "darwin",
+		app_version      = DEFAULT_APP_VERSION,
+		chat_count       = 14,
+		term_count       = 6,
+		note_count       = 3,
+		schedule_count   = 2,
+		transcript_count = 12,
+		worktree_count   = 2,
+		phone_included   = true,
+	}
+
+	// ── Part 1: New Mac — the first line under the new-chat page (empty Mac, no local installs) ──
+	welcome_open(&g_app, false)
+	wl.intro_on = false
+	wl_r_settle(120)
+	wl_r_shot("01-onboarding-fresh-mac-dark")
+
+	// Backup chosen with renamed home (/Users/alice -> /Users/bob)
+	g_wl_bk.phase = .Preview
+	g_wl_bk.manifest = sample
+	g_wl_bk.manifest.source_home = strings.clone(sample.source_home)
+	g_wl_bk.to_home = strings.clone("/Users/bob")
+	g_wl_bk.reloc = true
+	wl_r_settle()
+	wl_r_shot("02-onboarding-backup-preview-reloc-dark")
+
+	// Restored state with waiting worktrees notice
+	g_wl_bk.phase = .Restored
+	g_wl_bk.pending_wt = 2
+	wl_r_settle()
+	wl_r_shot("03-onboarding-backup-restored-dark")
+
+	// Light, with local sources found too, and the backup preview
+	wl_make_fixture(home)
+	wl_plan_destroy(&wl.plan)
+	wl.plan = wl_plan_scan(home)
+	wl.plan_ready = true
+	g_app.dark_mode = false
+	themes_bump()
+	g_wl_bk.phase = .Preview
+	wl_r_settle()
+	wl_r_shot("04-onboarding-backup-preview-light")
+	g_wl_bk.phase = .Idle
+	wl_r_settle()
+	wl_r_shot("04b-onboarding-sources-light")
+
+	// Open Settings › General
+	first_line_end(&g_app)
+	g_app.onboarding_completed = true
+	g_app.dark_mode = true
+	wl_r_settle()
+	_ = wl_r_frame({Event{kind = .Key_Down, key = .Comma, mods = MOD_CMD}}, 1.0 / 60)
+	g_app.settings_tab = .General
+	g_app.settings_scroll.offset = 1e6
+	wl_r_settle()
+	wl_r_shot("05-settings-general-row-dark")
+
+	// Settings › General › Transfer & backup — Exported state (Old Mac)
+	settings_open_sub(&g_app, .Backup)
+	backup_ui_set_render_state(false, {}, "", 0, "Saved backup (412 KB) — 14 chats, 6 terminals, 3 notes, 2 schedules, 12 transcripts, 2 worktrees", false)
+	wl_r_settle()
+	wl_r_shot("06-settings-export-done-dark")
+
+	// Settings › General › Transfer & backup — Import preview + relocation + waiting worktrees (Dark + Light)
+	backup_ui_set_render_state(true, sample, "/Users/bob", 2, "", false)
+	wl_r_settle()
+	wl_r_shot("07-settings-import-reloc-dark")
+
+	g_app.dark_mode = false
+	wl_r_settle()
+	wl_r_shot("08-settings-import-reloc-light")
+
+	fmt.printf("rendered backup flow into %s\n", out)
 	return 0
 }

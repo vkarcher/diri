@@ -37,9 +37,11 @@ live_test_begin :: proc(l: ^Live_Test) -> (th: ^Store_Thread, job: ^Daemon_Job) 
 
 @(private = "file")
 live_test_end :: proc(l: ^Live_Test) {
-	if fd := l.d.jobs[0].stdin_fd; fd > 0 do posix.close(posix.FD(fd))
+	if len(l.d.jobs) > 0 {
+		if fd := l.d.jobs[0].stdin_fd; fd > 0 do posix.close(posix.FD(fd))
+		l.d.jobs[0].stdin_fd = -1
+	}
 	posix.close(l.in_r)
-	l.d.jobs[0].stdin_fd = -1
 	for &j in l.d.jobs do daemon_job_destroy(&j)
 	delete(l.d.jobs)
 	store_state_destroy(&l.d.state)
@@ -178,6 +180,64 @@ test_live_claude_steer_spares_subagents :: proc(t: ^testing.T) {
 	testing.expect_value(t, live_choose(d, &d.state.threads[0], spec, "", true), Send_Choice.Restart)
 }
 
+// What Claude 2.1.352 sends for a command and a monitor left running, beside a subagent.
+@(test)
+test_live_claude_names_its_commands :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	_, _ = live_test_begin(&l)
+	defer live_test_end(&l)
+	d := &l.d
+	feed(&l, replay("m-one"), `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent","description":"Read the docs","start_time":1797711680000},{"task_id":"b2pp6afq0","run_id":"r","task_type":"local_bash","description":"Build the Mac app","start_time":1797711689983},{"task_id":"b1hvserkn","task_type":"local_bash","description":" Release\nchecks ","start_time":1797711691405},{"task_id":"b3","task_type":"local_bash"}]}`)
+	feed(&l, says("Started."), TURN_OVER)
+	th := &d.state.threads[0]
+	live_sync_thread(d, th)
+	testing.expect(t, !th.running && th.background)
+	testing.expect(t, !th.only_commands, "a subagent is still at work")
+	left := th.commands
+	want := [?]Live_Command{{"Build the Mac app", 1797711689}, {"Release checks", 1797711691}, {"", 0}}
+	for w in want {
+		c, ok := live_command_next(&left)
+		testing.expect(t, ok)
+		testing.expect_value(t, c, w)
+	}
+	_, more := live_command_next(&left)
+	testing.expect(t, !more)
+
+	// An update of the app keeps them.
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, `{"x":1`)
+	live_handoff_write(&sb, &d.jobs[0])
+	strings.write_byte(&sb, '}')
+	v, err := json.parse(sb.buf[:], allocator = context.temp_allocator)
+	testing.expect(t, err == nil, strings.to_string(sb))
+	back: Daemon_Job
+	live_handoff_read(v.(json.Object), &back)
+	defer live_destroy(&back.live)
+	testing.expect_value(t, back.live.commands, d.jobs[0].live.commands)
+
+	// Never saved, and gone when they end.
+	disk := strings.builder_make(context.temp_allocator)
+	store_state_write_json(&disk, &d.state, false)
+	testing.expect(t, !strings.contains(strings.to_string(disk), "Build the Mac app"))
+
+	// Its subagent done, all that is left are commands: the agent's turn is over, and the apps are told.
+	feed(&l, `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b2pp6afq0","task_type":"local_bash","description":"pnpm dev","start_time":1797711689983}]}`)
+	live_sync_thread(d, &d.state.threads[0])
+	testing.expect(t, d.state.threads[0].background && d.state.threads[0].only_commands)
+	apps := strings.builder_make(context.temp_allocator)
+	store_state_write_json(&apps, &d.state, true)
+	testing.expect(t, strings.contains(strings.to_string(apps), `"only_commands":true`))
+	disk2 := strings.builder_make(context.temp_allocator)
+	store_state_write_json(&disk2, &d.state, false)
+	testing.expect(t, !strings.contains(strings.to_string(disk2), "only_commands"), "never saved")
+
+	feed(&l, `{"type":"system","subtype":"background_tasks_changed","tasks":[]}`)
+	live_sync_thread(d, &d.state.threads[0])
+	testing.expect_value(t, d.state.threads[0].commands, "")
+	testing.expect(t, !d.state.threads[0].only_commands)
+}
+
 // Resumed after a Stop, Claude first reports on the subagents that were stopped.
 @(test)
 test_live_claude_resume_after_stop :: proc(t: ^testing.T) {
@@ -205,6 +265,7 @@ test_live_handoff_roundtrip :: proc(t: ^testing.T) {
 	feed(&l, TURN_OVER)
 	_ = daemon_submit(&l.d, 0, model_spec_by_id("claude-opus-5-5"), "two \"quoted\"", "", nil)
 	job = &l.d.jobs[0]
+	job.live.msgs[1].no_resend = true
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, `{"x":1`)
 	live_handoff_write(&sb, job)
@@ -215,7 +276,7 @@ test_live_handoff_roundtrip :: proc(t: ^testing.T) {
 	live_handoff_read(v.(json.Object), &back)
 	defer live_destroy(&back.live)
 	testing.expect_value(t, len(back.live.msgs), 2)
-	testing.expect(t, back.live.msgs[0].taken && !back.live.msgs[1].taken)
+	testing.expect(t, back.live.msgs[0].taken && !back.live.msgs[1].taken && back.live.msgs[1].no_resend)
 	testing.expect_value(t, back.live.msgs[1].key, job.live.msgs[1].key)
 	testing.expect_value(t, back.live.msgs[1].idx, 3)
 	testing.expect(t, back.live.ready && back.live.fresh && !back.live.idle && back.live.bg == 1 && back.live.way == .Claude_Stdin)
@@ -308,7 +369,7 @@ test_live_acp_second_prompt :: proc(t: ^testing.T) {
 		job := live_test_begin_as(l, model)
 		job.acp = new(Acp_Run)
 		r := job.acp
-		r.phase, r.session_id, r.next_id, r.prompt_id, r.thought_step, r.provider = .Prompt, strings.clone("s"), 10, 9, -1, job.provider
+		r.phase, r.session_id, r.next_id, r.thought_step, r.provider = Acp_Prompt{id = 9}, strings.clone("s"), 10, -1, job.provider
 		return job
 	}
 
@@ -325,7 +386,8 @@ test_live_acp_second_prompt :: proc(t: ^testing.T) {
 		job.pid = 1 << 30
 		acp_job_tick(d, job)
 		testing.expect(t, d.state.threads[0].running, "a short pause is not the end")
-		job.acp.quiet_ms -= LIVE_QUIET_MS + 1
+		turn := &job.acp.phase.(Acp_Prompt)
+		turn.quiet_ms -= LIVE_QUIET_MS + 1
 		acp_job_tick(d, job)
 		job.pid = 0
 		testing.expect(t, !d.state.threads[0].running && job.stdin_fd > 0)
@@ -336,6 +398,66 @@ test_live_acp_second_prompt :: proc(t: ^testing.T) {
 		th := &d.state.threads[0]
 		testing.expect_value(t, th.messages[1].text, "On it.")
 		testing.expect_value(t, th.messages[3].text, "Two.")
+	}
+	// agy 1.6 as recorded: a command in the background stays in_progress and holds the request open.
+	command :: proc(update, status, output: string) -> string {
+		return fmt.tprintf(`{{"method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"%s","toolCallId":"bg","title":"tail -n 15","kind":"execute","status":"%s","rawInput":{{"CommandLine":"tail -n 15"}},"rawOutput":"%s"}}}}}}`, update, status, output)
+	}
+	USAGE :: `{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":20517,"size":1048576}}}`
+	quiet_tick :: proc(d: ^Daemon) { // LIVE_QUIET_MS of silence
+		job := &d.jobs[0]
+		if p, on := &job.acp.phase.(Acp_Prompt); on && p.quiet_ms > 0 do p.quiet_ms -= LIVE_QUIET_MS + 1
+		job.pid = 1 << 30
+		acp_job_tick(d, job)
+		job.pid = 0
+	}
+	{ // A command that never ends does not hold the reply, or what waits for it.
+		l: Live_Test
+		_ = begin(&l, "gemini-3.1-pro-high")
+		defer live_test_end(&l)
+		d := &l.d
+		spec := model_spec_by_id("gemini-3.1-pro-high")
+		append(&d.state.threads[0].queued, Queued_Message{prompt = strings.clone("waiting")})
+		feed(&l, says_as("1", "Looking."), USAGE, command("tool_call", "in_progress", ""))
+		quiet_tick(d)
+		testing.expect(t, d.state.threads[0].running, "a command in the foreground is the turn")
+		feed(&l, says_as("2", "The table."))
+		quiet_tick(d)
+		testing.expect(t, d.state.threads[0].running, "the response is not complete: a tool call may follow")
+		feed(&l, USAGE, command("tool_call_update", "in_progress", "a line"))
+		quiet_tick(d)
+		th := &d.state.threads[0]
+		testing.expect(t, !th.running && d.jobs[0].stdin_fd > 0, "reply over, command runs on")
+		testing.expect(t, d.jobs[0].live.drain, "what waited goes out")
+		queued_message_destroy(&th.queued[0])
+		clear(&th.queued)
+
+		testing.expect_value(t, daemon_submit(d, 0, spec, "two", "", nil), Send_Choice.Live)
+		w := live_test_written(&l)
+		testing.expect(t, strings.contains(w, `"session/prompt"`) && strings.contains(w, `"text":"two"`), w)
+		feed(&l, says_as("3", "Two."), USAGE)
+		quiet_tick(d)
+		th = &d.state.threads[0]
+		testing.expect(t, !th.running, "the next reply ends too")
+
+		// It ends at last: its row is settled where it is, and both replies stay as they were.
+		feed(&l, command("tool_call_update", "completed", "done"))
+		th = &d.state.threads[0]
+		testing.expect(t, !th.running)
+		testing.expect_value(t, len(th.messages), 4)
+		testing.expect_value(t, th.messages[1].text, "The table.")
+		testing.expect_value(t, th.messages[3].text, "Two.")
+		testing.expect_value(t, len(th.messages[3].steps), 0)
+		running := 0
+		for m in th.messages[1].step_meta do if m.status == .Running do running += 1
+		testing.expect_value(t, running, 0)
+
+		// What the agent says about it is a message of its own.
+		feed(&l, says_as("4", "It finished."))
+		th = &d.state.threads[0]
+		testing.expect_value(t, len(th.messages), 5)
+		testing.expect_value(t, th.messages[3].text, "Two.")
+		testing.expect_value(t, th.messages[4].text, "It finished.")
 	}
 	{ // OpenCode reads the second prompt at its next step; the running step stays in the first reply.
 		l: Live_Test
@@ -379,12 +501,10 @@ test_live_composer_truth :: proc(t: ^testing.T) {
 	testing.expect(t, thread_composer(app, &th, opus).busy)
 	th.background, th.running, th.live_ok = false, true, true
 	c = thread_composer(app, &th, opus)
-	testing.expect(t, c.busy && c.stop && c.mode == .Queue && !c.no_steer)
-	app.followup_mode = .Steer
-	testing.expect_value(t, thread_composer(app, &th, opus).mode, Followup_Mode.Steer)
+	testing.expect(t, c.busy && c.stop && !c.no_steer)
 	th.live_ok, th.steer_ok = false, false // a steer would end a subagent, so it waits
 	c = thread_composer(app, &th, opus)
-	testing.expect(t, c.mode == .Queue && c.no_steer)
+	testing.expect(t, c.no_steer)
 }
 
 // PNGs: odin test ... -define:LIVE_PNG_OUT=<dir> -define:ODIN_TEST_NAMES=diri.test_live_composer_png
@@ -399,15 +519,12 @@ test_live_composer_png :: proc(t: ^testing.T) {
 	os.make_directory(LIVE_PNG_OUT)
 	app := &g_app
 	spec := model_spec_by_id("claude-opus-5-5")
-	Shot :: struct {label, draft: string, th: Store_Thread, queued: bool, steer: bool}
+	Shot :: struct {label, draft: string, th: Store_Thread}
 	shots := [?]Shot{
-		{"Idle", "", {}, false, false},
-		{"Only subagents running", "", {background = true, live_ok = true}, false, false},
-		{"Only subagents running, with a draft", "and check the tests too", {background = true, live_ok = true}, false, false},
-		{"Main agent working, with a draft", "and check the tests too", {running = true, live_ok = true}, false, false},
-		{"Main agent working, steering a draft", "and check the tests too", {running = true, live_ok = true}, false, true},
-		{"Main agent working, one queued", "", {running = true, live_ok = true}, true, false},
-		{"Steering would end a subagent, one queued", "and check the tests too", {running = true}, true, false},
+		{"Idle", "", {}},
+		{"Only subagents running", "", {background = true, live_ok = true}},
+		{"Only subagents running, with a draft", "and check the tests too", {background = true, live_ok = true}},
+		{"Main agent working, with a draft", "and check the tests too", {running = true, live_ok = true}},
 	}
 	for dark in ([2]bool{true, false}) {
 		qcap: i32
@@ -422,20 +539,16 @@ test_live_composer_png :: proc(t: ^testing.T) {
 			field_clear(&app.composer_field)
 			_ = field_append_text(&app.composer_field, s.draft, true)
 			app.client.has_state = true
-			app.followup_mode = s.steer ? .Steer : .Queue
 			draw_text(&dl, s.label, 20, y, 11.5, th.text_muted, .Regular)
-			y += 18 + (s.queued ? 44 : 0)
+			y += 18
 			r := Rect{20, y, W - 40, 72}
 			c := thread_composer(app, &s.th, spec)
-			qs := [?]Queued_Message{{prompt = "then update the changelog"}}
-			if s.queued do _ = draw_composer_queue_tray(&dl, r, qs[:], c, &th, -1, -1, true, &app.composer_followup_hit)
 			ph := c.busy ? tr(.EN, .Followup_Placeholder) : tr(.EN, .Reply_Placeholder)
 			ime: [4]f32
-			_, _, _, _ = draw_ff_input_message(&dl, r, &app.composer_field, ph, "Claude Opus 5.5", spec.logo_id, c.stop, false, false, 1, &th, .Default, -1, -1, true, &ime, nil, nil, &app.voice, &app.composer_voice_hit, c.mode, s.queued ? 1 : 0, &app.composer_followup_hit, c.no_steer)
+			_, _, _, _ = draw_ff_input_message(&dl, r, &app.composer_field, ph, "Claude Opus 5.5", spec.logo_id, c.stop, false, false, 1, &th, .Default, -1, -1, true, &ime, nil, nil, &app.voice, &app.composer_voice_hit)
 			y += 72 + 16
 		}
 		field_clear(&app.composer_field)
-		app.followup_mode = .Queue
 		bg := th.surfaces[0]
 		bg[3] = 1
 		path := fmt.tprintf("%s/composer-%s.png", LIVE_PNG_OUT, dark ? "dark" : "light")
@@ -672,8 +785,8 @@ test_reply_run_actions_png :: proc(t: ^testing.T) {
 			msg_actions_assistant_row(&dl, &g_app, &th_data, mi, Rect{rx, run_y_start, rw, cy - run_y_start}, cy - REPLY_META_H, rx, rw, vp, &th, mx, my, false)
 		}
 	}
-	// Exactly one action bar (5 buttons + 1 timestamp = 6 hits), all belonging to mi == 3.
-	testing.expect_value(t, g_msg_act.hit_count, 6)
+	// Exactly one action bar (Copy + the time = 2 hits), all belonging to mi == 3.
+	testing.expect_value(t, g_msg_act.hit_count, 2)
 	for i in 0 ..< g_msg_act.hit_count do testing.expect_value(t, g_msg_act.hits[i].mi, 3)
 	bg := th.surfaces[0]
 	bg[3] = 1
@@ -938,7 +1051,7 @@ test_live_claude_prompt_suggestion :: proc(t: ^testing.T) {
 	l: Live_Test
 	th, job := live_test_begin(&l)
 	defer live_test_end(&l)
-	c := Daemon_Client{fd = -1}
+	c: Daemon_Client
 	peer := ac_connect(&c)
 	if !testing.expect(t, peer >= 0) do return
 	defer daemon_client_destroy(&c)
@@ -963,6 +1076,32 @@ test_live_claude_prompt_suggestion :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.state.threads[0].suggestion, "Review the diff")
 	testing.expect_value(t, th.messages[1].text, "Done.")
 	testing.expect(t, job.stdin_fd < 0 && !job.live.await_suggestion)
+}
+
+// A Claude started while you typed (daemon_prewarm.odin) has already said something, and only then is
+// the message read. The line that says so must not be joined to what was said before.
+@(test)
+test_warm_claude_keeps_its_first_line :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	th, job := live_test_begin(&l)
+	defer live_test_end(&l)
+	hear :: proc(l: ^Live_Test, job: ^Daemon_Job, s: string) {
+		from := len(job.out_buf)
+		append(&job.out_buf, s)
+		daemon_read_job_lines(&l.d, job, from)
+	}
+	append(&job.out_buf, `{"type":"control_response","response":{"subtype":"success","request_id":"diri-init","response":{}}}` + "\n" + `{"type":`)
+	daemon_read_job_lines(&l.d, job, 0) // taken over, as daemon_launch_thread_turn does
+	testing.expect_value(t, string(job.out_buf[:]), `{"type":`)
+	clear(&job.out_buf)
+	hear(&l, job, replay("m-one")[:20])
+	testing.expect(t, !job.live.ready)
+	hear(&l, job, strings.concatenate({replay("m-one")[20:], "\n"}, context.temp_allocator))
+	testing.expect(t, job.live.ready && len(job.out_buf) == 0, "it has read the message")
+	hear(&l, job, strings.concatenate({says("Done."), "\n", TURN_OVER, "\n"}, context.temp_allocator))
+	testing.expect(t, job.live.turn_ended, "the turn ends")
+	testing.expect_value(t, th.messages[1].text, "Done.")
 }
 
 @(private = "file")
@@ -1051,123 +1190,121 @@ test_queue_edit_keeps_the_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, queue_prompts(th), "z a b2 c")
 }
 
-// The list above the composer: newest in view, the rest a scroll away, buttons only under the pointer.
-@(test)
-test_queue_list :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	app := new(App_State)
-	defer free(app)
-	th := Store_Thread{id = "t-list"}
-	defer delete(th.queued)
-	for i in 0 ..< 7 do append(&th.queued, Queued_Message{id = fmt.tprintf("q%d", i), prompt = "p"})
-	defer queue_tray_sync(app, nil, 600)
-	quads := make([]Quad, 4096, context.temp_allocator)
-	theme := theme_build(.Neutral, true, false)
-	hit := &app.composer_followup_hit
-	draw :: proc(app: ^App_State, th: ^Store_Thread, quads: []Quad, theme: ^Theme, c: Composer_Send, mx: f32 = -1, my: f32 = -1) {
-		dl := Draw_List{quads = raw_data(quads), cap = i32(len(quads))}
-		queue_tray_sync(app, th, 800)
-		_ = draw_composer_queue_tray(&dl, Rect{0, 700, 600, 72}, th.queued[:], c, theme, mx, my, false, &app.composer_followup_hit)
-	}
-	busy := Composer_Send{busy = true}
-	draw(app, &th, quads, &theme, busy)
-	testing.expect_value(t, hit.row_count, QUEUE_ROWS)
-	testing.expect_value(t, hit.rows[QUEUE_ROWS - 1].queue_idx, 6) // the one just written
-	for r in hit.rows[:hit.row_count] do testing.expect(t, r.steer_r.w == 0 && r.remove_r.w == 0, "no buttons at rest")
+// ── The person and an agent their chat sent (family_daemon.odin) ─────────────
 
-	last := hit.rows[QUEUE_ROWS - 1].row_r
-	px, py := last.x + 30, last.y + 14
-	draw(app, &th, quads, &theme, busy, px, py)
-	testing.expect(t, hit.rows[QUEUE_ROWS - 1].steer_r.w > 0 && hit.rows[QUEUE_ROWS - 1].remove_r.w > 0, "the last one can go now")
-	testing.expect_value(t, hit.rows[0].steer_r.w, 0)
-
-	testing.expect(t, queue_tray_wheel(app, px, py, 900))
-	draw(app, &th, quads, &theme, busy)
-	testing.expect_value(t, hit.rows[0].queue_idx, 0)
-	first := hit.rows[0].row_r
-	// The agent can't take messages now: the first is already first.
-	draw(app, &th, quads, &theme, {busy = true, no_steer = true}, first.x + 30, first.y + 14)
-	testing.expect(t, hit.rows[0].steer_r.w == 0 && hit.rows[0].remove_r.w > 0)
-	// Stopped: one Send now in sight, on the first.
-	th.queue_held = true
-	draw(app, &th, quads, &theme, {})
-	testing.expect(t, hit.rows[0].steer_r.w > 0 && hit.rows[1].steer_r.w == 0)
-
-	append(&th.queued, Queued_Message{id = "q7", prompt = "p"})
-	draw(app, &th, quads, &theme, busy)
-	testing.expect_value(t, hit.rows[hit.row_count - 1].queue_idx, 7) // a new one comes into view
-	resize(&th.queued, 2)
-	draw(app, &th, quads, &theme, busy)
-	testing.expect_value(t, hit.row_count, 2)
-	testing.expect(t, !queue_tray_wheel(app, hit.tray_r.x + 30, hit.tray_r.y + 10, 90), "nothing hidden: the chat scrolls")
+// "t-live" becomes the child of "t-par", working on what that chat's agent gave it.
+@(private = "file")
+family_begin :: proc(l: ^Live_Test) -> (parent: ^Store_Thread) {
+	_, _ = live_test_begin(l)
+	append(&l.d.state.threads, Store_Thread{id = strings.clone("t-par"), title = strings.clone("Redesign"), model_id = strings.clone("claude-opus-5-5"), group_idx = -1})
+	ch := &l.d.state.threads[0]
+	ch.parent_id, ch.task_by, ch.turn_by = strings.clone("t-par"), strings.clone("t-par"), strings.clone("t-par")
+	return &l.d.state.threads[1]
 }
 
-// PNGs of the list in a chat: odin test ... -define:LIVE_PNG_OUT=<dir> -define:ODIN_TEST_NAMES=diri.test_queue_list_png
-@(test)
-test_queue_list_png :: proc(t: ^testing.T) {
-	when LIVE_PNG_OUT == "" do return
-	defer free_all(context.temp_allocator)
-	testing.expect(t, diri_os_headless_init(2.0, 1.0), "Metal headless")
-	os.make_directory(LIVE_PNG_OUT)
-	app := &g_app
-	prompts := [?]string{"Update the changelog", "Check that the import still works with empty files", "Rename the settings page", "Run the tests on Linux too", "Use the new icon in the toolbar", "Then open a pull request"}
-	Shot :: struct {name: string, n: int, comp: Composer_Send, held: bool, hover: int, slide: f32}
-	busy := Composer_Send{busy = true, stop = true}
-	shots := [?]Shot{
-		{"one", 1, busy, false, -1, 0}, {"rest", 3, busy, false, -1, 0}, {"hover", 3, busy, false, 2, 0}, {"many", 6, busy, false, 5, 0},
-		{"first", 3, {busy = true, stop = true, no_steer = true}, false, 2, 0}, {"paused", 3, {}, true, -1, 0},
-		{"slide-0", 3, busy, false, -1, 0}, {"slide-1", 3, busy, false, -1, 0.02}, {"slide-2", 3, busy, false, -1, 0.04}, {"slide-3", 3, busy, false, -1, 0.06}, {"slide-4", 3, busy, false, -1, 0.3},
-	}
-	W, H :: f32(760), f32(400)
-	for dark in ([2]bool{true, false}) do for &s, si in shots {
-		qcap: i32
-		quads := diri_os_headless_quad_buf(&qcap)
-		dl := Draw_List{quads = quads, cap = qcap}
-		th := theme_build(.Neutral, dark, false)
-		draw_rect(&dl, Rect{0, 0, W, H}, th.surfaces[0], 0)
-		draw_rect(&dl, Rect{0, 0, W, H}, th.surfaces[1], 0)
-		ask := "Make the CSV import handle quoted line breaks"
-		aw := measure_text(ask, 14) + 28
-		draw_surface(&dl, Rect{W - 40 - aw, 16, aw, 40}, 2, USER_BUBBLE_R, &th, 0)
-		draw_text(&dl, ask, W - 26 - aw, 41, 14, th.text)
-		draw_text(&dl, "The parser splits on every newline, so a quoted cell with a line break ends its row early.", 40, 88, 14, th.text)
-		draw_text(&dl, "I'm moving the split after the quote scan and adding two fixtures.", 40, 110, 14, th.text)
-		r := Rect{32, H - 14 - 76, W - 64, 76}
+@(private = "file")
+family_op :: proc(l: ^Live_Test, op, body: string) {
+	v, err := json.parse(transmute([]u8)fmt.tprintf(`{{"op":"%s",%s}}`, op, body), allocator = context.temp_allocator)
+	if err == .None do daemon_fam_op(&l.d, op, v.(json.Object))
+}
 
-		st := Store_Thread{id = s.slide > 0 ? "slide" : fmt.tprintf("shot-%d", si), queue_held = s.held}
-		defer delete(st.queued)
-		for i in 0 ..< s.n do append(&st.queued, Queued_Message{id = fmt.tprintf("q%d", i), prompt = prompts[i]})
-		mx, my: f32 = -1, -1
-		if s.hover >= 0 do mx, my = r.x + 400, r.y - QUEUE_PAD - (f32(s.n - s.hover) - 0.5) * QUEUE_ROW_H
-		if s.slide > 0 { // the last was put first: the same list before, then `slide` seconds on
-			g_queue_motion = true
-			app.elapsed_sec = 10
-			q0 := dl.count
-			queue_tray_sync(app, nil, 800)
-			queue_tray_sync(app, &st, 800)
-			_ = draw_composer_queue_tray(&dl, r, st.queued[:], s.comp, &th, -1, -1, false, &app.composer_followup_hit)
-			last := pop(&st.queued)
-			inject_at(&st.queued, 0, last)
-			for k := f32(0); k < s.slide; k += 0.01 {
-				dl.count = q0
-				app.elapsed_sec += 0.01
-				queue_tray_sync(app, &st, 800)
-				_ = draw_composer_queue_tray(&dl, r, st.queued[:], s.comp, &th, -1, -1, false, &app.composer_followup_hit)
-			}
-			g_queue_motion = false
-			app.elapsed_sec = 0
-		} else {
-			queue_tray_sync(app, &st, 800)
-			_ = draw_composer_queue_tray(&dl, r, st.queued[:], s.comp, &th, mx, my, false, &app.composer_followup_hit)
+// Words for a working child reach it, show in both chats, and its result is still its parent's.
+@(test)
+test_family_send_keeps_the_parents_task :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	_ = family_begin(&l)
+	defer live_test_end(&l)
+	feed(&l, replay("m-one"), says("Looking."))
+	_ = live_test_written(&l)
+	family_op(&l, "family_send", `"parent_session_id":"t-par","child_session_id":"t-live","prompt":"Use metric"`)
+
+	w := live_test_written(&l)
+	testing.expect(t, strings.contains(w, "Use metric"), w)
+	p, ch := &l.d.state.threads[1], &l.d.state.threads[0]
+	if !testing.expect_value(t, len(p.messages), 2) do return
+	testing.expect_value(t, p.messages[0].text, "Use metric")
+	testing.expect(t, p.messages[0].from_user && p.messages[0].mention.direct && p.messages[0].mention.child_thread_id == "t-live")
+	testing.expect(t, p.messages[1].mention.pending && p.messages[1].mention.direct, "its answer comes back under it")
+	testing.expect_value(t, ch.task_by, "t-par")
+	mine := false
+	for &m in ch.messages do if m.from_user && m.text == "Use metric" do mine = !fam_is_from_parent(&m)
+	testing.expect(t, mine, "in its own chat it is from the person")
+
+	// What came of it is still the parent's.
+	ch.running = false
+	ch.turn_by = len(ch.turn_by) == 0 ? strings.clone("t-par") : ch.turn_by
+	_ = group_settle_child_turn(&l.d.state, "t-live", "Done, in grams.", 4, "")
+	testing.expect(t, !p.messages[1].mention.pending && p.messages[1].mention.relay, "the parent's agent is owed it")
+}
+
+// Its quotes and files have one numbering in both chats, also with no file at all.
+@(test)
+test_family_send_numbers_quotes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	_ = family_begin(&l)
+	defer live_test_end(&l)
+	feed(&l, replay("m-one"), says("Looking.")) // live turn ready: steers go over the test pipe, never spawning claude
+	_ = live_test_written(&l)
+	family_op(&l, "family_send", `"parent_session_id":"t-par","child_session_id":"t-live","prompt":"Read\n\n> [1]\n> Use 8 px.\n\nand [File 2]","attachments":["/tmp/a.md"]`)
+	family_op(&l, "family_send", `"parent_session_id":"t-par","child_session_id":"t-live","prompt":"No,\n\n> [1]\n> Use 6 px."`)
+	testing.expect_value(t, len(l.d.jobs), 1)
+	testing.expect_value(t, l.d.jobs[0].pid, i32(0))
+	for th in l.d.state.threads[:2] {
+		n := 0
+		for &m in th.messages do if m.from_user && strings.contains(m.text, "> [1]\n") {
+			testing.expect_value(t, m.att_refs, ATT_REFS_V3)
+			testing.expect_value(t, user_msg_quote_mask(&m), u32(1 << 1))
+			if len(m.attachments) > 0 do testing.expect_value(t, user_msg_ref_mask(&m), u32(1))
+			n += 1
 		}
-		ime: [4]f32
-		field_clear(&app.composer_field)
-		spec := model_spec_by_id("claude-opus-5-5")
-		_, _, _, _ = draw_ff_input_message(&dl, r, &app.composer_field, tr(.EN, s.comp.busy ? .Followup_Placeholder : .Reply_Placeholder), "Claude Opus 5.5", spec.logo_id, s.comp.stop, false, false, 1, &th, .Default, -1, -1, true, &ime, nil, nil, &app.voice, &app.composer_voice_hit, .Queue, s.n, &app.composer_followup_hit, false)
-		bg := th.surfaces[0]
-		bg[3] = 1
-		path := fmt.tprintf("%s/list-%s-%s.png", LIVE_PNG_OUT, s.name, dark ? "dark" : "light")
-		testing.expect(t, diri_os_headless_render_png(strings.clone_to_cstring(path, context.temp_allocator), dl.count, W, H, &bg[0]), path)
+		for &q in th.queued do if strings.contains(q.prompt, "> [1]\n") do n += 1
+		testing.expect_value(t, n, 2)
 	}
-	queue_tray_sync(app, nil, 600)
+}
+
+// Only the chat that opened it may write to it this way, and only words.
+@(test)
+test_family_send_refuses :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	_ = family_begin(&l)
+	defer live_test_end(&l)
+	_ = live_test_written(&l)
+	for body in ([]string{
+		`"parent_session_id":"t-other","child_session_id":"t-live","prompt":"hi"`,
+		`"parent_session_id":"t-par","child_session_id":"t-live","prompt":"  "`,
+		`"parent_session_id":"t-par","child_session_id":"t-gone","prompt":"hi"`,
+		`"parent_session_id":"t-live","child_session_id":"t-par","prompt":"hi"`, // not a child
+	}) {
+		family_op(&l, "family_send", body)
+		testing.expect_value(t, live_test_written(&l), "")
+		testing.expect_value(t, len(l.d.state.threads[1].messages), 0)
+	}
+	family_op(&l, "family_continue", `"child_session_id":"t-live"`)
+	testing.expect_value(t, live_test_written(&l), "") // it is working: nothing to go on with
+}
+
+// Stopped is remembered until its next turn, and through a restart.
+@(test)
+test_family_stopped_until_the_next_turn :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	s: Store_State
+	store_state_init(&s)
+	defer store_state_destroy(&s)
+	append(&s.threads, Store_Thread{id = strings.clone("t-1"), title = strings.clone("One"), parent_id = strings.clone("t-0"), stopped = true, group_idx = -1})
+	append(&s.threads[0].messages, Store_Message{from_user = true, text = strings.clone("Brief"), mention = fam_from_mention(&s.threads[0], "t-0")})
+	sb := strings.builder_make(context.temp_allocator)
+	store_state_write_json(&sb, &s)
+	val, err := json.parse(transmute([]u8)strings.to_string(sb), allocator = context.temp_allocator)
+	testing.expect(t, err == .None)
+	back: Store_State
+	store_state_init(&back)
+	defer store_state_destroy(&back)
+	store_state_parse_obj(val.(json.Object), &back)
+	testing.expect(t, back.threads[0].stopped)
+	testing.expect(t, fam_is_from_parent(&back.threads[0].messages[0]), "the brief still says who it is from")
+	fam_turn_started(&back.threads[0], "")
+	testing.expect(t, !back.threads[0].stopped)
 }

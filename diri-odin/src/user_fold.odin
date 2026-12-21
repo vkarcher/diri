@@ -1,6 +1,7 @@
 package diri
 
 import "core:math"
+import "core:math/bits"
 
 // ── Long sent messages: shown short, with "Show more" ────────────────────────
 //
@@ -126,10 +127,21 @@ user_bubble_draw_content :: proc(
 		}
 	}
 	q0 := dl.count
-	uq_h := user_bubble_draw_quotes(dl, raw, x, y, max_w, th, wi, sel) // composer_quotes.odin
-	ictx := inline_ctx_set(inline_ctx_make(th, atts, zoom_key))
-	_, _ = user_text_layout(dl, user_bubble_body(disp), x, y + uq_h, max_w, size_pt, line_h, th.text, th, wi, sel) // bubble_text.odin
+	quotes := user_bubble_quotes(disp)
+	ictx := inline_ctx_set(inline_ctx_make(th, atts, zoom_key, quotes))
+	toggles := make([dynamic]Uq_Toggle, 0, 4, context.temp_allocator)
+	quoted, words, py := quotes != 0 ? disp : raw, disp, y
+	for {
+		py += user_bubble_draw_quotes(dl, quoted, x, py, max_w, th, wi, sel) // composer_quotes.odin
+		head, rest := user_bubble_body(words), ""
+		if len(words) > 0 && words[0] == '>' do head, rest = uq_part(head)
+		hh := user_bubble_draw_body(dl, head, x, py, max_w, size_pt, line_h, th, zoom_key, len(atts) + int(bits.count_ones(quotes)), wi, sel, mx, my, mi >= 0 ? &toggles : nil)
+		if len(rest) == 0 do break
+		py += hh + UQ_PART_GAP
+		quoted, words = rest, rest
+	}
 	inline_ctx_restore(ictx)
+	if mi >= 0 do for tg in toggles do if tg.r.y + tg.r.h <= bottom + 0.5 do user_quote_note(mi, tg)
 	if closed {
 		if mi >= 0 do fold_lens(dl.quads[q0:dl.count], bottom, f.v)
 		dl.fade = old_fade
@@ -142,7 +154,7 @@ user_bubble_draw_content :: proc(
 		if mi >= 0 do user_fold_note(mi, r, br.y, f)
 		bottom += USER_FOLD_ROW_H
 	}
-	side_caption_draw(dl, raw, x, bottom, max_w, size_pt, th) // side_panes.odin
+	side_caption_draw(dl, raw, x, f.full_h > 0 ? bottom : bottom - SIDE_CAPTION_GAP, max_w, size_pt, th) // side_panes.odin: no gap under no words
 }
 
 // Puts the text just above the moving cut behind the lens: those glyphs become kind 26, which reads
@@ -182,10 +194,32 @@ Fold_Hit :: struct {
 g_fold: struct {
 	hits: [32]Fold_Hit,
 	n:    int,
+	quotes:   [32]Quote_Hit, // and its quotes' chevrons (composer_quotes.odin)
+	quotes_n: int,
+}
+
+@(private = "file")
+Quote_Hit :: struct {
+	using tg: Uq_Toggle,
+	mi:       int,
+}
+
+@(private = "file")
+user_quote_note :: proc(mi: int, tg: Uq_Toggle) {
+	if g_fold.quotes_n >= len(g_fold.quotes) do return
+	g_fold.quotes[g_fold.quotes_n] = {tg, mi}
+	g_fold.quotes_n += 1
+}
+
+// The chevron of quote `n` in message `mi`, if it was drawn.
+user_quote_toggle_rect :: proc(mi, n: int) -> (Rect, bool) {
+	for h in g_fold.quotes[:g_fold.quotes_n] do if h.mi == mi && h.n == n do return h.r, true
+	return {}, false
 }
 
 user_fold_begin :: proc() {
 	g_fold.n = 0
+	g_fold.quotes_n = 0
 }
 
 @(private = "file")
@@ -203,6 +237,7 @@ user_fold_row :: proc(mi: int) -> (Rect, bool) {
 
 user_fold_hovered :: proc(mx, my: f32) -> bool {
 	for h in g_fold.hits[:g_fold.n] do if rect_contains(h.r, mx, my) do return true
+	for h in g_fold.quotes[:g_fold.quotes_n] do if rect_contains(h.r, mx, my) do return true
 	return false
 }
 
@@ -211,6 +246,17 @@ user_fold_hovered :: proc(mx, my: f32) -> bool {
 // below it stays put; otherwise the view would be left somewhere further down the chat.
 user_fold_click :: proc(app: ^App_State, live: ^Store_Thread, scroll: ^Scroll_Area, vp: Rect, x, y: f32) -> bool {
 	if live == nil do return false
+	for h in g_fold.quotes[:g_fold.quotes_n] {
+		if !rect_contains(h.r, x, y) || h.mi >= len(live.messages) do continue
+		m := &live.messages[h.mi]
+		m.quotes_open ~= 1 << u32(h.n)
+		if m.quotes_open & (1 << u32(h.n)) != 0 do m.user_open = true // the whole quote, not up to the message's own cut
+		m.fold = {}
+		chat_anchor_hold(app, mi = h.mi, end = false)
+		app.words_sel = {} // the text under the selection moved
+		chat_follow_hold(app)
+		return true
+	}
 	for h in g_fold.hits[:g_fold.n] {
 		if !rect_contains(h.r, x, y) || h.mi >= len(live.messages) do continue
 		m := &live.messages[h.mi]
@@ -220,16 +266,17 @@ user_fold_click :: proc(app: ^App_State, live: ^Store_Thread, scroll: ^Scroll_Ar
 		content_h := scroll.content_h + rest - h.f.shown_h
 		pin := h.f.open && h.top < vp.y
 		if fold_motion_on() {
-			fold_start(live, h.mi, h.f, vp.h, pin ? scroll : nil)
+			fold_start(live, h.mi, h.f, vp.h, pin)
 		} else {
 			m.fold = {}
-			if pin do scroll.offset = max(0, scroll.offset + rest - h.f.shown_h)
 		}
+		chat_anchor_hold(app, mi = h.mi, end = pin) // chat_anchor.odin
 		app.words_sel = {} // the text under the selection moved
 		chat_follow_hold(app)
 		if app.active_agent >= 0 && app.active_agent < app.agent_count {
 			a := &app.agents[app.active_agent]
-			a.saved_follow = chat_follow_near_bottom(scroll.offset, content_h, vp.h) // a split's chat follows by this
+			to := pin ? max(0, scroll.offset + rest - h.f.shown_h) : scroll.offset
+			a.saved_follow = chat_follow_near_bottom(to, content_h, vp.h) // a split's chat follows by this
 			a.saved_scroll_offset = scroll.offset
 		}
 		return true
@@ -247,7 +294,7 @@ Fold_Glide :: struct {
 	mi:       int,
 	t:        f32,
 	from, to: f32,
-	pin:      ^Scroll_Area, // closing from below: this view moves along, so the row stays put
+	pin:      bool, // closing from below: the view moves along, so the row stays put
 }
 
 @(private = "file")
@@ -271,7 +318,7 @@ fold_message :: proc(g: ^Fold_Glide) -> ^Store_Message {
 // `view_h`: no glide is longer than the view. The rest of a very long message is out of sight
 // anyway, and covering it would only make the part that shows race by.
 @(private = "file")
-fold_start :: proc(live: ^Store_Thread, mi: int, f: User_Fold, view_h: f32, pin: ^Scroll_Area) {
+fold_start :: proc(live: ^Store_Thread, mi: int, f: User_Fold, view_h: f32, pin: bool) {
 	if len(live.id) > len(g_glide[0].tid) do return
 	g := &g_glide[0]
 	for &o in g_glide { // this message's own, a free one, or the one closest to done
@@ -285,7 +332,6 @@ fold_start :: proc(live: ^Store_Thread, mi: int, f: User_Fold, view_h: f32, pin:
 	reach := f.short_h + view_h
 	g^ = Fold_Glide{on = true, mi = mi, from = min(f.shown_h, reach), to = min(m.user_open ? f.full_h : f.short_h, reach), pin = pin}
 	g.tid_n = copy(g.tid[:], live.id)
-	if pin != nil do pin.offset = max(0, pin.offset + g.from - f.shown_h)
 	m.fold = {h = g.from}
 }
 
@@ -303,8 +349,10 @@ user_fold_step :: proc(app: ^App_State, dt: f32) -> (anim: bool) {
 		g.t += dt
 		h := g.from + (g.to - g.from) * wave_bezier(0.32, 0.72, 0.0, 1.0, g.t / USER_FOLD_DUR)
 		m.fold = {h = h, v = dt > 0 ? (h - was) / dt : 0}
-		if g.pin != nil && shown do g.pin.offset = max(0, g.pin.offset + h - was)
-		if shown do chat_follow_hold(app) // whether the end is in view is settled at the last height
+		if shown {
+			chat_anchor_hold(app, mi = g.mi, end = g.pin)
+			chat_follow_hold(app) // whether the end is in view is settled at the last height
+		}
 		anim = true
 		if g.t >= USER_FOLD_DUR {
 			m.fold = {}
@@ -320,6 +368,7 @@ user_fold_reveal :: proc(live: ^Store_Thread, mi: int) -> bool {
 		if h.mi != mi || h.f.open || mi >= len(live.messages) || live.messages[mi].user_open do continue
 		live.messages[mi].user_open = true
 		live.messages[mi].fold = {}
+		chat_height_ui_rev_bump()
 		return true
 	}
 	return false

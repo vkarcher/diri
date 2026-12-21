@@ -952,6 +952,7 @@ evr_op_connect :: proc(d: ^Daemon, o: json.Object) -> string {
 	events_sync_lazy_transports(&d.events)
 	daemon_save_events_config(d)
 	daemon_broadcast_events_state(d)
+	setup_cards_reconcile_events(d)
 	return evr_write_source_reply(d, &cfg.sources[len(cfg.sources) - 1], generated_secret)
 }
 
@@ -1047,6 +1048,7 @@ evr_op_update_source :: proc(d: ^Daemon, o: json.Object) -> string {
 	events_sync_lazy_transports(&d.events)
 	daemon_save_events_config(d)
 	daemon_broadcast_events_state(d)
+	setup_cards_reconcile_events(d)
 	return evr_write_source_reply(d, s, generated_secret)
 }
 
@@ -1132,26 +1134,9 @@ evr_mcp_call :: proc(srv: ^Mcp_Server, op_json: string, allocator: mem.Allocator
 	fd := diri_uds_connect(strings.clone_to_cstring(srv.sock_path, context.temp_allocator))
 	if fd < 0 do return fmt.aprintf(`{{"code":"diri_unreachable","message":"Diri isn't running"}}`, allocator = allocator), true
 	defer diri_fd_close(fd)
+	_ = daemon_send_line(fd, GREET_QUIET_LINE) // daemon_greet.odin
 	if !daemon_send_line(fd, op_json) do return strings.clone(`{"code":"diri_unreachable","message":"Couldn't reach Diri"}`, allocator), true
-	rx := make([dynamic]u8, 0, 64 * 1024, context.temp_allocator)
-	tmp: [16384]u8
-	for _ in 0 ..< 60 { // up to 3 s
-		fds := [1]i32{fd}
-		ready := [1]u8{0}
-		if diri_fd_poll(raw_data(fds[:]), 1, 50, raw_data(ready[:])) > 0 {
-			k := diri_fd_read_nonblock(fd, raw_data(tmp[:]), i32(len(tmp)))
-			if k < 0 do break
-			append(&rx, ..tmp[:k])
-		}
-		for {
-			nl := -1
-			for b, bi in rx do if b == '\n' {nl = bi; break}
-			if nl < 0 do break
-			line := string(rx[:nl])
-			if strings.contains(line[:min(len(line), 40)], `"ev":"mcp_result"`) do return strings.clone(line, allocator), false
-			remove_range(&rx, 0, nl + 1)
-		}
-	}
+	if line, ok := mcp_result_await(fd, allocator); ok do return line, false
 	return strings.clone(`{"code":"diri_unreachable","message":"Diri didn't answer"}`, allocator), true
 }
 

@@ -256,6 +256,28 @@ function pageSnapshot() {
     if (!id) { id = 'e' + (++n); e.setAttribute('data-diri-ref', id); }
     return id;
   };
+  const fpMap = (window.__diriRefFp = window.__diriRefFp || Object.create(null));
+  const recordFp = (el, id, rl, lb) => {
+    if (!el || !id) return;
+    try {
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const vw = Math.max(window.innerWidth || 1280, 1);
+      const vh = Math.max(window.innerHeight || 900, 1);
+      const sx = window.scrollX || 0, sy = window.scrollY || 0;
+      fpMap[id] = {
+        tag: el.tagName || '',
+        role: rl || kind(el),
+        label: lb !== undefined ? lb : name(el),
+        x: r ? +(r.left / vw).toFixed(4) : 0,
+        y: r ? +(r.top / vh).toFixed(4) : 0,
+        w: r ? +(r.width / vw).toFixed(4) : 0,
+        h: r ? +(r.height / vh).toFixed(4) : 0,
+        dx: r ? +((r.left + sx) / vw).toFixed(4) : 0,
+        dy: r ? +((r.top + sy) / vh).toFixed(4) : 0,
+        sx, sy,
+      };
+    } catch {}
+  };
   const kind = (e) => {
     const r = e.getAttribute('role');
     if (r) return r;
@@ -286,8 +308,12 @@ function pageSnapshot() {
   };
   // at: what takes the click when the input itself is hidden.
   const control = (e, at) => {
-    let s = '@' + ref(at || e) + ' ' + kind(e);
+    const targetEl = at || e;
+    const rid = ref(targetEl);
+    const rk = kind(e);
     const l = name(e);
+    recordFp(targetEl, rid, rk, l);
+    let s = '@' + rid + ' ' + rk;
     if (l) s += ' ' + q(l);
     if (e.tagName === 'A') {
       const h = e.getAttribute('href') || '';
@@ -324,7 +350,9 @@ function pageSnapshot() {
         }
         const sort = r === 'columnheader' ? c.getAttribute('aria-sort') : '';
         if (sort && sort !== 'none') lbl += ' sort=' + sort;
-        s += ' [' + lbl + '](@' + ref(c) + ') ';
+        const cid = ref(c);
+        recordFp(c, cid, kind(c), name(c));
+        s += ' [' + lbl + '](@' + cid + ') ';
       }
       else s += ' ' + inline(c) + ' ';
     }
@@ -508,39 +536,127 @@ function drawMarks(ctx, marks) {
   }
 }
 
-// Scales a full-size capture down to the size the model gets (and draws the marks) here in the
-// worker, so the page itself never redraws at another scale.
-async function shrinkShot(b64, scale, cssW, marks) {
+// Reads actual pixel width/height from a base64 JPEG's SOF marker without bitmap decoding.
+function jpegSize(b64) {
+  try {
+    const headLen = Math.min(b64.length, 87380) & ~3;
+    const bin = atob(b64.slice(0, headLen));
+    const n = bin.length;
+    if (n < 4 || bin.charCodeAt(0) !== 0xff || bin.charCodeAt(1) !== 0xd8) return null;
+    let i = 2;
+    while (i + 3 < n) {
+      if (bin.charCodeAt(i) !== 0xff) { i++; continue; }
+      while (i < n && bin.charCodeAt(i) === 0xff) i++;
+      if (i >= n) break;
+      const m = bin.charCodeAt(i++);
+      if (m === 0xda) break; // SOS: image data begins
+      if (m === 0xd8 || m === 0xd9 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) continue;
+      if (i + 1 >= n) break;
+      const segLen = (bin.charCodeAt(i) << 8) | bin.charCodeAt(i + 1);
+      if (segLen < 2) break;
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+        if (i + 6 >= n) break;
+        const h = (bin.charCodeAt(i + 3) << 8) | bin.charCodeAt(i + 4);
+        const w = (bin.charCodeAt(i + 5) << 8) | bin.charCodeAt(i + 6);
+        if (w > 0 && h > 0) return { w, h };
+        break;
+      }
+      i += segLen;
+    }
+  } catch {}
+  return null;
+}
+
+// Scales/crops a capture down to the size the model gets (and draws the marks) here in the
+// worker, so a visible tab never redraws at another scale.
+async function shrinkShot(b64, scale, cssW, marks, quality = 0.6, crop = null) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
-  const w = Math.max(1, Math.round(bmp.width * scale));
-  const h = Math.max(1, Math.round(bmp.height * scale));
+  let sx = 0, sy = 0, sw = bmp.width, sh = bmp.height;
+  if (crop && crop.vw > 0 && crop.vh > 0) {
+    const px = bmp.width / crop.vw;
+    const py = bmp.height / crop.vh;
+    sx = Math.max(0, Math.min(bmp.width - 1, Math.round(crop.x * px)));
+    sy = Math.max(0, Math.min(bmp.height - 1, Math.round(crop.y * py)));
+    sw = Math.max(1, Math.min(bmp.width - sx, Math.round(crop.w * px)));
+    sh = Math.max(1, Math.min(bmp.height - sy, Math.round(crop.h * py)));
+  }
+  const w = Math.max(1, Math.round(sw * scale));
+  const h = Math.max(1, Math.round(sh * scale));
   const canvas = new OffscreenCanvas(w, h);
   const ctx = canvas.getContext('2d');
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bmp, 0, 0, w, h);
+  ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, w, h);
   bmp.close();
   if (marks && marks.length) {
     const k = w / Math.max(cssW, 1);
     ctx.setTransform(k, 0, 0, k, 0, 0);
     drawMarks(ctx, marks);
   }
-  const out = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.6 })).arrayBuffer());
+  const q = Math.max(0.1, Math.min(1, Number(quality) || 0.6));
+  const out = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/jpeg', quality: q })).arrayBuffer());
   let s = '';
   for (let i = 0; i < out.length; i += 0x8000) s += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
   return { data: btoa(s), w, h };
 }
 
-// How long the DOM has been quiet, and whether the document finished loading.
-function pageQuiet() {
+// Combined page timer pump + DOM quiet probe in MAIN world: replaces two serial executeScript
+// IPCs per settle poll with one call and ignores Diri's own cursor/rim overlay mutations.
+function pagePumpQuiet() {
   if (!window.__diriMO) {
     window.__diriLast = performance.now();
-    window.__diriMO = new MutationObserver(() => { window.__diriLast = performance.now(); });
-    window.__diriMO.observe(document, { subtree: true, childList: true, characterData: true });
+    window.__diriMO = new MutationObserver((muts) => {
+      for (let i = 0; i < muts.length; i++) {
+        const t = muts[i].target;
+        const el = t && t.nodeType === 1 ? t : (t && t.parentElement);
+        if (el && el.closest && (el.closest('#__diri_cursor') || el.closest('#__diri_rim'))) continue;
+        window.__diriLast = performance.now();
+        break;
+      }
+    });
+    window.__diriMO.observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-expanded', 'value'] });
   }
-  return { ready: document.readyState, quiet: performance.now() - window.__diriLast, href: location.href };
+  const T = window.__diriT;
+  let timers = 0, fetches = 0, sinceLoad = 1e9, ranAny = false;
+  if (T) {
+    for (let round = 0; round < 50; round++) {
+      const now = performance.now();
+      let ran = false;
+      for (const [id, t] of [...T.q]) {
+        if (t.due > now) continue;
+        T.q.delete(id);
+        T.ct.call(window, id);
+        ran = true;
+        ranAny = true;
+        try { t.fn.apply(window, t.a); } catch (e) { setTimeout(() => { throw e; }); }
+      }
+      if (!ran) break;
+    }
+    const now = performance.now();
+    for (const t of T.q.values()) if (t.due - now < 1000) timers++;
+    // Ignore long-lived streaming / long-poll fetches (>1500ms, e.g. Gmail channel/bind, Slack, SSE)
+    // so settle() returns quickly instead of burning its entire cap on live apps.
+    if (T.reqs && T.reqs.size > 0) {
+      for (const started of T.reqs.values()) {
+        if (now - started < 1500) fetches++;
+      }
+    } else {
+      fetches = T.f;
+    }
+    sinceLoad = T.loaded ? now - T.loaded : 0;
+  }
+  if (ranAny) window.__diriLast = performance.now();
+  return {
+    ready: document.readyState,
+    quiet: performance.now() - window.__diriLast,
+    href: location.href,
+    timers,
+    fetches,
+    sinceLoad,
+    tracked: !!T,
+  };
 }
 
 // Page timers in background tabs: Chrome wakes hidden pages' timers about once a second, so a
@@ -764,7 +880,7 @@ function pageReadRef(sel, role, name, nth, maxChars) {
 // Draws the agent cursor along a Cubic Bezier signature_arc with MinJerk easing,
 // Arrow <-> I-beam caret <-> Grabbing hand morph, click squish, impact ripple, target highlight,
 // and continuous persistent visibility across multi-minute LLM thinking gaps & navigations (0 JS timers).
-function pageCursor(sel, nx, ny, tint, who, click, modeOrTyping, role, name, nth, prevPos, allowTextMatch) {
+function pageCursor(sel, nx, ny, tint, who, click, modeOrTyping, role, name, nth, prevPos, allowTextMatch, fastPath, refKey) {
   const mode = (modeOrTyping === 'typing' || modeOrTyping === 'grab' || modeOrTyping === 'arrow')
     ? modeOrTyping : (modeOrTyping ? 'typing' : 'arrow');
   const typing = mode === 'typing';
@@ -931,6 +1047,70 @@ function pageCursor(sel, nx, ny, tint, who, click, modeOrTyping, role, name, nth
   let hit = null;
   if (sel) hit = findDeep(document, sel, 0, 0);
   else if (role || name) hit = findSemantic(role, name, nth);
+  let guardShadow = null;
+  if ((fastPath === 'guard' || fastPath === 'shadow') && refKey) {
+    const rk = String(refKey).replace(/^@/, '');
+    const fp = (window.__diriRefFp && window.__diriRefFp[rk]) || null;
+    const vw = Math.max(window.innerWidth || 1280, 1);
+    const vh = Math.max(window.innerHeight || 900, 1);
+    const regStr = (r) => {
+      const rw = Math.min(0.5, Math.max(0.12, (r ? r.width / vw : 0.12) * 2));
+      const rh = Math.min(0.5, Math.max(0.12, (r ? r.height / vh : 0.12) * 2));
+      const cx = r ? (r.left + r.width / 2) / vw : (fp ? fp.x + fp.w / 2 : 0.5);
+      const cy = r ? (r.top + r.height / 2) / vh : (fp ? fp.y + fp.h / 2 : 0.5);
+      const gx = Math.max(0, Math.min(1 - rw, cx - rw / 2));
+      const gy = Math.max(0, Math.min(1 - rh, cy - rh / 2));
+      return `${gx.toFixed(3)},${gy.toFixed(3)},${rw.toFixed(3)},${rh.toFixed(3)}`;
+    };
+    const norm = (s) => clean(s).toLowerCase();
+    let gReason = '', gDetail = '', gReg = regStr(null);
+    const el = hit && hit.el;
+    if (!el || !isShown(el)) {
+      gReason = 'gone';
+      gDetail = el ? 'element is hidden or zero-size' : 'element removed from DOM';
+    } else if (fp) {
+      const r0 = el.getBoundingClientRect();
+      gReg = regStr(r0);
+      const curTag = el.tagName || '';
+      const curRole = kind(el);
+      const curLbl = elLabel(el);
+      const curW = r0.width / vw, curH = r0.height / vh;
+      const sameScroll = Math.abs((window.scrollX || 0) - (fp.sx || 0)) < 2 && Math.abs((window.scrollY || 0) - (fp.sy || 0)) < 2;
+      const curX = sameScroll ? (r0.left / vw) : ((r0.left + (window.scrollX || 0)) / vw);
+      const curY = sameScroll ? (r0.top / vh) : ((r0.top + (window.scrollY || 0)) / vh);
+      const expX = sameScroll ? fp.x : fp.dx;
+      const expY = sameScroll ? fp.y : fp.dy;
+      const pd = Math.max(Math.abs((curX + curW / 2) - (expX + fp.w / 2)), Math.abs((curY + curH / 2) - (expY + fp.h / 2)));
+      const dwA = Math.abs(curW - fp.w), dhA = Math.abs(curH - fp.h);
+      const sd = Math.max(dwA / Math.max(fp.w, 0.005), dhA / Math.max(fp.h, 0.005));
+      if ((fp.tag && curTag !== fp.tag) || (fp.role && curRole && curRole !== fp.role)) {
+        gReason = 'role_changed';
+        gDetail = `expected ${fp.tag}/${fp.role}, got ${curTag}/${curRole}`;
+      } else if (norm(fp.label) && norm(curLbl) !== norm(fp.label)) {
+        gReason = 'relabelled';
+        gDetail = `label changed from ${JSON.stringify(fp.label)} to ${JSON.stringify(curLbl)}`;
+      } else if (fp.w > 0.001 && fp.h > 0.001 && pd > 0.04) {
+        gReason = 'moved';
+        gDetail = `center shifted by ${pd.toFixed(3)}`;
+      } else if (fp.w > 0.001 && fp.h > 0.001 && sd > 0.35 && Math.max(dwA, dhA) > 0.015) {
+        gReason = 'resized';
+        gDetail = `size changed by ${Math.round(sd * 100)}%`;
+      } else if (r0.bottom > 0 && r0.top < vh && r0.right > 0 && r0.left < vw) {
+        const doc = el.ownerDocument || document;
+        const topEl = doc.elementFromPoint(r0.left + r0.width / 2, r0.top + r0.height / 2);
+        if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
+          gReason = 'hit_test_mismatch';
+          gDetail = `occluded by ${topEl.tagName || 'EL'}${topEl.id ? '#' + topEl.id : ''}`;
+        }
+      }
+    }
+    if (gReason) {
+      if (fastPath === 'guard') {
+        return { guardRefused: true, reason: gReason, detail: gDetail, region: gReg, ref: '@' + rk };
+      }
+      guardShadow = { reason: gReason, detail: gDetail, region: gReg, ref: '@' + rk };
+    }
+  }
   if ((sel || role || name) && !hit) return { missing: true };
   if (!hit && typing && document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement) {
     hit = { el: document.activeElement, ox: 0, oy: 0 };
@@ -1172,7 +1352,9 @@ function pageCursor(sel, nx, ny, tint, who, click, modeOrTyping, role, name, nth
     }
     resolvedSel = `[data-diri-ref="${id}"]`;
   }
-  return { x, y, w, h, vw: innerWidth, vh: innerHeight, sel: resolvedSel, leftCheckbox, needsTrustedClick };
+  const outCur = { x, y, w, h, vw: innerWidth, vh: innerHeight, sel: resolvedSel, leftCheckbox, needsTrustedClick };
+  if (guardShadow) outCur.guardShadow = guardShadow;
+  return outCur;
 }
 
 // The agent let go of this tab: the cursor and the edge light fade out together, then go.
@@ -2391,32 +2573,37 @@ async function settle(tabId, capMs, quietMs) {
 async function settleRaw(tabId, capMs, quietMs) {
   const t0 = performance.now();
   while (performance.now() - t0 < capMs) {
-    let q, p;
+    let tab, st;
     try {
-      const tab = await chrome.tabs.get(tabId);
+      [tab, st] = await Promise.all([
+        chrome.tabs.get(tabId),
+        run(tabId, pagePumpQuiet, [], "MAIN").catch(() => null),
+      ]);
       if (tab.status !== "complete") {
         await waitLoad(tabId, Math.max(50, capMs - (performance.now() - t0)));
         continue;
       }
-      p = await run(tabId, pagePump, [], "MAIN");
-      q = await run(tabId, pageQuiet);
+      if (!st) {
+        await sleep(12);
+        continue;
+      }
     } catch {
-      await sleep(20);
+      await sleep(12);
       continue;
     }
     let need = quietMs;
-    let busy = !q || q.ready !== "complete";
-    if (p && p.sinceLoad < 1e9) {
+    let busy = st.ready !== "complete";
+    if (st.tracked && st.sinceLoad < 1e9) {
       // The page's own timers and short fetches tell "still building" from "done"; once idle,
-      // a short quiet is enough.
-      busy = busy || p.fetches > 0 || (p.timers > 0 && p.sinceLoad < 1500);
-      need = Math.min(quietMs, 35);
+      // 15ms quiet is plenty without waiting out the full fallback threshold.
+      busy = busy || st.fetches > 0 || (st.timers > 0 && st.sinceLoad < 1500);
+      need = Math.min(quietMs, 15);
     }
-    if (!busy && q.quiet >= need) return;
+    if (!busy && st.quiet >= need) return;
     // Escape hatch for live SPAs (Gmail, Slack, Linear) whose background syncs never stop:
     // if document is complete and DOM has been quiet for >=300ms after >=350ms elapsed, settle now.
-    if (q && q.ready === "complete" && q.quiet >= 300 && (performance.now() - t0) >= 350) return;
-    await sleep(busy ? 10 : Math.max(10, Math.min(40, need - q.quiet)));
+    if (st.ready === "complete" && st.quiet >= 300 && (performance.now() - t0) >= 350) return;
+    await sleep(busy ? 10 : Math.max(8, Math.min(12, need - st.quiet)));
   }
 }
 
@@ -3758,8 +3945,21 @@ async function doStep(tab, msg, step, trusted, batchState) {
     const prevCur = tabCursors.get(tabId) || null;
     const wt0 = performance.now();
     let rewarmedHover = false;
+    const fpMode = (msg.fast_path === "guard" || msg.fast_path === "shadow") ? msg.fast_path : "";
+    const fpRef = sel && step.ref ? String(step.ref).replace(/^@/, "") : "";
     while (true) {
-      at = await runSafe(tabId, pageCursor, [sel, step.x ?? 0.5, step.y ?? 0.5, msg.tint || "", msg.who || "", step.op === "click", cursorMode, step.role || "", step.name || "", step.nth || 0, prevCur, step.op === "hover"]);
+      at = await runSafe(tabId, pageCursor, [sel, step.x ?? 0.5, step.y ?? 0.5, msg.tint || "", msg.who || "", step.op === "click", cursorMode, step.role || "", step.name || "", step.nth || 0, prevCur, step.op === "hover", fpMode, fpRef]);
+      if (at && at.guardRefused) {
+        if (batchState && batchState.guard) {
+          batchState.guard.checks += 1;
+          batchState.guard.refused = true;
+          batchState.guard.reason = at.reason || "gone";
+          batchState.guard.detail = at.detail || "target changed";
+          batchState.guard.region = at.region || "";
+          batchState.guard.ref = at.ref || ("@" + fpRef);
+        }
+        return `target_changed (${at.reason || "gone"}) ${at.ref || ("@" + fpRef)}: ${at.detail || "target changed"}`;
+      }
       if (!at || !at.missing) break;
       // If a button is inside a CSS :hover toolbar from the previous turn (e.g. Slack/Discord
       // Reply in thread / Add reaction), re-warm the last hover point via CDP mouseMoved once!
@@ -3782,6 +3982,16 @@ async function doStep(tab, msg, step, trusted, batchState) {
           : `no element matches role=${JSON.stringify(step.role || "")} name=${JSON.stringify(step.name || "")}`;
       }
       await sleep(35);
+    }
+    if (at && fpMode && fpRef && batchState && batchState.guard) {
+      batchState.guard.checks += 1;
+      if (at.guardShadow) {
+        batchState.guard.shadow_drifted = true;
+        batchState.guard.reason = at.guardShadow.reason || "changed";
+        batchState.guard.detail = at.guardShadow.detail || "";
+        batchState.guard.region = at.guardShadow.region || "";
+        batchState.guard.ref = at.guardShadow.ref || ("@" + fpRef);
+      }
     }
     if (at && typeof at.x === "number") {
       tabCursors.set(tabId, { x: at.x, y: at.y, nx: at.x / Math.max(at.vw || 1280, 1), ny: at.y / Math.max(at.vh || 800, 1), mode: cursorMode, tint: msg.tint || "", who: msg.who || "" });
@@ -4383,15 +4593,50 @@ async function doStep(tab, msg, step, trusted, batchState) {
 
 // The page's pixels through the debugger, or null when another extension's frame is in the way
 // and may not be moved.
-async function debuggerShot(tabId, mayLift) {
+async function debuggerShot(tabId, mayLift, opts = null) {
   try {
     await attach(tabId, mayLift);
     const m = await cdp(tabId, "Page.getLayoutMetrics", {}, mayLift);
+    const vp = m.cssVisualViewport || {};
+    const vw = Math.max(1, vp.clientWidth || 1280);
+    const vh = Math.max(1, vp.clientHeight || 720);
+    const scrollX = vp.pageX || 0;
+    const scrollY = vp.pageY || 0;
+    const quality = opts && opts.quality ? opts.quality : 60;
+    // Direct CDP clip + scale + quality skips service-worker bitmap decode/re-encode.
+    // Only use clip with scale < 1 on background tabs: on an active tab the person is
+    // looking at, Chromium redraws the visible page shrunk into its top-left corner (#1266).
+    if (opts && opts.directClip) {
+      const clipX = scrollX + opts.relX;
+      const clipY = scrollY + opts.relY;
+      const clipW = opts.hasCustomClip ? opts.clipW : vw;
+      const clipH = opts.hasCustomClip ? opts.clipH : vh;
+      const scale = Math.min(1, opts.maxDim / Math.max(clipW, 1));
+      const clipped = await timed(tabId, "shot", () => withTimeout(
+        cdp(tabId, "Page.captureScreenshot", {
+          format: "jpeg",
+          quality,
+          clip: { x: clipX, y: clipY, width: clipW, height: clipH, scale },
+        }, mayLift).catch((e) => {
+          if (!mayLift && OTHER_EXT.test(String(e && e.message))) throw e;
+          return null;
+        }),
+        3000,
+        null,
+      ));
+      if (clipped && clipped.data) {
+        return { data: clipped.data, vw, vh, clipW, clipH, scale, clipped: true };
+      }
+    }
     // Capture at the page's own size: a clip with scale < 1 makes Chromium redraw the visible
     // page at that scale, so a tab the person is looking at shrinks into its top-left corner.
-    const shot = await timed(tabId, "shot", () => withTimeout(cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 90 }, mayLift), 3000, null));
+    const shot = await timed(tabId, "shot", () => withTimeout(
+      cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: Math.max(quality, 80) }, mayLift),
+      3000,
+      null,
+    ));
     if (!shot) throw fail("no_screenshot", "the browser did not draw this background tab; read its text instead");
-    return { data: shot.data, vw: m.cssVisualViewport.clientWidth };
+    return { data: shot.data, vw, vh, clipped: false };
   } catch (e) {
     if (mayLift || !OTHER_EXT.test(String(e && e.message))) throw e;
     return null;
@@ -4406,12 +4651,14 @@ async function visibleShot(tab) {
   chrome.tabs.onActivated.addListener(onSwitch);
   try {
     if (!(await chrome.tabs.get(tab.id)).active) return null;
-    const vw = await run(tab.id, () => innerWidth);
+    const dims = await run(tab.id, () => ({ vw: innerWidth, vh: innerHeight }));
+    const vw = Math.max(1, (dims && dims.vw) || 1280);
+    const vh = Math.max(1, (dims && dims.vh) || 720);
     const take = () => chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 90 });
     // The browser allows two of these a second.
     const url = await timed(tab.id, "shot", () => take().catch(() => sleep(600).then(take)));
     if (switched || !(await chrome.tabs.get(tab.id)).active) return null;
-    return { data: url.slice(url.indexOf(",") + 1), vw };
+    return { data: url.slice(url.indexOf(",") + 1), vw, vh, clipped: false };
   } catch {
     return null;
   } finally {
@@ -4500,7 +4747,11 @@ const OPS = {
       const o = String(st && (st.op || st.action) || "").toLowerCase();
       return o === "scroll" || o === "swipe" || o === "scroll_to" || o === "scroll_to_top" || o === "wait";
     });
-    const batchState = { copied: "", dialog: null, notes: [], totalDrags, mutations: [] };
+    const fpMode = (msg.fast_path === "guard" || msg.fast_path === "shadow") ? msg.fast_path : "";
+    const batchState = {
+      copied: "", dialog: null, notes: [], totalDrags, mutations: [],
+      guard: fpMode ? { mode: fpMode, checks: 0, refused: false, shadow_drifted: false, reason: "none", detail: "", region: "", ref: "" } : null,
+    };
     spawnedBy.set(tab.id, []);
     let guardedWin = null;
     try {
@@ -4516,7 +4767,7 @@ const OPS = {
       for (let idx = 0; idx < stepsArr.length; ) {
         // Zero-copy in-page batching: coalesce >= 2 consecutive in-page steps (canvas strokes,
         // feed scrolls, keys, coord clicks) into ONE single executeScript round-trip + MutationObserver delta!
-        if (msg.via !== "cdp" && isInPageBatchable(stepsArr[idx], tab.url)) {
+        if (msg.via !== "cdp" && !fpMode && isInPageBatchable(stepsArr[idx], tab.url)) {
           let end = idx + 1;
           while (end < stepsArr.length && isInPageBatchable(stepsArr[end], tab.url)) end++;
           if (end - idx >= 2) {
@@ -4548,27 +4799,22 @@ const OPS = {
           break;
         }
         executed++;
-        if (step.op === "click" || (step.op === "key" && /^(enter|return)$/i.test(step.key || "")) || step.submit) {
-          await settle(tab.id, 1500, msg.fast_batch ? 15 : 25);
+        if (idx < stepsArr.length - 1 && (step.op === "click" || (step.op === "key" && /^(enter|return)$/i.test(step.key || "")) || step.submit)) {
+          await settle(tab.id, 1500, msg.fast_batch ? 12 : 20);
         }
         idx++;
       }
-      const lastStep = stepsArr.length ? stepsArr[stepsArr.length - 1] : null;
-      if (!batchState.dialog && !msg.fast_batch && !pureScrollBatch && lastStep && (lastStep.op === "click" || (lastStep.op === "drag" && totalDrags <= 1))) {
-        // Give async React/Closure popovers (e.g. Google Calendar event details, Sheets modals)
-        // a brief window to start mounting before settle() checks quiet time.
-        await sleep(55);
-      }
+      const fastGuardOk = fpMode === "guard" && !error && !(batchState.guard && batchState.guard.refused);
       if (!batchState.dialog) {
-        if (pureScrollBatch) {
+        if (pureScrollBatch || fastGuardOk) {
           await sleep(15);
         } else {
-          await settle(tab.id, msg.fast_batch ? 2000 : 5000, msg.fast_batch ? 15 : 35);
+          await settle(tab.id, msg.fast_batch ? 2000 : 5000, msg.fast_batch ? 12 : 25);
         }
       }
       // Capture snapshot BEFORE detaching CDP so CSS `:hover`-revealed toolbars (e.g. Slack/Discord
       // message actions) stay visible in the returned snapshot!
-      if (!batchState.dialog && !msg.skip_snapshot && !(msg.fast_batch && !error)) {
+      if (!batchState.dialog && !msg.skip_snapshot && !(msg.fast_batch && !error) && !fastGuardOk) {
         try { snapText = await snapshotOf(tab.id); } catch {}
       }
     } finally {
@@ -4591,6 +4837,10 @@ const OPS = {
     if (batchState.dialog) out.dialog = batchState.dialog;
     if (batchState.notes.length) out.notes = batchState.notes;
     if (batchState.mutations.length) out.mutations = batchState.mutations;
+    if (batchState.guard) {
+      out.guard = batchState.guard;
+      if (batchState.guard.refused) out.target_changed = true;
+    }
     if (opened_tabs.length) out.opened_tabs = opened_tabs;
     return out;
   },
@@ -4598,19 +4848,57 @@ const OPS = {
   async screenshot(msg) {
     const tab = await usableTab(msg);
     const annotate = !!msg.annotate;
+    const sc = msg.screenshot_clip && typeof msg.screenshot_clip === "object" ? msg.screenshot_clip : null;
+    const hasCustomClip = !!(sc && Number(sc.width) > 0 && Number(sc.height) > 0);
+    const relX = hasCustomClip ? Math.max(0, Number(sc.x) || 0) : 0;
+    const relY = hasCustomClip ? Math.max(0, Number(sc.y) || 0) : 0;
+    const reqClipW = hasCustomClip ? Math.max(1, Number(sc.width)) : 0;
+    const reqClipH = hasCustomClip ? Math.max(1, Number(sc.height)) : 0;
+    const maxDim = Math.max(64, Math.min(4096, Number(msg.max_image_dimension) || 800));
+    const quality = Math.max(10, Math.min(100, Number(msg.screenshot_quality) || 60));
+    const shotOpts = {
+      directClip: !tab.active,
+      hasCustomClip,
+      relX,
+      relY,
+      clipW: reqClipW,
+      clipH: reqClipH,
+      maxDim,
+      quality,
+    };
     try {
       const marks = annotate ? ((await run(tab.id, pageMarks).catch(() => null)) || {}).marks || [] : null;
       // Next to another extension's frame (a password manager's menu) the debugger is refused.
       // The browser's own capture does not mind, but only sees the tab in front; for any other
       // tab that frame leaves the page while the picture is taken. The live view (passive) runs
       // after every step and skips that.
-      let shot = await debuggerShot(tab.id, false) || await visibleShot(tab);
-      if (!shot && !msg.passive) shot = await debuggerShot(tab.id, true);
+      let shot = await debuggerShot(tab.id, false, shotOpts) || await visibleShot(tab);
+      if (!shot && !msg.passive) shot = await debuggerShot(tab.id, true, shotOpts);
       if (!shot) throw fail("no_screenshot", "another extension has a menu open in this tab, so it cannot be captured; read its text instead");
-      const img = await shrinkShot(shot.data, Math.min(1, 800 / Math.max(shot.vw, 1)), shot.vw, marks);
+
+      const clipW = hasCustomClip ? reqClipW : shot.vw;
+      const clipH = hasCustomClip ? reqClipH : shot.vh;
+      const adjMarks = hasCustomClip && marks
+        ? marks.map((mk) => ({ id: mk.id, x: mk.x - relX, y: mk.y - relY, w: mk.w, h: mk.h }))
+        : marks;
+
+      if (shot.clipped) {
+        if (annotate && adjMarks && adjMarks.length) {
+          const img = await shrinkShot(shot.data, 1, clipW, adjMarks, quality / 100);
+          return { tab: tab.id, data: img.data, w: img.w, h: img.h, css_w: clipW, css_h: Math.round(clipW * img.h / Math.max(img.w, 1)), annotated: true };
+        }
+        const sz = jpegSize(shot.data);
+        const w = sz ? sz.w : Math.max(1, Math.round(clipW * shot.scale));
+        const h = sz ? sz.h : Math.max(1, Math.round(clipH * shot.scale));
+        return { tab: tab.id, data: shot.data, w, h, css_w: clipW, css_h: Math.round(clipW * h / Math.max(w, 1)), annotated: annotate };
+      }
+
+      const scale = Math.min(1, maxDim / Math.max(clipW, 1));
+      const crop = hasCustomClip ? { x: relX, y: relY, w: clipW, h: clipH, vw: shot.vw, vh: shot.vh } : null;
+      const img = await shrinkShot(shot.data, scale, clipW, adjMarks, quality / 100, crop);
       // w and h are the image's own pixels (twice the page's on a retina screen); css_w and css_h
       // are the part of the page it shows, so a point in one can be found in the other.
-      return { tab: tab.id, data: img.data, w: img.w, h: img.h, css_w: shot.vw, css_h: Math.round(shot.vw * img.h / img.w), annotated: annotate };
+      return { tab: tab.id, data: img.data, w: img.w, h: img.h, css_w: clipW, css_h: Math.round(clipW * img.h / Math.max(img.w, 1)), annotated: annotate };
     } finally {
       await putFramesBack(tab.id);
       scheduleDetach(tab.id);

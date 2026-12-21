@@ -14,29 +14,28 @@ update_wave_test_saved_once :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	path := fmt.tprintf("/tmp/diri-update-wave-%d.json", posix.getpid())
 	defer os.remove(path)
-	now := diri_now_unix()
 	old := Update_Note{path = path}
 
 	un_save(&old, "200", wave = true)
 	n: Update_Note
-	un_load(&n, path, "201", now)
+	un_load(&n, path, "201", diri_now_unix())
 	defer delete(n.path)
 	testing.expect(t, n.back_due && n.back_wave, "in front at Restart: the wave")
 
 	again: Update_Note
-	un_load(&again, path, "201", now)
+	un_load(&again, path, "201", diri_now_unix())
 	defer delete(again.path)
 	testing.expect(t, !again.back_due && !again.back_wave, "once")
 
 	un_save(&old, "200") // asked for with the window hidden (the app menu, another Space)
 	hidden: Update_Note
-	un_load(&hidden, path, "201", now)
+	un_load(&hidden, path, "201", diri_now_unix())
 	defer delete(hidden.path)
 	testing.expect(t, hidden.back_due && !hidden.back_wave)
 
 	un_save(&old, "200", wave = true) // reopened on the same build: no "Updated", no wave
 	same: Update_Note
-	un_load(&same, path, "200", now)
+	un_load(&same, path, "200", diri_now_unix())
 	defer delete(same.path)
 	testing.expect(t, !same.back_due)
 }
@@ -124,7 +123,10 @@ update_wave_test_run :: proc(t: ^testing.T) {
 
 	// The daemon never answers: it goes anyway.
 	relaunch(true)
-	for _ in 0 ..< 61 do frame(&r)
+	for _ in 0 ..< 5 do frame(&r)
+	testing.expect(t, update_wave_waiting())
+	g_uw.since -= f64(UW_WAIT_MAX) // a second of its few-times-a-second wakes
+	for _ in 0 ..< 2 do frame(&r)
 	testing.expect(t, !update_wave_waiting() && wave_playing())
 	wave_finish()
 

@@ -154,32 +154,30 @@ Source: https://diri.sh/docs/quickstart/
 
 # Quickstart
 
-> Open Diri for the first time, go through the welcome screens, and have an agent working in one of your projects a few minutes later.
+> Open Diri for the first time, and have an agent working in one of your projects a few minutes later.
 
 You need Diri [installed](/docs/install/) and at least one agent on your Mac, such as Claude Code or Codex. Diri runs the agents you already have, with the accounts they are signed in to. [Agents](/docs/agents/) lists them and how to get one.
 
-## The welcome screens
+## The first launch
 
-The first time you open Diri, it walks you through ten short screens. **Continue** and **Back** move between them, and **Done** at the top right finishes from anywhere. If this Mac already has Diri 1.0 sessions, Diri skips the welcome and uses your 1.0 settings.
+The first time you open Diri, it draws its logo, then opens straight onto a new session. While it does, it brings over your work: sessions from Diri 1.0, past conversations from Claude Code, Codex and Pi, and panes from herdr and Rex. Diri only reads them. Nothing changes in the other apps. If this Mac already has Diri 1.0 sessions, Diri skips the logo and opens with your 1.0 sessions and settings.
 
-1. **Bring your work over.** Tick what to import: sessions from Diri 1.0, past conversations from Claude Code, Codex and Pi, and panes from herdr. Diri only reads them. Nothing changes in the other apps.
-2. **Look.** Pick a theme or make your own, and choose light, dark or automatic.
-3. **Layout and language.** Put the sidebar on the left or right, set the spacing, and choose English, Español or 中文.
-4. **Chats or terminals.** Choose what a new session opens as.
-5. **Let agents use your Mac.** Click **Set up** if you want agents to click and type in other apps, or **Not now**. See [Browser and computer use](/docs/computer-use/).
+A line at the bottom of that first page says what came over:
 
-The next four screens are short demos: tagging a second agent, one agent starting others, starting agents on events, and running on another machine. The last one lists a few shortcuts.
+- Click a source's name to take it back out of the sidebar, and again to bring it back.
+- **Restore from backup…** opens a Diri backup and restores it after you confirm.
+- Hover a color to preview it on the whole window, and click one to keep it.
 
-You can change all of this later in Settings. To see the screens again, choose **Help › Welcome to Diri**.
+The line goes away once you open a session. After that, Diri shows one hint at a time above the bottom of the sidebar, when it becomes useful: after your first answer, how to ask another agent with **@**. Click a hint to try it, or **×** to never see it again. You can turn hints off in Settings › General. Settings has everything else, such as layout, language and [letting agents use your Mac](/docs/computer-use/). To see the logo again, choose **Help › Welcome to Diri**.
 
 ## Start a session
 
 ![The new session page for storefront, with a task typed in the message box](shot:new-chat)
 
-1. Press <kbd>⌘</kbd><kbd>T</kbd>, or click **New** in the sidebar. If you chose terminals in the welcome, use **New** for this one.
+1. Press <kbd>⌘</kbd><kbd>T</kbd>, or click **New** in the sidebar.
 2. Click the project name above the headline and choose a folder. **Choose folder...** adds one that isn't listed.
 3. If the folder is a git repository, choose **Local** to work in the folder itself, or **New worktree** to give the agent its own copy on a new branch. [Changes and branches](/docs/worktrees/) explains both.
-4. Click the model button in the box to pick an agent, a model and an effort level.
+4. Click the model's name in the box to choose another model and how hard it should think. The logos beside it are your other agents.
 5. Type a task and press <kbd>Return</kbd>.
 
 A good first task is small and easy to check:
@@ -193,7 +191,7 @@ The session appears in the sidebar under its project, and the agent's steps and 
 
 ## Decide how much it may do
 
-The permissions control in the box sets what the agent does without asking. New chats start in **Auto**, where Claude asks only before risky actions. Other agents run everything in **Auto**, so choose **Ask first** for Codex or Gemini if you want to approve edits and commands.
+The word beside the model, such as **Auto**, sets what the agent does without asking. Click it to change it. New chats start in **Auto**, where Claude asks only before risky actions. Other agents run everything in **Auto**, so choose **Ask first** for Codex or Gemini if you want to approve edits and commands.
 
 When an agent wants approval, a card appears above the box. Press <kbd>Return</kbd> to allow it once or <kbd>Esc</kbd> to deny it. See [Chats](/docs/chats/).
 
@@ -255,6 +253,8 @@ In a search list, <kbd>↑</kbd> <kbd>↓</kbd> move, <kbd>Return</kbd> opens an
 | --- | --- |
 | <kbd>⌘</kbd><kbd>D</kbd> | Split right |
 | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd> | Split below |
+| <kbd>⌥</kbd><kbd>⇧</kbd><kbd>⌘</kbd> and an arrow key | Move the part of a split that way |
+| <kbd>⇧</kbd><kbd>⌘</kbd><kbd>Return</kbd> | Make the part of a split big, or show them all |
 | <kbd>⌘</kbd><kbd>W</kbd> | Close the session |
 | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> | Reopen the last closed session |
 
@@ -264,8 +264,8 @@ After you click a row in the sidebar:
 | --- | --- |
 | <kbd>⌘</kbd>-click, <kbd>⇧</kbd>-click | Select several |
 | <kbd>⇧</kbd><kbd>↑</kbd> or <kbd>⇧</kbd><kbd>↓</kbd> | Extend the selection |
-| <kbd>⌘</kbd><kbd>A</kbd> | Select all |
-| <kbd>⌫</kbd> | Settle, or close if already settled |
+| <kbd>⌘</kbd><kbd>A</kbd> | With rows selected, select all |
+| <kbd>⌫</kbd> | Settle, or close if already settled. Asks first for five or more |
 | <kbd>⌘</kbd><kbd>Z</kbd> | Undo |
 
 ## Write a message
@@ -343,11 +343,21 @@ Source: https://diri.sh/docs/chats/
 
 ## Model and effort
 
-Click the model button in the message box. Pick an agent, then a model, then how hard it should think. The levels depend on the model, and **Default** uses the agent's own setting. Only models from agents installed on your Mac can be used.
+Click the model's name in the message box. The agent's other models appear above it, and the logos beside it are your other agents. Point at a logo to see its models.
+
+Point at a model and a line appears beside its name. Click a spot on the line to take that model at that level of thinking, or click the name to keep the level shown. The levels depend on the model, Diri remembers the one you chose for each, and **Default** uses the agent's own setting.
+
+From the keyboard, type to search every agent's models. <kbd>↑</kbd> <kbd>↓</kbd> move between models, <kbd>←</kbd> <kbd>→</kbd> change the level, <kbd>Tab</kbd> goes to the next agent and <kbd>Return</kbd> takes the model.
+
+With Claude, **Code Mode** stands beside the model's name. Turn it on and Claude runs its tools from code, several at a time. It is set when a chat starts, so a chat that began without it doesn't show it.
+
+Only agents installed on your Mac are listed. If you are signed out of one, its list says so, and clicking that line starts the sign-in.
 
 The small meter beside the button shows how full the conversation's context is.
 
 ## Permissions
+
+Click the word beside the model, such as **Auto**, to change what the agent does without asking. Only the modes that agent has are listed.
 
 | Mode | What it does |
 | --- | --- |
@@ -356,7 +366,7 @@ The small meter beside the button shows how full the conversation's context is.
 | **Ask first** | Asks before edits and commands. Works with Claude, Codex and Gemini |
 | **Plan** | Reads and plans, changes nothing |
 
-New chats start in **Auto**. To change that for one project, open the permissions menu and choose **Use for new chats in** your project. To change it everywhere, use **New chats start in** in Settings › General.
+New chats start in **Auto**. To change that for one project, choose a mode, then click the word again and pick the line at the top, such as **Use Plan for new chats in storefront**. The line is there only when the project starts its chats in another mode. To change it everywhere, use **New chats start in** in Settings › General.
 
 ## Approvals
 
@@ -376,7 +386,7 @@ When an agent asks you to choose, press the number of an option, or use <kbd>↑
 
 ## Send while it works
 
-You can keep writing during a run. By default your message waits just above the box and goes out when the agent finishes. Point at a waiting message to send it now or remove it, or click its text to edit it. If you stop the agent, nothing more goes out until you press **Send now** or write something.
+You can keep writing during a run. By default your message waits just above the box and goes out when the agent finishes. Point at a waiting message and click **Steer** to send it now or × to remove it, or click its text to edit it. If you stop the agent, nothing more goes out until you press **Send now** or write something.
 
 - <kbd>⌘</kbd><kbd>Return</kbd> sends this message straight into the run.
 - <kbd>⇧</kbd><kbd>⌘</kbd><kbd>Return</kbd> sends the oldest waiting message now.
@@ -553,11 +563,15 @@ Hold <kbd>⌘</kbd> and click rows to select them, or hold <kbd>⇧</kbd> for a 
 
 ## Splits
 
-Press <kbd>⌘</kbd><kbd>D</kbd> to split to the right and <kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd> to split below. <kbd>⌘</kbd><kbd>J</kbd> adds a terminal to the right. You can also drag a row from the sidebar onto any side of any part, or onto the window's edge to place it along the whole split. <kbd>Esc</kbd> cancels the drag. A split holds up to six sessions: chats, terminals, notes and browser pages in any mix.
+Press <kbd>⌘</kbd><kbd>D</kbd> to split to the right and <kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd> to split below. <kbd>⌘</kbd><kbd>J</kbd> adds a terminal to the right. You can also drag a row from the sidebar onto any side of any part, or onto the window's edge to place it along the whole split. A split holds up to six sessions: chats, terminals, notes and browser pages in any mix.
+
+To move a part, drag it by its name. The other parts make room as you go, so you see the result before you let go. Drop it in the sidebar to give the session a row of its own. You can also drag the rows of a split up and down in the sidebar to change their places. <kbd>Esc</kbd> cancels a drag and <kbd>⌘</kbd><kbd>Z</kbd> undoes it.
+
+Double-click a name to make that part big, and again to show them all. Right-click the small map beside a split in the sidebar to stack the parts, put them side by side or take the split apart.
 
 Drag a divider to resize, and double-click it to make the sizes equal. <kbd>⌘</kbd><kbd>[</kbd> and <kbd>⌘</kbd><kbd>]</kbd> move between the parts.
 
-To close the session in a part, press <kbd>⌘</kbd><kbd>W</kbd>, middle-click its title, or click the ✕ on its row in the sidebar. <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> brings it back in the same place. To take it out and keep it open, right-click its row and choose **Remove from split**.
+To close the session in a part, press <kbd>⌘</kbd><kbd>W</kbd>, middle-click its name, or click the ✕ beside it. <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> brings it back in the same place. To take it out and keep it open, right-click its row and choose **Take out of split**.
 
 ## Sessions started by an agent
 
@@ -617,8 +631,8 @@ Pick what to compare at the top of the pane:
 | **Branch** | Everything since the branch left `main`, committed or not. |
 
 - **Split** puts old and new side by side. **Unified** shows one column.
-- Click a file's header to fold it.
-- Select lines and press <kbd>⌘</kbd><kbd>C</kbd> to copy them.
+- Click a file's header to fold it. Hover the header and click the copy button next to the name to copy the file's path.
+- Drag over the code to select text, double-click a word, or drag over the line numbers to select whole lines. Press <kbd>⌘</kbd><kbd>C</kbd> to copy.
 - Press <kbd>]</kbd> or <kbd>[</kbd> for the next or previous file, and <kbd>J</kbd> or <kbd>K</kbd> for the next or previous change.
 
 Binary files and files over 1 MB are listed without their contents. Sessions on a remote host have no Changes pane.
@@ -631,8 +645,8 @@ Once something is staged, choose **Staged** to see exactly what the next commit 
 
 ## Comment on lines
 
-1. Click a line, or drag over several.
-2. Press <kbd>Return</kbd>, type your comment, and press <kbd>Return</kbd> again to save it.
+1. Hover a line and click the **+** next to it. To comment on several lines, drag the **+** down over them, or select them first and click the **+** at the end of the selection.
+2. Type your comment and press <kbd>Return</kbd> to save it. With lines selected, <kbd>Return</kbd> also opens a comment.
 3. Repeat for other lines.
 4. Click the button that adds them to the prompt, such as **Add 2 comments to prompt**. They go into the session's message box with the file, line numbers and code.
 5. Add anything else you want to say, and send.
@@ -959,9 +973,9 @@ Source: https://diri.sh/docs/remote-hosts/
 
 ## What the machine needs
 
-- Linux on x86_64 or arm64, or a Mac with Apple silicon.
+- Linux on x86_64 or arm64, a Mac with Apple silicon, or 64-bit Windows 10 or 11. A [Windows PC](#set-up-a-windows-pc) needs a few settings first.
 - SSH access that works without typing a password. Diri uses your Mac's own SSH setup and can't answer a prompt.
-- The agents you want to use, installed and signed in on that machine. Your sign-ins on this Mac are not copied.
+- The agents you want to use. Diri can [install them](#install-agents) for you.
 
 Try it in a terminal before you add it:
 
@@ -981,6 +995,8 @@ The first connection copies a small helper into `~/.diri-odin-host` on that mach
 
 Settings, then **Hosts**, shows each machine with its processor, memory, disk, sessions and agents.
 
+Agents there use your sign-ins from this Mac: Diri copies the one a session needs when you start it. To keep them off a machine, open **Accounts** next to it and choose its own login.
+
 ## Start a session there
 
 On the new session page, open the checkout menu and pick the machine under **Run on**. Diri looks for a copy of the same repository in your home folder there and uses it. If you see **Not on devbox**, clone the project on that machine first. Otherwise the session starts in the home folder.
@@ -990,6 +1006,62 @@ Chats there work with Claude, Codex and Gemini models. Every other agent can run
 Remote sessions have a small server icon in the sidebar. The sidebar's filter menu can show one machine at a time.
 
 A few things stay on your Mac: files attached to a chat, computer use, and Diri's own tools for agents. In a remote chat, Codex and Gemini can't stop to ask you, so **Ask first** lets them read but not make changes.
+
+## Install agents
+
+In Settings, then **Hosts**, choose **Set up…** from the machine's menu and press **Install agents…**. A machine with no agents shows the button in the list too. Tick the ones you want and press **Install**.
+
+Diri runs each agent's own installer, for your user only and without an administrator. An agent that can't be installed that way is greyed out and says why. Some need Node.js or uv on the machine first.
+
+Claude Code, Codex, Antigravity and Grok Build use your sign-ins from this Mac. For the others press **Sign in…** next to the agent: its own sign-in opens in a terminal on that machine, and you finish it from here.
+
+## Set up a Windows PC
+
+Windows itself is enough: you don't need WSL. One step happens at the PC, the rest in Diri.
+
+1. In Settings, then **Hosts**, press **Set up a Windows PC…** and copy the line it shows.
+2. On the PC, open PowerShell as administrator, paste the line and run it. You can run it again later if you need to.
+3. It ends by showing a name such as `you@my-pc.local`. In Diri, press **Connect a host…** and type that name.
+4. The first time, open the PC's menu in **Hosts** and choose **Set up…** to see its fingerprint. If it matches the one the PC showed, press **Trust**.
+
+The line adds **OpenSSH Server** from Windows and starts it with the PC. It lets computers on the same network connect on port 22, and adds your Mac's public SSH key to your account. Administrators' keys go to `C:\ProgramData\ssh\administrators_authorized_keys`, other people's to `.ssh\authorized_keys` in their user folder.
+
+**Set up…** shows which of these steps work and what to do about the first one that doesn't.
+
+If you'd rather not run the line, do the same by hand: add **OpenSSH Server** in **Settings > System > Optional features**, set **OpenSSH SSH Server** to start automatically in **Services** and start it, then add your Mac's public key to the file named above. Only administrators and the system may have access to the administrators' file.
+
+Keep Command Prompt as the shell Windows opens for SSH. It is the default. If someone changed it to PowerShell, Diri can't start sessions there and says so.
+
+Moving a session to or from a Windows PC doesn't work yet.
+
+## Wake a computer that is off
+
+Diri can turn on a computer that supports Wake on LAN. Use a network cable: most computers can't be woken over Wi-Fi.
+
+1. In the computer's BIOS, turn on **Wake on LAN**. Diri can't do this one for you.
+2. In Diri, open the machine's menu in **Hosts** and choose **Set up…** while the computer is on. For a Windows PC, Diri fills in the network address. For others press **Find**, or type it.
+3. On a Windows PC, the same page shows the settings that matter: the network adapter listens for Wake and may wake the PC, fast startup is off, and the PC stays awake when plugged in. Press the button under each one that isn't right. If your account there isn't an administrator, the page shows a line to run at the PC instead.
+4. Shut the computer down and press **Wake** in **Hosts**. Diri connects when it has started. If you turned on Wake for the network adapter, restart the PC once first.
+
+Diri only wakes a computer when you press **Wake**.
+
+If nothing answers, check the network cable and the BIOS setting. If you are away from home, check the router too.
+
+### Wake it from somewhere else
+
+The steps above are enough on your home network. From elsewhere, enter your home address in **Set up…**, then add a port forwarding rule in your router:
+
+1. In the router's DHCP settings, give the computer a fixed address.
+2. Forward **UDP** port 9 to port 9 at your network's broadcast address. That is usually the computer's address with 255 as the last number, such as `192.168.1.255`. Forwarding to the computer's own address often fails, because the router forgets a computer that is off.
+3. Make sure the rule is switched on.
+
+If your internet provider blocks port 9, forward another outside port, such as 40009, to inside port 9. Enter the outside port in Diri.
+
+Shut the computer down and try it from another network, such as your phone's, before you rely on it.
+
+The forwarded port only wakes the computer. To connect to it from elsewhere, put both on Tailscale and use its Tailscale name. Tailscale can't wake a computer that is off.
+
+Shutting a computer down ends the sessions on it. They pause while it sleeps, so set sleep to **Never** when plugged in.
 
 ## When the connection drops
 
@@ -1103,7 +1175,7 @@ The model list comes from the version you have installed, so updating the agent 
 
 ## Other agents you can chat with
 
-Once one of these is installed, it appears under the <kbd>⋯</kbd> at the end of the model picker. Diri shows up to eight at a time.
+Once one of these is installed, its logo appears beside the model's name when you open the model picker. To hide one, turn it off in **Settings › Agents**.
 
 | Agent | Command | Install |
 | --- | --- | --- |
@@ -1118,7 +1190,7 @@ Once one of these is installed, it appears under the <kbd>⋯</kbd> at the end o
 | Qwen Code | `qwen` | `npm install -g @qwen-code/qwen-code` |
 | [Amp](/agents/amp/) | `amp-acp` | From the ACP registry |
 | [Hermes](/agents/hermes/) | `hermes` | `curl -fsSL https://hermes-agent.nousresearch.com/install.sh \| bash` |
-| [Kimi Code](/agents/kimi/) | `kimi-code` | `npm install -g @moonshot-ai/kimi-code` |
+| [Kimi Code](/agents/kimi/) | `kimi` | `npm install -g @moonshot-ai/kimi-code` |
 | Auggie | `auggie` | `npm install -g @augmentcode/auggie` |
 | [Factory Droid](/agents/droid/) | `droid` | `npm install -g droid` |
 | Mistral Vibe | `vibe-acp` | `uv tool install mistral-vibe` |
@@ -1268,6 +1340,7 @@ Opens a session: a chat, an agent in a terminal, a plain terminal, a browser pag
 | `base` | string | Not working yet, like `worktree`. |
 | `split` | `none`, `left`, `right`, `bottom` | Optionally open the new session directly in a split pane. |
 | `host` | string | Run the chat on this host (a name from diri_list_hosts) in its checkout of the project. Chat kind only; the agent uses that host's own login. |
+| `result_schema` | object | Chat only: JSON Schema its result must match. |
 
 ### `diri_open_sessions`
 
@@ -1283,6 +1356,7 @@ Opens several chats at once, each under the session that asked. Give a list, or 
 | `title` | string | Title for every session; {n} is the index. |
 | `cwd` | string | Working directory (the project on this Mac). |
 | `parent_session_id` | string | Parent session ID (defaults to the calling session). |
+| `result_schema` | object |  |
 
 ### `diri_list_sessions`
 
@@ -1320,13 +1394,14 @@ Sends a message to another session.
 
 ### `diri_wait_for_session`
 
-Waits until a session finishes its turn, then returns its answer.
+Waits until a session finishes its turn, then returns its answer. Given several sessions, it returns as soon as any of them finishes.
 
 | Argument | Type | Notes |
 | --- | --- | --- |
-| `session_id` | string | **Required.** Session ID to wait for. |
-| `timeout_s` | number | Maximum wait duration in seconds (default 300). |
-| `poll_ms` | integer | Poll interval in milliseconds (default 120). |
+| `session_id` | string |  |
+| `session_ids` | string array |  |
+| `timeout_s` | number | Default 300. |
+| `poll_ms` | integer | Default 120. |
 
 ### `diri_close_session`
 
@@ -1385,6 +1460,14 @@ Sends a result, an update or a problem to the session that started this one.
 | `status` | `update`, `done`, `blocked`, `failed` | Completion status (default done). |
 | `details` | string | Optional supporting details. |
 | `parent_session_id` | string | Explicit parent session ID override. |
+
+### `diri_submit_result`
+
+Hands in a result in the shape the parent session asked for. Diri checks the shape and says what to fix.
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `result` | any | **Required.** |
 
 ### `diri_set_parent`
 
@@ -1727,14 +1810,18 @@ Dictation uses Apple's speech recognition. It runs on your Mac when macOS suppor
 
 At most once a day, Diri sends:
 
-- a random number for this install
+- a random number for this install, and your Mac login name
 - which days you used Diri and how often it was opened
 - how many chats and terminals were started, and with which agents
+- how many messages you sent in chats, and how many turns agents in terminals finished
+- whether you used splits, worktrees, changes, notes, schedules or your iPhone that day
+- how many times something failed, and which kind of failure: signed out, agent not installed, usage limit, no connection, message not sent, worktree not made, or another error
+- how long Diri took to open, and how long the first word of a reply took, as rough ranges
 - the version of Diri and macOS, and the type of processor
 
 After a crash or a freeze, it sends which part of Diri's own code was running, the version, and which kind of screen was open, such as a chat or a note.
 
-Neither includes prompts, output, code, file paths, or the names of projects and machines.
+Neither includes prompts, output, code, the text of errors, file paths, or the names of projects and machines.
 
 To turn both off, open Settings, then **General**, and switch off **Share usage and crash reports**. Anything that was waiting to be sent is not sent later either.
 
@@ -1827,11 +1914,12 @@ Source: https://diri.sh/docs/troubleshooting/
 | Message | What to do |
 | --- | --- |
 | **Can't reach devbox** | Hold the pointer over it to see the reason from SSH. Then run `ssh devbox` in a terminal. It has to connect without asking you anything. |
+| **No answer to Wake** | Check the computer's network cable, its BIOS and, away from home, your router. See [Wake a computer that is off](/docs/remote-hosts/#wake-a-computer-that-is-off). |
 | **devbox is offline · Reconnecting…** | Wait. Your session keeps running there. Check that the machine is on and your network works. |
 | **This session ended on devbox** | The program ended or the machine restarted. Click **Start again**. |
 | **Not on devbox** | Diri found no copy of this repository there. Clone it in your home folder on that machine. |
 | An agent **runs on this Mac only** | Chats on remote machines work with Claude, Codex and Gemini. Run the other agent in a terminal there. |
-| A system **is not supported** | Use Linux on x86_64 or arm64, or a Mac with Apple silicon. |
+| A system **is not supported** | Use Linux on x86_64 or arm64, a Mac with Apple silicon, or 64-bit Windows. |
 
 ## iPhone
 

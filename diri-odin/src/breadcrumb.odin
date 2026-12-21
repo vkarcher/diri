@@ -166,6 +166,7 @@ bc_layout :: proc(steps: []Bc_Crumb, text_ws: []f32, x, y, h, max_w: f32, m: Bc_
 			c.text_w = max(0, w - m.pad - m.gap - m.sep - m.pad_sep)
 		}
 		c.cut = text_ws[i] > c.text_w + 0.5
+		if !c.cut do c.text_w = max(c.text_w, text_ws[i]) + 0.5 // it fits: rounding must not cost it its last letters
 		emit(out, c)
 		cx += w
 	}
@@ -233,7 +234,9 @@ bc_draw_crumb :: proc(dl: ^Draw_List, c: ^Bc_Crumb, m: Bc_Metrics, th: ^Theme, l
 	switch c.kind {
 	case .Current:
 		col := dimmed ? th.text_muted : th.text
-		draw_text_ellipsized(dl, c.label, c.r.x + m.pad, c.r, c.text_w, m.text_pt, col, .Medium)
+		label := c.label
+		if c.cut && c.agent >= 0 && int(c.agent) < g_app.agent_count do label = split_short_name(&g_app, int(c.agent), label, c.text_w, m.text_pt, .Medium) // split_motion.odin
+		draw_text_ellipsized(dl, label, c.r.x + m.pad, c.r, c.text_w, m.text_pt, col, .Medium)
 		return
 	case .Project, .Ancestor:
 		col := bc_mix(th.text_muted, th.text, link_t)
@@ -249,6 +252,11 @@ bc_draw_crumb :: proc(dl: ^Draw_List, c: ^Bc_Crumb, m: Bc_Metrics, th: ^Theme, l
 
 // Builds the trail for session `agent_idx`. Shared by the live header and the tests/probe.
 bc_build_steps :: proc(app: ^App_State, agent_idx: int, steps: ^[BC_MAX_STEPS]Bc_Crumb, text_ws: ^[BC_MAX_STEPS]f32, m: Bc_Metrics, with_project := true) -> int {
+	if privacy_mode_active() {
+		steps[0] = Bc_Crumb{kind = .Current, agent = i16(agent_idx), label = "Diri"}
+		text_ws[0] = measure_text("Diri", m.text_pt, bc_style(.Current)) + 4.0
+		return 1
+	}
 	a := &app.agents[agent_idx]
 	n := 0
 	plbl := (a.group >= 0 && a.group < app.group_count) ? group_label(&app.groups[a.group], app.locale) : tr(app.locale, .No_Project)
@@ -327,10 +335,10 @@ bc_draw :: proc(
 		fluid_hover_target(&s.hover, {}, false)
 	}
 	// spring.fast: 0.08 s position, 0.08 s fade in / 0.06 s fade out.
-	anim |= spring_step(&s.hover.x, dt, 0.08)
-	anim |= spring_step(&s.hover.y, dt, 0.08)
-	anim |= spring_step(&s.hover.w, dt, 0.08)
-	anim |= spring_step(&s.hover.h, dt, 0.08)
+	anim |= spring_step(&s.hover.x, dt, 0.08, eps = SPRING_EPS_PX)
+	anim |= spring_step(&s.hover.y, dt, 0.08, eps = SPRING_EPS_PX)
+	anim |= spring_step(&s.hover.w, dt, 0.08, eps = SPRING_EPS_PX)
+	anim |= spring_step(&s.hover.h, dt, 0.08, eps = SPRING_EPS_PX)
 	anim |= spring_step(&s.hover.opacity, dt, s.hover.active ? 0.08 : 0.06)
 	draw_fluid_hover(dl, &s.hover, th.hover_fill)
 
@@ -407,7 +415,8 @@ bc_handle_click :: proc(app: ^App_State, active_si: int, is_home: bool, x, y: f3
 	case .Ancestor:
 		idx := int(c.agent)
 		if !bc_agent_ok(app, idx, s.ids[ci]) do return true
-		select_agent(app, idx)
+		if active_si < 0 do fam_zoom_to(app, idx, -1) // family_zoom.odin
+		else do select_agent(app, idx)
 	case .Ellipsis:
 		bc_open_menu(app, slot, c.r)
 	}
@@ -482,7 +491,14 @@ bc_menu_draw :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, roving: i32, s
 	if mn.count == 0 do return
 	m := bc_metrics(app.size_tier)
 	pr := rect_scale_center(mn.rect, sc)
-	draw_surface(dl, pr, 4, 12.0, th, 2)
+	bc_glass := glass_enabled()
+	bc_tok: Glass_Token
+	if bc_glass {
+		bc_tok = glass_surface_begin(dl, GLASS_ID_CONTEXT_MENU, pr, 12.0)
+	} else {
+		draw_surface(dl, pr, 4, 12.0, th, 2)
+	}
+	defer if bc_glass do glass_surface_end(dl, bc_tok)
 	old := clip_push(dl, pr)
 	defer dl.clip = old
 	for i in 0 ..< mn.count {
@@ -496,7 +512,7 @@ bc_menu_draw :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, roving: i32, s
 }
 
 // Static trail for panes without a session yet (split draft: project › New session).
-bc_draw_static :: proc(dl: ^Draw_List, x, y, h, max_w: f32, project_lbl, current_lbl: string, th: ^Theme, tier: Size_Tier, dimmed: bool) -> Rect {
+bc_draw_static :: proc(dl: ^Draw_List, x, y, h, max_w: f32, project_lbl, current_lbl: string, th: ^Theme, tier: Size_Tier, dimmed: bool, name: ^Rect = nil, mx: f32 = -1e6, my: f32 = -1e6) -> Rect {
 	m := bc_metrics(tier)
 	steps := [2]Bc_Crumb{{kind = .Project, agent = -1, label = project_lbl}, {kind = .Current, agent = -1, label = current_lbl}}
 	tws := [2]f32{measure_text(project_lbl, m.text_pt, .Regular), measure_text(current_lbl, m.text_pt, .Medium)}
@@ -504,6 +520,11 @@ bc_draw_static :: proc(dl: ^Draw_List, x, y, h, max_w: f32, project_lbl, current
 	bc_layout(steps[:], tws[:], x, y, h, max_w, m, &lay)
 	old := clip_push(dl, Rect{x, y, max_w, h})
 	defer dl.clip = old
+	if name != nil && lay.n > 0 { // it can be taken hold of: it lights as the other names do
+		last := lay.crumbs[lay.n - 1].r
+		name^ = {x - TOOLBAR_MARK_W - 4, last.y, last.x + last.w - x + TOOLBAR_MARK_W + 4, last.h} // with its icon and project
+		if rect_contains(name^, mx, my) do draw_rect(dl, last, th.hover_fill, 7)
+	}
 	for i in 0 ..< lay.n do bc_draw_crumb(dl, &lay.crumbs[i], m, th, 0, dimmed)
 	return lay.n > 0 ? lay.crumbs[0].r : {}
 }

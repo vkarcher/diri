@@ -22,7 +22,11 @@ precision highp int;
 #endif
 
 #ifdef HLSL
-cbuffer U : register(b0) { float2 viewport; float scale; float img_k; }; // img_k: image uvs are of a 4096 atlas; the texture starts smaller
+cbuffer U : register(b0) {
+    float2 viewport; float scale; float img_k; // img_k: image uvs are of a 4096 atlas; the texture starts smaller
+    float4 cut; // where a blur takes over (plat_blur.h): from y down, over a height; from y up, over a height
+    float2 origin; // the point at the top left
+};
 struct Quad {
     float4 rect : TEXCOORD0; float4 color : TEXCOORD1; float4 border : TEXCOORD2; float4 shape : TEXCOORD3;
     float4 uv : TEXCOORD4; float4 clip : TEXCOORD5; float4 fade : TEXCOORD6; uint vid : SV_VertexID;
@@ -43,6 +47,10 @@ uniform vec4 u_view; // width, height, scale, and img_k: image uvs are of a 4096
 #define viewport u_view.xy
 #define scale u_view.z
 #define img_k u_view.w
+uniform vec4 u_cut; // where a blur takes over (plat_blur.h): from y down, over a height; from y up, over a height
+uniform vec4 u_origin; // xy: the point at the top left
+#define cut u_cut
+#define origin u_origin.xy
 #ifdef VERTEX
 #define VARY out
 layout(location = 0) in vec4 a_rect;
@@ -75,6 +83,7 @@ STATIC float2 corner_at(float4 rect, float4 shape, float2 c) {
     bool beam = shape.w > 12.5 && shape.w < 13.5; // padded by its glow like a shadow
     bool seg = shape.w > 21.5 && shape.w < 22.5; // a piece of a line, padded like a rect
     bool soft_mask = shape.w > 24.5 && shape.w < 25.5; // streaming Soft Mask glyph
+    bool ring_sdf = shape.w > 26.5 && shape.w < 27.5; // analytical radial launch ring
     if (soft_mask) {
         float2 base = floor(rect.xy * scale + 0.502) / scale;
         float pad = shape.z > 0.05 ? ceil(shape.z * 1.15) : 0.0;
@@ -84,9 +93,14 @@ STATIC float2 corner_at(float4 rect, float4 shape, float2 c) {
         float2 pad = float2(3.0, ceil(shape.z) + 1.0);
         return floor(rect.xy * scale + 0.502) / scale - pad + c * (rect.zw + pad * 2.0);
     }
-    if (((shape.w > 0.5 && shape.w < 1.5) || shape.w > 2.5) && !beam && !seg)
+    if (shape.w > 1.2 && shape.w < 1.3) { // a glyph turned by shape.x radians around its middle
+        float2 o = (c - 0.5) * rect.zw;
+        float sn = sin(shape.x), cs = cos(shape.x);
+        return rect.xy + rect.zw * 0.5 + float2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+    }
+    if (((shape.w > 0.5 && shape.w < 1.5) || shape.w > 2.5) && !beam && !seg && !ring_sdf)
         return floor(rect.xy * scale + 0.502) / scale + c * rect.zw;
-    float pad = (shape.w > 1.5 && !seg) ? shape.z * 2.5 + 2.0 : 1.0;
+    float pad = (shape.w > 1.5 && !seg && !ring_sdf) ? shape.z * 2.5 + 2.0 : 1.0;
     return rect.xy - pad + c * (rect.zw + pad * 2.0);
 }
 STATIC float2 uv_at(float4 rect, float4 shape, float4 uvq, float2 c) {
@@ -107,7 +121,8 @@ V vs_main(Quad q) {
     float2 c = float2(q.vid & 1, q.vid >> 1);
     float2 p = corner_at(q.rect, q.shape, c);
     V o;
-    o.pos = float4(p.x / viewport.x * 2.0 - 1.0, 1.0 - p.y / viewport.y * 2.0, 0.0, 1.0);
+    float2 v = (p - origin) / viewport;
+    o.pos = float4(v.x * 2.0 - 1.0, 1.0 - v.y * 2.0, 0.0, 1.0);
     o.at = float4(p - q.rect.xy - q.rect.zw * 0.5, p);
     o.uv = float4(uv_at(q.rect, q.shape, q.uv, c), q.rect.zw * 0.5);
     o.color = q.color; o.border = q.border; o.shape = q.shape; o.clip = q.clip; o.fade = q.fade;
@@ -118,7 +133,8 @@ V vs_main(Quad q) {
 void main() {
     vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1);
     vec2 p = corner_at(a_rect, a_shape, c);
-    gl_Position = vec4(p.x / viewport.x * 2.0 - 1.0, 1.0 - p.y / viewport.y * 2.0, 0.0, 1.0);
+    vec2 v = (p - origin) / viewport;
+    gl_Position = vec4(v.x * 2.0 - 1.0, 1.0 - v.y * 2.0, 0.0, 1.0);
     v_at = vec4(p - a_rect.xy - a_rect.zw * 0.5, p);
     v_uv = vec4(uv_at(a_rect, a_shape, a_uv, c), a_rect.zw * 0.5);
     v_color = a_color; v_border = a_border; v_shape = a_shape; v_clip = a_clip; v_fade = a_fade;
@@ -441,7 +457,15 @@ STATIC float4 state_edge(float2 p, float2 half_size, float2 uv, float4 color, fl
 }
 
 // A subagent's face: shader.metal's kind 23, line for line.
-STATIC float face_hash(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+// hash_u32 and hash_unit of pseudo_random.odin, bit for bit.
+STATIC uint hash_u32(uint h) {
+    h ^= h >> 16; h *= 0x7feb352du;
+    h ^= h >> 15; h *= 0x846ca68bu;
+    return h ^ (h >> 16);
+}
+STATIC float face_hash(float2 p) { // p: a whole-number grid point
+    return float(hash_u32(uint(int(p.x)) + hash_u32(uint(int(p.y)))) >> 8) / 16777216.0;
+}
 STATIC float face_noise(float2 p) {
     float2 i = floor(p), f = fract(p);
     float2 u = f * f * (3.0 - 2.0 * f);
@@ -534,6 +558,94 @@ STATIC float4 shade(float2 local, float2 screen, float2 uv, float2 half_size, fl
         }
         float a2 = color.a * sc;
         return float4(color.rgb * a2, a2);
+    }
+    if (kind > 26.5 && kind < 27.5) { // analytical radial launch ring (shader.metal, kind 27)
+        float r = length(local);
+        float raa = max(fwidth(r), 0.5);
+        float r_out = max(shape.x, 4.0);
+        float outer_cov = 1.0 - smoothstep(-raa * 0.5, raa * 0.5, r - r_out);
+        if (outer_cov < 0.002) return none;
+
+        float r_hub = shape.y;
+        float rim_w = max(uv.y, 1.0);
+        float r_track = max(r_out - rim_w, r_hub + 2.0);
+        float glass = shape.z >= 1.5 ? 1.0 : 0.0;
+        float dark = (shape.z - glass * 2.0) > 0.5 ? 1.0 : 0.0;
+        float count = max(border.x, 1.0);
+        float sel_turn = border.y;
+        float sel_a = saturate(border.z);
+        float rim_turn = border.w;
+
+        float turn = fract(atan2(local.x, -local.y) / 6.28318531 + 1.0);
+        float da_sel = abs(fract(turn - sel_turn + 0.5) - 0.5);
+        float da_rim = abs(fract(turn - rim_turn + 0.5) - 0.5);
+
+        float in_hub = 1.0 - smoothstep(-raa * 0.5, raa * 0.5, r - r_hub);
+        float in_bezel = smoothstep(-raa * 0.5, raa * 0.5, r - r_track);
+        float in_track = saturate((1.0 - in_hub) * (1.0 - in_bezel));
+
+        float3 track_rgb = color.rgb;
+        float3 bezel_rgb = dark > 0.5 ? track_rgb * 0.68 : track_rgb * 0.935;
+        float3 hub_rgb = dark > 0.5 ? track_rgb * 0.78 : track_rgb * 0.972;
+
+        float3 rgb = track_rgb * in_track + bezel_rgb * in_bezel + hub_rgb * in_hub;
+        float base_a = glass > 0.5
+            ? (0.10 * in_track + 0.24 * in_bezel + 0.28 * in_hub)
+            : 0.985;
+        float4 col = float4(rgb * base_a, base_a);
+
+        float half_w = 0.5 / count;
+        float wedge_edge = (da_sel - half_w) * 6.28318531 * r;
+        float wedge_cov = (1.0 - smoothstep(-raa * 0.5, raa * 0.5, wedge_edge)) * in_track * sel_a;
+        if (wedge_cov > 0.001) {
+            float3 w_rgb = dark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
+            float w_a = wedge_cov * (glass > 0.5 ? (dark > 0.5 ? 0.17 : 0.12) : (dark > 0.5 ? 0.085 : 0.065));
+            col = float4(w_rgb * w_a, w_a) + col * (1.0 - w_a);
+
+            float rim_hi = (1.0 - smoothstep(0.0, 1.05, abs(r - (r_track - 0.55)))) * wedge_cov;
+            float hi_a = rim_hi * (dark > 0.5 ? 0.24 : 0.14);
+            col = float4(w_rgb * hi_a, hi_a) + col * (1.0 - hi_a);
+        }
+
+        float3 ink = dark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
+        if (count > 1.5 && in_track > 0.001) {
+            float div_t = abs(fract(turn * count) - 0.5) / count;
+            float div_dist = div_t * 6.28318531 * r;
+            float div_cov = (1.0 - smoothstep(0.45 - raa * 0.5, 0.45 + raa * 0.5, div_dist)) * in_track;
+            float da = div_cov * (glass > 0.5 ? (dark > 0.5 ? 0.13 : 0.11) : (dark > 0.5 ? 0.08 : 0.075));
+            col = float4(ink * da, da) + col * (1.0 - da);
+        }
+
+        float b_out = 1.0 - smoothstep(0.45 - raa * 0.5, 0.45 + raa * 0.5, abs(r - (r_out - 0.5)));
+        float b_seam = 1.0 - smoothstep(0.45 - raa * 0.5, 0.45 + raa * 0.5, abs(r - r_track));
+        float b_hub = 1.0 - smoothstep(0.45 - raa * 0.5, 0.45 + raa * 0.5, abs(r - r_hub));
+        float b_groove = 1.0 - smoothstep(0.45 - raa * 0.5, 0.45 + raa * 0.5, abs(r - (r_hub - 2.6)));
+        float hair_a = saturate(
+            b_out * (dark > 0.5 ? 0.15 : 0.11) +
+            b_seam * (dark > 0.5 ? 0.075 : 0.065) +
+            b_hub * (dark > 0.5 ? 0.15 : 0.11) +
+            b_groove * (dark > 0.5 ? 0.05 : 0.04)
+        );
+        if (hair_a > 0.001) {
+            col = float4(ink * hair_a, hair_a) + col * (1.0 - hair_a);
+        }
+
+        if (sel_a > 0.002) {
+            float r_arc = r_track + rim_w * 0.50;
+            float arc_hr = max(rim_w * 0.29, 1.0);
+            float arc_half = (0.5 / count) * 0.80;
+            float d_ang = max(da_rim - arc_half, 0.0) * 6.28318531 * r_arc;
+            float d_rad = abs(r - r_arc);
+            float d_arc = length(float2(d_ang, d_rad)) - arc_hr;
+            float arc_cov = (1.0 - smoothstep(-raa * 0.5, raa * 0.5, d_arc)) * sel_a;
+            if (arc_cov > 0.001) {
+                float3 arc_rgb = dark > 0.5 ? float3(0.92, 0.92, 0.94) : float3(0.11, 0.11, 0.13);
+                float aa_arc = arc_cov * (dark > 0.5 ? 0.80 : 0.72);
+                col = float4(arc_rgb * aa_arc, aa_arc) + col * (1.0 - aa_arc);
+            }
+        }
+
+        return col * (outer_cov * color.a);
     }
     if (kind > 25.5 && kind < 26.5) { // a glyph at a message's moving cut (user_fold.odin)
         float near_cut = 1.0 - saturate((border.x - screen.y) / max(border.y, 1.0));
@@ -674,6 +786,8 @@ STATIC float4 masked(float4 c, float2 p, float4 clip, float4 fade) {
         float t0 = saturate((p.y - fade.x) / fade.z), t1 = saturate((fade.y - p.y) / fade.z);
         c = c * ((1.0 - floor(fade.w / 256.0) / 255.0 * (1.0 - t0)) * (1.0 - fmod(fade.w, 256.0) / 255.0 * (1.0 - t1)));
     }
+    if (cut.y > 0.0) c = c * saturate((cut.x + cut.y - p.y) / cut.y);
+    if (cut.w > 0.0) c = c * saturate((p.y - cut.z + cut.w) / cut.w);
     return c;
 }
 

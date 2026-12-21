@@ -39,6 +39,8 @@ Message_Ask_Answer :: struct {
 	question: string,
 	answer:   string,
 	denied:   bool, // a declined tool approval (approvals.odin)
+	approval: bool, // about running a tool, not a question
+	step:     int,  // 1 + the step that asked the question; 0 = not known
 }
 
 Pending_Ask :: struct {
@@ -186,9 +188,29 @@ ask_write_message_json :: proc(sb: ^strings.Builder, m: ^Store_Message) {
 		strings.write_string(sb, ",\"a\":")
 		json_write_str(sb, a.answer)
 		if a.denied do strings.write_string(sb, ",\"d\":true")
+		if a.approval do strings.write_string(sb, ",\"p\":true")
+		if a.step > 0 do fmt.sbprintf(sb, ",\"s\":%d", a.step)
 		strings.write_byte(sb, '}')
 	}
 	strings.write_byte(sb, ']')
+}
+
+// The step that put a question to the person.
+ask_step_is :: proc(label: string) -> bool {
+	return label == "Using AskUserQuestion" || label == "Using request_user_input" || label == "AskUserQuestion"
+}
+
+// Records from before `approval` was kept say it in their answer.
+ask_is_approval :: proc(a: ^Message_Ask_Answer) -> bool {
+	return a.approval || a.denied || a.step == 0 && (a.answer == "Allowed" || a.answer == "Always allowed here")
+}
+
+// Whether `a` is what the person answered to step `key`. An old record belongs to the last question asked.
+ask_answers_step :: proc(m: ^Store_Message, a: ^Message_Ask_Answer, key: int) -> bool {
+	if ask_is_approval(a) do return false
+	if a.step > 0 do return a.step == key + 1
+	#reverse for s, i in m.steps do if ask_step_is(s) do return i == key
+	return false
 }
 
 ask_parse_thread_json :: proc(tobj: json.Object, th: ^Store_Thread) {
@@ -232,6 +254,8 @@ ask_parse_message_json :: proc(mobj: json.Object, msg: ^Store_Message) {
 			question = strings.clone(q),
 			answer   = strings.clone(a),
 			denied   = json_obj_bool(o, "d", false),
+			approval = json_obj_bool(o, "p", false),
+			step     = max(0, json_obj_int(o, "s", 0)),
 		})
 	}
 }
@@ -337,7 +361,7 @@ ask_codex_answer_prompt :: proc(pairs: []Message_Ask_Answer, allocator := contex
 
 ask_job_write :: proc(job: ^Daemon_Job, line: string) -> bool {
 	if job.stdin_fd <= 0 do return false
-	if !daemon_send_line(job.stdin_fd, line) {
+	if !daemon_job_send_line(job.stdin_fd, line) { // daemon_out.odin: queued, never waits for the agent
 		diri_fd_close(job.stdin_fd)
 		job.stdin_fd = -1
 		return false
@@ -347,7 +371,7 @@ ask_job_write :: proc(job: ^Daemon_Job, line: string) -> bool {
 
 ask_job_close_stdin :: proc(job: ^Daemon_Job) {
 	if len(job.remote_host) > 0 do remote_chat_stdin_closed(job) // no end-of-input on a host (remote_chat.odin)
-	if job.stdin_fd > 0 do diri_fd_close(job.stdin_fd)
+	if job.stdin_fd > 0 do daemon_job_close_stdin(job.stdin_fd) // daemon_out.odin: after what is queued
 	job.stdin_fd = -1
 }
 
@@ -359,8 +383,13 @@ ask_job_send_prompt :: proc(job: ^Daemon_Job, prompt: string, key := "") -> bool
 @(private = "file")
 ask_set_messages_asked :: proc(msg: ^Store_Message, pairs: []Message_Ask_Answer) {
 	// Appends: tool approvals settled earlier in the turn keep their rows (approvals.odin).
+	step := 0
+	#reverse for s, i in msg.steps do if ask_step_is(s) {
+		step = i + 1
+		break
+	}
 	for &a in pairs {
-		append(&msg.asked, Message_Ask_Answer{header = strings.clone(a.header), question = strings.clone(a.question), answer = strings.clone(a.answer)})
+		append(&msg.asked, Message_Ask_Answer{header = strings.clone(a.header), question = strings.clone(a.question), answer = strings.clone(a.answer), step = step})
 	}
 }
 
@@ -376,6 +405,7 @@ ask_clear_thread :: proc(d: ^Daemon, th: ^Store_Thread, broadcast: bool) {
 
 // Returns true when the line was a control message (never a transcript line).
 ask_daemon_claude_line :: proc(d: ^Daemon, job: ^Daemon_Job, line: string) -> bool {
+	if strings.has_prefix(line, `{"type":"stream_event"`) do return false // nearly every line, and none of the kinds below
 	is_ctrl := strings.contains(line, `"type":"control_request"`)
 	is_cancel := strings.contains(line, `"type":"control_cancel_request"`)
 	is_result := strings.contains(line, `"type":"result"`)
@@ -451,6 +481,7 @@ ask_daemon_claude_line :: proc(d: ^Daemon, job: ^Daemon_Job, line: string) -> bo
 				questions     = qs,
 				questions_raw = strings.clone(raw),
 			}
+			turn_resume_on_waiting_changed(d, th)
 			daemon_save_state(d)
 			daemon_broadcast_state(d)
 		case "ExitPlanMode":
@@ -725,6 +756,7 @@ ask_codex_after_job :: proc(d: ^Daemon, job: ^Daemon_Job) {
 		for &o in q.options do append(&nq.options, Agent_Question_Option{label = strings.clone(o.label), description = strings.clone(o.description)})
 		append(&th.pending_ask.questions, nq)
 	}
+	turn_resume_on_waiting_changed(d, th)
 }
 
 // Test hook: run a fake agent executable instead of the provider CLI.

@@ -4,9 +4,9 @@ import "core:math"
 import "core:slice"
 
 // ── Archive dissolve ─────────────────────────────────────────────────────────
-// Settling a session from the sidebar crumbles its row. A ragged front sweeps it from the right end,
-// where its Settle button is, with a thin ember line riding the front; grains lift off where the front
-// passes and fall into the Settled count, which ticks once when they land. The row keeps its place
+// Closing a session from the sidebar crumbles its row. A ragged front sweeps it from the right end,
+// where its word Close is, with a thin ember line riding the front; grains lift off where the front
+// passes and fall into the Closed count, which ticks once when they land. The row keeps its place
 // until it is gone, then the rows below close the gap with the list's usual glide. Several rows
 // settled together go top to bottom a beat apart and their grains land together.
 // Settled with the pointer, the landing is one tap on the trackpad (haptics.odin), however many rows.
@@ -17,7 +17,7 @@ import "core:slice"
 // allocated and no pipeline exists for it: with no row dissolving, the shader does one compare per
 // vertex and the app does one compare per frame.
 //
-// Plain move (today's behaviour): Reduce Motion, the Settled shelf open (the row has a place to go
+// Plain move (today's behaviour): Reduce Motion, Closed open (the row has a place to go
 // in it), a row that is not on screen, Linux and Windows.
 
 AD_MAX :: 16 // rows at once; matches DIRI_DISSOLVE_MAX (shader.metal, platform_macos.m)
@@ -36,7 +36,7 @@ Ad_Row :: struct {
 	idx:      int,
 	sec:      Sbg_Section, // where it stays until it is gone
 	delay:    f32, // batch clock when its front starts
-	rect:     Rect, // where it was drawn last
+	rect:     Rect, // where it was drawn last, in the list's own space (y + scroll): its grains go on leaving from there while the list scrolls
 	ink:      Color,
 	seed:     u32,
 	q0, q1:   i32,
@@ -54,7 +54,7 @@ Archive_Dissolve :: struct {
 	t:         f32, // batch clock
 	arrive:    f32, // the grains land
 	landed:    bool,
-	pending:   i32, // rows already in Settled whose grains are still in the air: not counted yet
+	pending:   i32, // rows already in Closed whose grains are still in the air: not counted yet
 	felt:      bool, // one of them was settled with the pointer: one tap when they land, however many
 	tick:      f32, // seconds since the count ticked; < 0 none
 	published: bool,
@@ -87,7 +87,7 @@ ad_begin :: proc(app: ^App_State, idx: int) -> bool {
 	if !c.valid || idx < 0 || idx >= app.agent_count || idx >= MAX_AGENTS do return false
 	sec := c.section[idx]
 	if sec == .Settled || sec == .Hidden || sec == .Archived do return false
-	if c.shelf_open[1] do return false // it shows up in the open shelf: the list's glide says where it went
+	if c.closed_open do return false // it shows up in the open shelf: the list's glide says where it went
 	if c.row_pass[idx] != c.pass do return false // not laid out in the last pass
 	id := agent_id(&app.agents[idx])
 	if len(id) == 0 || len(id) > len(Ad_Row{}.id) do return false
@@ -136,7 +136,7 @@ ad_dissolving :: proc(idx: int) -> bool {
 	return g_ad.n > 0 && ad_row_of(idx) != nil
 }
 
-// The Settled count shows this many fewer until the grains land.
+// The Closed count shows this many fewer until the grains land.
 ad_pending :: proc() -> i32 {
 	return g_ad.pending
 }
@@ -203,7 +203,7 @@ ad_release :: proc(app: ^App_State, r: ^Ad_Row) {
 		if r.pointer do g_ad.felt = true
 	}
 	if r.idx >= 0 && r.idx < MAX_AGENTS && r.idx == app.active_agent {
-		app.sbg.row_pass[r.idx] = 0 // the open session is listed under Settled: it appears there, it doesn't slide
+		app.sbg.row_pass[r.idx] = 0 // the open session is listed under Closed: it appears there, it doesn't slide
 	}
 	sbg_mark_dirty(app, true)
 }
@@ -218,11 +218,12 @@ ad_row_begin :: proc(dl: ^Draw_List, idx: int, r: Rect, filled: bool, th: ^Theme
 	return q0, true
 }
 
-ad_row_end :: proc(dl: ^Draw_List, idx: int, q0: i32, r: Rect, ink: Color) {
+ad_row_end :: proc(dl: ^Draw_List, idx: int, q0: i32, r: Rect, scroll: f32, ink: Color) {
 	row := ad_row_of(idx)
 	if row == nil do return
 	row.drawn = true
 	row.rect = r
+	row.rect.y += scroll
 	row.q0, row.q1 = q0, dl.count
 	row.ink = ink
 }
@@ -274,7 +275,7 @@ ad_frame_end :: proc(app: ^App_State, th: ^Theme) -> bool {
 			p := clamp((g_ad.t - r.delay) / AD_FRONT_S, 0, 1)
 			if p <= 0 do continue
 			o := buf[n * 8:]
-			o[0], o[1], o[2], o[3] = r.rect.x, r.rect.y, r.rect.w, r.rect.h
+			o[0], o[1], o[2], o[3] = r.rect.x, r.rect.y - scroll_shown(&app.sidebar_scroll), r.rect.w, r.rect.h
 			o[4], o[5] = f32(r.q0), f32(r.q1)
 			o[6], o[7] = p, f32(r.seed % 1000) / 1000
 			n += 1
@@ -293,15 +294,15 @@ ad_ember :: proc(th: ^Theme) -> Color {
 	return th.dark ? Color{1.0, 0.6, 0.3, 0.95} : Color{0.9, 0.36, 0.06, 0.9}
 }
 
-// Where the grains land: the Settled count, or the bottom of the list when it is out of view.
+// Where the grains land: the Closed count, or the bottom of the list when it is out of view.
 ad_target :: proc(sg: ^Sidebar_Geom, app: ^App_State, sm: Size_Metrics) -> [2]f32 {
 	vp := sg.list_vp_r
-	r := sg.sbg.shelf_r[1]
+	r := sg.sbg.closed_r
 	if r.w <= 0 do return {vp.x + vp.w - 40, vp.y + vp.h - 4}
 	buf: [12]u8
-	w := measure_text(ad_count_text(buf[:], sg.sbg.shelf_n[1]), sm.cap_pt, .Regular)
-	p := [2]f32{r.x + r.w - 32 - w * 0.5, r.y + r.h * 0.5}
-	p.y = clamp(p.y, vp.y + 4, vp.y + vp.h - 4)
+	w := measure_text(ad_count_text(buf[:], sg.sbg.closed_n), sm.cap_pt, .Regular)
+	p := [2]f32{sbg_count_cx(r, w), r.y + r.h * 0.5}
+	if !sg.sbg.closed_bar do p.y = clamp(p.y, vp.y + 4, vp.y + vp.h - 4)
 	return p
 }
 
@@ -319,24 +320,21 @@ ad_count_text :: proc(buf: []u8, n: i32) -> string {
 
 @(private = "file")
 ad_hash :: proc(seed: u32, j, k: int) -> f32 {
-	h := seed ~ (u32(j) * 0x9e3779b9) ~ (u32(k) * 0x85ebca6b)
-	h = (h ~ (h >> 16)) * 0x7feb352d
-	h = (h ~ (h >> 15)) * 0x846ca68b
-	h ~= h >> 16
+	h := hash_u32(seed ~ (u32(j) * 0x9e3779b9) ~ (u32(k) * 0x85ebca6b))
 	return f32(h & 0xffffff) / f32(0x1000000)
 }
 
-// One grain at batch time t, or ok = false while it hasn't lifted off or after it landed.
+// One grain at batch time t with the list scrolled by `scroll`, in window points, or ok = false while it hasn't lifted off or after it landed.
 Ad_Grain :: struct {
 	x, y, size: f32,
 	color:      Color,
 }
 
-ad_grain :: proc(r: ^Ad_Row, j: int, t, arrive: f32, target: [2]f32, ember: Color) -> (g: Ad_Grain, ok: bool) {
+ad_grain :: proc(r: ^Ad_Row, j: int, t, arrive, scroll: f32, target: [2]f32, ember: Color) -> (g: Ad_Grain, ok: bool) {
 	h :: proc(r: ^Ad_Row, j, k: int) -> f32 {return ad_hash(r.seed, j, k)}
 	u := h(r, j, 0) // 0 at the right end
 	x0 := r.rect.x + r.rect.h * 0.3 + (1 - u) * (r.rect.w - r.rect.h * 0.6)
-	y0 := r.rect.y + r.rect.h * (0.24 + 0.52 * h(r, j, 1))
+	y0 := r.rect.y - scroll + r.rect.h * (0.24 + 0.52 * h(r, j, 1))
 	turn := clamp(u * (1 - AD_JAGGED) + h(r, j, 2) * AD_JAGGED, 0, 1) // the shader's f for this point, roughly
 	ts := r.delay + (turn + 0.02) / 1.04 * AD_FRONT_S
 	te := arrive + (h(r, j, 3) - 0.6) * 0.08
@@ -380,7 +378,7 @@ ad_draw_grains :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: ^
 		r := &g_ad.rows[k]
 		if !r.grains || !r.placed do continue
 		for j in 0 ..< AD_GRAINS {
-			g, ok := ad_grain(r, j, g_ad.t, g_ad.arrive, target, ember)
+			g, ok := ad_grain(r, j, g_ad.t, g_ad.arrive, scroll_shown(&app.sidebar_scroll), target, ember)
 			if !ok do continue
 			s := g.size
 			draw_rect(dl, Rect{g.x - s * 0.5, g.y - s * 0.5, s, s}, g.color, s * 0.3)

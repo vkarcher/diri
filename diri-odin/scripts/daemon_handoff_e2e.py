@@ -15,6 +15,7 @@ BIN_A and BIN_B must be two different builds (different `--handoff-caps` build i
 
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -63,6 +64,7 @@ elif "SCEN_UPGRADE" in first:
     out({"type": "control_request", "request_id": "req-up", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [{"question": "Pick a color?", "header": "Color", "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue", "description": "Cool"}], "multiSelect": False}]}, "tool_use_id": "toolu_q"}})
     mark(3, wait=False)  # question pending; the answer on stdin releases it
     ans = sys.stdin.readline()
+    while ans and '"req-up"' not in ans: ans = sys.stdin.readline()  # the daemon asks things of its own too
     open(os.path.join(D, "answer.json"), "w").write(ans)
     picked = "none"
     try:
@@ -137,14 +139,16 @@ class Client:
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.s.connect(sock_path)
         self.s.setblocking(False)
-        self.buf = b""
+        self.buf = bytearray()  # bytes would be copied whole on every read
         self.closed = False
         self.texts = {}  # (thread_id, msg_idx) -> text as the app would show it
         self.state = None
         self.events = []
 
     def send(self, obj):
+        self.s.setblocking(True)  # a long line is more than the socket takes at once
         self.s.sendall((json.dumps(obj) + "\n").encode())
+        self.s.setblocking(False)
 
     def pump(self, timeout=0.05):
         end = time.time() + timeout
@@ -156,9 +160,12 @@ class Client:
                     return
                 self.buf += chunk
             except BlockingIOError:
-                if time.time() >= end:
+                left = end - time.time()
+                if left <= 0:
                     break
-                time.sleep(0.005)
+                # Wait on the socket, not the clock: a big state comes 8 KB at a time, and a nap
+                # after each would be most of the time measured.
+                select.select([self.s], [], [], left)
         while b"\n" in self.buf:
             line, self.buf = self.buf.split(b"\n", 1)
             try:
@@ -228,7 +235,10 @@ class Env:
         self.sock = os.path.join(self.root, "d.sock")
         self.state = os.path.join(self.root, "state.json")
         self.log = open(os.path.join(self.root, "daemon.log"), "ab")
-        self.env = dict(os.environ, HOME=self.home, FAKE_DIR=self.fake, DIRI_DAEMON_NO_REHOME="1")
+        # Only the fake agents: with the caller's PATH the daemon found the real `claude` first, and with
+        # its environment, the real account.
+        self.env = {"HOME": self.home, "PATH": os.path.join(self.home, ".local", "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
+                    "SHELL": "/bin/sh", "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "FAKE_DIR": self.fake, "DIRI_DAEMON_NO_REHOME": "1"}
         refuse_real_daemon(self.sock, self.state, self.home)
         self.bins = bins
         self.proc = None

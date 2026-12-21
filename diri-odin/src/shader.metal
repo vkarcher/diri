@@ -28,6 +28,8 @@ struct Uniforms {
     float dissolve_n; // rows dissolving this frame; 0 = one compare per vertex
     float2 origin;    // logical-point offset for offscreen strip renders (0,0 on main target)
     float2 sharp_fade; // (y_start, ramp_h): main-pass sharp-chat cutoff into bottom blur (<= 0 = off)
+    float4 sharp_fade_top; // (y_end, ramp_h, dark, 0): main-pass sharp-chat cutoff into top header blur (<= 0 = off);
+                           // dark = 1 when the theme is dark, for glyph_ink
     float4 ember;     // the colour at the dissolve's front, straight alpha
     Dissolve dissolve[DIRI_DISSOLVE_MAX];
 };
@@ -49,11 +51,27 @@ struct VSOut {
     float shadow_blur;
     float kind;
     float4 dis_rect [[flat]]; // archive dissolve: the row (z = 0: none)
-    float4 dis_p [[flat]];    // progress, seed, unused, unused
+    float4 dis_p [[flat]];    // progress, seed, light-ink share (glyph_ink), dark-ink gamma (glyph_gamma)
     float4 dis_ember [[flat]];
     float2 sharp_fade [[flat]]; // composer blur sharp-chat cutoff: (y_start, ramp_h)
+    float2 sharp_fade_top [[flat]]; // top header blur sharp-chat cutoff: (y_end, ramp_h)
 };
 
+// The glyph atlas keeps two rasters of every glyph (platform_macos.m rasterize_glyph): r is
+// dark ink drawn on white, g is light ink drawn on black. macOS draws light text on a dark
+// background with thicker stems, so that text reads the g raster and matches AppKit (#1603).
+// Which one a colour gets depends on what it sits on, and grey text exists on both sides (0.39 on
+// white, 0.35 on near-black), so the theme decides: in a dark theme anything lighter than dark
+// ink, in a light theme only near-white text, which only sits on dark fills there.
+static inline float glyph_ink(float3 rgb, float dark) {
+    float lum = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    return dark > 0.5 ? smoothstep(0.22, 0.32, lum) : smoothstep(0.72, 0.85, lum);
+}
+// The lift grey text has always had on the dark-ink raster (gamma down to 0.80 as it lightens).
+// Light-theme grey text keeps it so it does not get lighter than before.
+static inline float glyph_gamma(float3 rgb) {
+    return mix(1.0, 0.80, smoothstep(0.20, 0.82, dot(rgb, float3(0.2126, 0.7152, 0.0722))));
+}
 // Analytical SDF for a rounded box (Inigo Quilez)
 static inline float sd_rounded_box(float2 p, float2 b, float r) {
     float rr = min(r, min(b.x, b.y));
@@ -97,7 +115,15 @@ static inline float edge_s(float2 p, float2 b, float r) {
 // the same at every corner; border.rgb = the error colour, border.a = state (0 working, 1 done:
 // greyed, 2 failed: a fine crack of the error colour); shadow_blur = 1 in dark themes.
 // quad.shader carries the same function for Linux and Windows.
-static inline float face_hash(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+// hash_u32 and hash_unit of pseudo_random.odin, bit for bit.
+static inline uint hash_u32(uint h) {
+    h ^= h >> 16; h *= 0x7feb352du;
+    h ^= h >> 15; h *= 0x846ca68bu;
+    return h ^ (h >> 16);
+}
+static inline float face_hash(float2 p) { // p: a whole-number grid point
+    return float(hash_u32(uint(int(p.x)) + hash_u32(uint(int(p.y)))) >> 8) / 16777216.0;
+}
 static inline float face_noise(float2 p) {
     float2 i = floor(p), f = fract(p);
     float2 u = f * f * (3.0 - 2.0 * f);
@@ -403,6 +429,7 @@ vertex VSOut diri_vs(
     bool seg = q.kind > 21.5 && q.kind < 22.5; // Kind 22: a piece of a line, padded like a rect
     bool soft_mask = q.kind > 24.5 && q.kind < 25.5; // Kind 25: streaming Soft Mask glyph
     bool fold_lens = q.kind > 25.5 && q.kind < 26.5; // Kind 26: glyph at a message's moving cut
+    bool ring_sdf = q.kind > 26.5 && q.kind < 27.5;  // Kind 27: analytical radial launch ring
     float2 orig_uv0 = float2(q.u0, q.v0), orig_uv1 = float2(q.u1, q.v1);
     float2 uv0 = orig_uv0, uv1 = orig_uv1;
     if (streak) {
@@ -436,12 +463,19 @@ vertex VSOut diri_vs(
         float2 duv = (uv1 - uv0) / max(sz, float2(1e-3));
         uv0 = orig_uv0 - pad * duv;
         uv1 = orig_uv1 + pad * duv;
-    } else if (((q.kind > 0.5 && q.kind < 1.5) || q.kind > 2.5) && !beam && !seg) {
+    } else if (((q.kind > 0.5 && q.kind < 1.5) || q.kind > 2.5) && !beam && !seg && !ring_sdf) {
         // A hair past the half pixel, so letters of one word never round to different sides of it.
         float2 base = floor(float2(q.x, q.y) * u.scale + 0.502) / u.scale;
         pos = base + c * float2(q.w, q.h);
+        // Kind 1.25: a glyph turned by corner_radius radians around its middle (the agent's logo while
+        // it works, turn_pages.odin). Not snapped to pixels while it turns.
+        if (q.kind > 1.2 && q.kind < 1.3) {
+            float2 o = (c - 0.5) * float2(q.w, q.h);
+            float sn = sin(q.corner_radius), cs = cos(q.corner_radius);
+            pos = float2(q.x + q.w * 0.5, q.y + q.h * 0.5) + float2(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+        }
     } else {
-        float pad = (q.kind > 1.5 && !seg) ? (q.shadow_blur * 2.5 + 2.0) : 1.0;
+        float pad = (q.kind > 1.5 && !seg && !ring_sdf) ? (q.shadow_blur * 2.5 + 2.0) : 1.0;
         pos = float2(q.x - pad, q.y - pad) + c * float2(q.w + pad * 2.0, q.h + pad * 2.0);
     }
     float2 center = float2(q.x + q.w * 0.5, q.y + q.h * 0.5);
@@ -468,16 +502,17 @@ vertex VSOut diri_vs(
     out.shadow_blur = q.shadow_blur;
     out.kind = q.kind;
     out.dis_rect = float4(0.0);
-    out.dis_p = float4(0.0);
+    out.dis_p = float4(0.0, 0.0, glyph_ink(out.color.rgb, u.sharp_fade_top.z), glyph_gamma(out.color.rgb));
     out.dis_ember = float4(0.0);
     out.sharp_fade = u.sharp_fade;
+    out.sharp_fade_top = u.sharp_fade_top.xy;
     if (u.dissolve_n > 0.5) {
         float fi = float(iid);
         for (int k = 0; k < DIRI_DISSOLVE_MAX && float(k) < u.dissolve_n; k++) {
             Dissolve d = u.dissolve[k];
             if (fi >= d.p.x && fi < d.p.y) {
                 out.dis_rect = d.rect;
-                out.dis_p = float4(d.p.z, d.p.w, 0.0, 0.0);
+                out.dis_p.xy = d.p.zw;
                 out.dis_ember = u.ember;
                 break;
             }
@@ -486,36 +521,40 @@ vertex VSOut diri_vs(
     return out;
 }
 
+// ink = (light-ink share, dark-ink gamma), from the vertex shader in dis_p.zw.
+static inline float ink_cov(float4 t, float2 ink) { return mix(pow(t.r, ink.y), t.g, ink.x); }
+
 // Glyph coverage at uv, nothing outside the glyph's own box in the atlas (kinds 15 & 25).
-static inline float streak_cov(texture2d<float> atlas, sampler samp, float2 uv, float4 box) {
+static inline float streak_cov(texture2d<float> atlas, sampler samp, float2 ink, float2 uv, float4 box) {
     float2 lo = min(box.xy, box.zw), hi = max(box.xy, box.zw);
     if (any(uv < lo) || any(uv > hi)) return 0.0;
-    return atlas.sample(samp, uv).r;
+    return ink_cov(atlas.sample(samp, uv), ink);
 }
 
 // Tile-clamped 13-tap smooth optical Gaussian blur for Kind 25 (streaming Soft Mask).
 static inline float soft_mask_blur(
     texture2d<float> atlas,
     sampler samp,
+    float2 ink,
     float2 uv,
     float4 box,
     float2 r_uv
 ) {
     float2 ri = r_uv * 0.52;
     float2 rd = r_uv * 0.72;
-    float sum = streak_cov(atlas, samp, uv, box) * 0.20;
-    sum += (streak_cov(atlas, samp, uv + float2( ri.x, 0.0), box) +
-            streak_cov(atlas, samp, uv + float2(-ri.x, 0.0), box) +
-            streak_cov(atlas, samp, uv + float2(0.0,  ri.y), box) +
-            streak_cov(atlas, samp, uv + float2(0.0, -ri.y), box)) * 0.11;
-    sum += (streak_cov(atlas, samp, uv + float2( r_uv.x, 0.0), box) +
-            streak_cov(atlas, samp, uv + float2(-r_uv.x, 0.0), box) +
-            streak_cov(atlas, samp, uv + float2(0.0,  r_uv.y), box) +
-            streak_cov(atlas, samp, uv + float2(0.0, -r_uv.y), box)) * 0.05;
-    sum += (streak_cov(atlas, samp, uv + float2( rd.x,  rd.y), box) +
-            streak_cov(atlas, samp, uv + float2(-rd.x,  rd.y), box) +
-            streak_cov(atlas, samp, uv + float2( rd.x, -rd.y), box) +
-            streak_cov(atlas, samp, uv + float2(-rd.x, -rd.y), box)) * 0.04;
+    float sum = streak_cov(atlas, samp, ink, uv, box) * 0.20;
+    sum += (streak_cov(atlas, samp, ink, uv + float2( ri.x, 0.0), box) +
+            streak_cov(atlas, samp, ink, uv + float2(-ri.x, 0.0), box) +
+            streak_cov(atlas, samp, ink, uv + float2(0.0,  ri.y), box) +
+            streak_cov(atlas, samp, ink, uv + float2(0.0, -ri.y), box)) * 0.11;
+    sum += (streak_cov(atlas, samp, ink, uv + float2( r_uv.x, 0.0), box) +
+            streak_cov(atlas, samp, ink, uv + float2(-r_uv.x, 0.0), box) +
+            streak_cov(atlas, samp, ink, uv + float2(0.0,  r_uv.y), box) +
+            streak_cov(atlas, samp, ink, uv + float2(0.0, -r_uv.y), box)) * 0.05;
+    sum += (streak_cov(atlas, samp, ink, uv + float2( rd.x,  rd.y), box) +
+            streak_cov(atlas, samp, ink, uv + float2(-rd.x,  rd.y), box) +
+            streak_cov(atlas, samp, ink, uv + float2( rd.x, -rd.y), box) +
+            streak_cov(atlas, samp, ink, uv + float2(-rd.x, -rd.y), box)) * 0.04;
     return sum;
 }
 
@@ -564,6 +603,7 @@ static inline float4 diri_shade(
     texture2d<float> zoom_tex,
     sampler zoom_samp
 ) {
+    float2 ink = in.dis_p.zw;
     // Per-quad hardware clip rect
     if (in.clip_rect.z > 0.0 && in.clip_rect.w > 0.0) {
         if (in.screen_pos.x < in.clip_rect.x ||
@@ -583,7 +623,7 @@ static inline float4 diri_shade(
         float4 box = in.border_color;
         float2 duv = (box.zw - box.xy) / max(in.half_size * 2.0, float2(1e-3));
         float2 s = float2(in.radius, in.border_width) * duv;
-        float c0 = streak_cov(atlas, samp, in.uv, box);
+        float c0 = streak_cov(atlas, samp, ink, in.uv, box);
         float3 acc = float3(0.0);
         float wsum = 0.0;
         // Taps start at a per-pixel offset, so a long smear reads as a blur and not a stack of copies.
@@ -591,17 +631,15 @@ static inline float4 diri_shade(
         for (int i = 0; i < 16; i++) {
             float f = (float(i) + j) / 16.0;
             float w = pow(1.0 - f * 0.92, 1.6);
-            acc.r += w * streak_cov(atlas, samp, in.uv + s * f, box);
-            acc.g += w * streak_cov(atlas, samp, in.uv + s * (f * 0.8), box);
-            acc.b += w * streak_cov(atlas, samp, in.uv + s * (f * 0.75 - 0.15), box);
+            acc.r += w * streak_cov(atlas, samp, ink, in.uv + s * f, box);
+            acc.g += w * streak_cov(atlas, samp, ink, in.uv + s * (f * 0.8), box);
+            acc.b += w * streak_cov(atlas, samp, ink, in.uv + s * (f * 0.75 - 0.15), box);
             wsum += w;
         }
         float3 ch = max(float3(c0), acc / wsum * 0.7);
         float m = max(ch.r, max(ch.g, ch.b));
         if (m < 0.002) discard_fragment();
-        float lum = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
-        float gamma = mix(1.0, 0.80, smoothstep(0.20, 0.82, lum));
-        float a = pow(m, gamma) * in.color.a;
+        float a = m * in.color.a;
         float d = (ch.r - ch.b) / m; // > 0 the tail, < 0 the lead
         float3 tint = d > 0.0 ? float3(1.0, 0.30, 0.34) : float3(0.28, 0.52, 1.0);
         float3 rgb = mix(in.color.rgb, tint, saturate(abs(d) * 1.4) * in.shadow_blur);
@@ -902,20 +940,117 @@ static inline float4 diri_shade(
         float cov;
         if (blur_pt > 0.04) {
             float2 duv = (box.zw - box.xy) / max(in.half_size * 2.0, float2(1e-3));
-            cov = soft_mask_blur(atlas, img_samp, in.uv, box, float2(blur_pt) * duv);
+            cov = soft_mask_blur(atlas, img_samp, ink, in.uv, box, float2(blur_pt) * duv);
         } else {
-            cov = streak_cov(atlas, samp, in.uv, box);
+            cov = streak_cov(atlas, samp, ink, in.uv, box);
         }
         if (cov < 0.002) discard_fragment();
-        float lum = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
-        float gamma = mix(1.0, 0.80, smoothstep(0.20, 0.82, lum));
-        float a = pow(cov, gamma) * in.color.a * opacity;
+        float a = cov * in.color.a * opacity;
         if (a < 0.002) discard_fragment();
         return float4(in.color.rgb * a, a);
     }
 
     // Kind 26: a glyph near the cut of a long sent message that is opening or closing
     // (user_fold.odin). border = the cut's y, the band above it, and the smear in points, signed the
+    // Kind 27: Analytical radial launch ring (launch_ring.odin).
+    // color = (track_rgb, overall_alpha); border = (slice_count, sel_turn, sel_alpha, rim_turn);
+    // radius = r_outer, border_width = r_hub, shadow_blur = dark_mode + 2*glass_mode, uv.y = rim_w.
+    if (in.kind > 26.5 && in.kind < 27.5) {
+        float2 p = in.local_pos;
+        float r = length(p);
+        float aa = max(fwidth(r), 0.5);
+        float r_out = max(in.radius, 4.0);
+        float outer_cov = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, r - r_out);
+        if (outer_cov < 0.002) discard_fragment();
+
+        float r_hub = in.border_width;
+        float rim_w = max(in.uv.y, 1.0);
+        float r_track = max(r_out - rim_w, r_hub + 2.0);
+        float glass = in.shadow_blur >= 1.5 ? 1.0 : 0.0;
+        float dark = (in.shadow_blur - glass * 2.0) > 0.5 ? 1.0 : 0.0;
+        float count = max(in.border_color.r, 1.0);
+        float sel_turn = in.border_color.g;
+        float sel_a = saturate(in.border_color.b);
+        float rim_turn = in.border_color.a;
+
+        float turn = fract(atan2(p.x, -p.y) / 6.28318531 + 1.0);
+        float da_sel = abs(fract(turn - sel_turn + 0.5) - 0.5);
+        float da_rim = abs(fract(turn - rim_turn + 0.5) - 0.5);
+
+        float in_hub = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, r - r_hub);
+        float in_bezel = smoothstep(-aa * 0.5, aa * 0.5, r - r_track);
+        float in_track = saturate((1.0 - in_hub) * (1.0 - in_bezel));
+
+        float3 track_rgb = in.color.rgb;
+        float3 bezel_rgb = dark > 0.5 ? track_rgb * 0.68 : track_rgb * 0.935;
+        float3 hub_rgb = dark > 0.5 ? track_rgb * 0.78 : track_rgb * 0.972;
+
+        float3 rgb = track_rgb * in_track + bezel_rgb * in_bezel + hub_rgb * in_hub;
+        float base_a = glass > 0.5
+            ? (0.10 * in_track + 0.24 * in_bezel + 0.28 * in_hub)
+            : 0.985;
+        float4 col = float4(rgb * base_a, base_a);
+
+        // Active wedge sector fill + outer-edge catchlight along the active wedge.
+        float half_w = 0.5 / count;
+        float wedge_edge = (da_sel - half_w) * 6.28318531 * r;
+        float wedge_cov = (1.0 - smoothstep(-aa * 0.5, aa * 0.5, wedge_edge)) * in_track * sel_a;
+        if (wedge_cov > 0.001) {
+            float3 w_rgb = dark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
+            float w_a = wedge_cov * (glass > 0.5 ? (dark > 0.5 ? 0.17 : 0.12) : (dark > 0.5 ? 0.085 : 0.065));
+            col = float4(w_rgb * w_a, w_a) + col * (1.0 - w_a);
+
+            float rim_hi = (1.0 - smoothstep(0.0, 1.05, abs(r - (r_track - 0.55)))) * wedge_cov;
+            float hi_a = rim_hi * (dark > 0.5 ? 0.24 : 0.14);
+            col = float4(w_rgb * hi_a, hi_a) + col * (1.0 - hi_a);
+        }
+
+        // Crisp 1pt radial slice dividers radiating from hub to bezel seam.
+        float3 ink = dark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
+        if (count > 1.5 && in_track > 0.001) {
+            float div_t = abs(fract(turn * count) - 0.5) / count;
+            float div_dist = div_t * 6.28318531 * r;
+            float div_cov = (1.0 - smoothstep(0.45 - aa * 0.5, 0.45 + aa * 0.5, div_dist)) * in_track;
+            float da = div_cov * (glass > 0.5 ? (dark > 0.5 ? 0.13 : 0.11) : (dark > 0.5 ? 0.08 : 0.075));
+            col = float4(ink * da, da) + col * (1.0 - da);
+        }
+
+        // Concentric hairlines: outer bezel perimeter, bezel/track seam, hub border, inner hub groove.
+        float b_out = 1.0 - smoothstep(0.45 - aa * 0.5, 0.45 + aa * 0.5, abs(r - (r_out - 0.5)));
+        float b_seam = 1.0 - smoothstep(0.45 - aa * 0.5, 0.45 + aa * 0.5, abs(r - r_track));
+        float b_hub = 1.0 - smoothstep(0.45 - aa * 0.5, 0.45 + aa * 0.5, abs(r - r_hub));
+        float b_groove = 1.0 - smoothstep(0.45 - aa * 0.5, 0.45 + aa * 0.5, abs(r - (r_hub - 2.6)));
+        float hair_a = saturate(
+            b_out * (dark > 0.5 ? 0.15 : 0.11) +
+            b_seam * (dark > 0.5 ? 0.075 : 0.065) +
+            b_hub * (dark > 0.5 ? 0.15 : 0.11) +
+            b_groove * (dark > 0.5 ? 0.05 : 0.04)
+        );
+        if (hair_a > 0.001) {
+            col = float4(ink * hair_a, hair_a) + col * (1.0 - hair_a);
+        }
+
+        // Outer rim active arc indicator (Rauno-inspired precision dial arc with circular end caps).
+        if (sel_a > 0.002) {
+            float r_arc = r_track + rim_w * 0.50;
+            float arc_hr = max(rim_w * 0.29, 1.0);
+            float arc_half = (0.5 / count) * 0.80;
+            float d_ang = max(da_rim - arc_half, 0.0) * 6.28318531 * r_arc;
+            float d_rad = abs(r - r_arc);
+            float d_arc = length(float2(d_ang, d_rad)) - arc_hr;
+            float arc_cov = (1.0 - smoothstep(-aa * 0.5, aa * 0.5, d_arc)) * sel_a;
+            if (arc_cov > 0.001) {
+                float3 arc_rgb = dark > 0.5 ? float3(0.92, 0.92, 0.94) : float3(0.11, 0.11, 0.13);
+                float aa_arc = arc_cov * (dark > 0.5 ? 0.80 : 0.72);
+                col = float4(arc_rgb * aa_arc, aa_arc) + col * (1.0 - aa_arc);
+            }
+        }
+
+        return col * (outer_cov * in.color.a);
+    }
+
+    // Kind 26: a glyph at a message's moving cut (user_fold.odin). border = cut y, fade band,
+    // speed (px/s, signed); shape.z = smear padding (px). Below the cut the glyph is torn along the
     // way the cut moves. Toward the cut the glyph is drawn out along that way and softened, its red
     // furthest back and its blue a little ahead, as in kind 15; at the band's top it is kind 1.
     if (in.kind > 25.5 && in.kind < 26.5) {
@@ -931,16 +1066,15 @@ static inline float4 diri_shade(
             float f = (float(i) + j) / 16.0;
             float w = 1.0 - f * 0.75;
             float2 x = float2((i & 1) == 0 ? side * f : -side * f, 0.0);
-            acc.r += w * streak_cov(atlas, img_samp, in.uv + (x + float2(0.0, s * f)) * duv, box);
-            acc.g += w * streak_cov(atlas, img_samp, in.uv + (x + float2(0.0, s * f * 0.8)) * duv, box);
-            acc.b += w * streak_cov(atlas, img_samp, in.uv + (x + float2(0.0, s * (f * 0.75 - 0.15))) * duv, box);
+            acc.r += w * streak_cov(atlas, img_samp, ink, in.uv + (x + float2(0.0, s * f)) * duv, box);
+            acc.g += w * streak_cov(atlas, img_samp, ink, in.uv + (x + float2(0.0, s * f * 0.8)) * duv, box);
+            acc.b += w * streak_cov(atlas, img_samp, ink, in.uv + (x + float2(0.0, s * (f * 0.75 - 0.15))) * duv, box);
             wsum += w;
         }
         float3 ch = acc / wsum;
         float m = max(ch.r, max(ch.g, ch.b));
         if (m < 0.002) discard_fragment();
-        float lum = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
-        float a = pow(m, mix(1.0, 0.80, smoothstep(0.20, 0.82, lum))) * in.color.a;
+        float a = m * in.color.a;
         float d = (ch.r - ch.b) / m; // > 0 the tail, < 0 the lead
         float3 tint = d > 0.0 ? float3(1.0, 0.30, 0.34) : float3(0.28, 0.52, 1.0);
         float3 rgb = mix(in.color.rgb, tint, saturate(abs(d) * 1.2) * saturate(abs(s) * 0.3));
@@ -1000,9 +1134,9 @@ static inline float4 diri_shade(
         return float4(pm, a);
     }
 
-    // Kind 1: Native Apple CoreGraphics smoothed R8 glyph (4-phase subpixel positioned)
+    // Kind 1: Native Apple CoreGraphics smoothed glyph, dark or light ink (4-phase subpixel positioned)
     if (in.kind > 0.5 && in.kind < 1.5) {
-        float cov = atlas.sample(samp, in.uv).r;
+        float cov = ink_cov(atlas.sample(samp, in.uv), ink);
         // Drawn smaller than rasterised (canvas.odin miniatures): average the texels under the
         // pixel instead of picking one, so shrunken text stays smooth. Text at its own size has
         // one texel per pixel and never takes this branch.
@@ -1010,17 +1144,11 @@ static inline float4 diri_shade(
         float2 fp = fw * float2(atlas.get_width(), atlas.get_height());
         if (max(fp.x, fp.y) > 1.25) {
             float2 d = fw * 0.25;
-            cov = 0.25 * (atlas.sample(img_samp, in.uv + float2(-d.x, -d.y)).r + atlas.sample(img_samp, in.uv + float2(d.x, -d.y)).r +
-                          atlas.sample(img_samp, in.uv + float2(-d.x, d.y)).r + atlas.sample(img_samp, in.uv + float2(d.x, d.y)).r);
+            cov = ink_cov(0.25 * (atlas.sample(img_samp, in.uv + float2(-d.x, -d.y)) + atlas.sample(img_samp, in.uv + float2(d.x, -d.y)) +
+                                  atlas.sample(img_samp, in.uv + float2(-d.x, d.y)) + atlas.sample(img_samp, in.uv + float2(d.x, d.y))), ink);
         }
         if (cov < 0.002) discard_fragment();
-        // Light mode: pure CoreGraphics coverage (gamma 1.0);
-        // Dark mode: smooth optical lift down to 0.80 to match CoreGraphics light-on-dark stem dilation
-        // and counteract sRGB-space BGRA8Unorm blending without bloating light-mode dark ink.
-        float lum = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
-        float dark_t = smoothstep(0.20, 0.82, lum);
-        float gamma = mix(1.0, 0.80, dark_t);
-        float a = pow(cov, gamma) * in.color.a;
+        float a = cov * in.color.a;
         return float4(in.color.rgb * a, a);
     }
 
@@ -1078,6 +1206,11 @@ fragment float4 diri_fs(
         float sf = saturate((in.sharp_fade.x + in.sharp_fade.y - in.screen_pos.y) / in.sharp_fade.y);
         if (sf <= 0.001) discard_fragment();
         c *= sf;
+    }
+    if (in.sharp_fade_top.y > 0.0) {
+        float sft = saturate((in.screen_pos.y - (in.sharp_fade_top.x - in.sharp_fade_top.y)) / in.sharp_fade_top.y);
+        if (sft <= 0.001) discard_fragment();
+        c *= sft;
     }
     if (in.dis_rect.z > 0.0) {
         c = dis_mask(c, in.screen_pos, in.dis_rect, in.dis_p.x, in.dis_p.y, in.dis_ember, in.kind < 0.5);

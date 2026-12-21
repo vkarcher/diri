@@ -35,7 +35,7 @@ gap_app :: proc(side: Sidebar_Side) -> ^App_State {
 	i := 0
 	for g in 0 ..< 3 {
 		for k in 0 ..< counts[g] {
-			app.agents[i] = Agent_Thread{group = g, term_slot = -1, browser_slot = -1, note_slot = -1, sort_ts = now - i64(i) * 1800}
+			app.agents[i] = Agent_Thread{group = g, sort_ts = now - i64(i) * 1800}
 			a := &app.agents[i]
 			id := fmt.tprintf("t%d-%d", g, k)
 			copy(a.id_buf[:], id)
@@ -88,6 +88,7 @@ test_sbg_project_gap :: proc(t: ^testing.T) {
 	for grp in 0 ..< 3 do testing.expect(t, sg.sbg.folder_vis[grp])
 	testing.expect(t, sg.sbg.more_r[0].w > 0, "anara lists Show more")
 	testing.expect(t, sg.sbg.more_r[1].w == 0, "a collapsed project has no Show more")
+	testing.expect_value(t, sg.sbg.folder_hidden[1], i32(3))
 
 	// Row gap inside a project, and the header's gap to its first row.
 	row_gap: f32 = -1
@@ -164,7 +165,7 @@ test_sbg_project_gap_png :: proc(t: ^testing.T) {
 		sbg_settle(app, 3)
 		sbg_settle(app, 13)
 		app.agents[14].archived = true
-		app.sbg.shelf_open[1] = true
+		app.sbg.closed_open = true
 		qcap: i32
 		quads := diri_os_headless_quad_buf(&qcap)
 		dl := Draw_List{quads = quads, cap = qcap}
@@ -189,7 +190,7 @@ test_sbg_archived_folds_into_settled :: proc(t: ^testing.T) {
 	app := gap_app(.Left)
 	defer gap_free(app)
 	app.agents[0].archived = true // anara's newest thread, archived by an older build
-	app.agents[0].is_thinking = true // still running
+	app.agents[0].turn = .Working // still running
 	app.agents[12].archived = true // diri's first
 	n := app.agent_count
 
@@ -198,7 +199,7 @@ test_sbg_archived_folds_into_settled :: proc(t: ^testing.T) {
 	testing.expect(t, app.agents[0].archived)
 	testing.expect(t, sbg_is_settled(app, 0) && sbg_is_settled(app, 12))
 	testing.expect_value(t, sg.archived_count, 0)
-	testing.expect_value(t, sg.sbg.shelf_n[1], 2)
+	testing.expect_value(t, sg.sbg.closed_n, 2)
 
 	// With a saved view (a write never starts here: `writing` holds it), load moves them into settled.
 	app.ui_view.path = "/nonexistent/ui-state.json"
@@ -207,11 +208,11 @@ test_sbg_archived_folds_into_settled :: proc(t: ^testing.T) {
 	sg = gap_geom(app)
 	testing.expect(t, !app.agents[0].archived && !app.agents[12].archived, "flag cleared")
 	v, ok := ui_view_get(&app.ui_view, "t0-0")
-	testing.expect(t, ok && v.settled_at > 0 && v.settled_working, "settled mid-run: the run finishing keeps it settled")
+	testing.expect(t, ok && v.settled_at > 0 && v.settled_working, "closed mid-run: the run goes on")
 	testing.expect(t, sbg_is_settled(app, 0) && sbg_is_settled(app, 12))
-	testing.expect_value(t, sg.sbg.shelf_n[1], 2)
+	testing.expect_value(t, sg.sbg.closed_n, 2)
 	testing.expect_value(t, app.agent_count, n)
-	testing.expect(t, app.agents[0].is_thinking, "nothing stopped")
+	testing.expect(t, row_working(&app.agents[0]), "nothing stopped")
 	testing.expect(t, app.ui_view.write_again, "the view is saved")
 
 	// Unsettle brings each back to its project; an archived row unsettled directly loses the flag too.
@@ -221,6 +222,6 @@ test_sbg_archived_folds_into_settled :: proc(t: ^testing.T) {
 	testing.expect(t, !app.agents[12].archived)
 	sg = gap_geom(app)
 	testing.expect(t, !sbg_is_settled(app, 0) && !sbg_is_settled(app, 12))
-	testing.expect_value(t, sg.sbg.shelf_n[1], 0)
+	testing.expect_value(t, sg.sbg.closed_n, 0)
 	testing.expect_value(t, app.agents[0].group, 0)
 }

@@ -31,7 +31,6 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-#define MAX_EVENTS 128
 #define TABLE_BITS 14
 #define TABLE_CAP (1 << TABLE_BITS)
 
@@ -60,6 +59,8 @@ __attribute__((constructor)) static void start_clock(void) { g_start_ms = plat_n
 
 double diri_os_uptime_ms(void) { return plat_now_ms() - g_start_ms; }
 double diri_os_media_time(void) { return plat_now_ms() / 1000.0; }
+static double g_frame_s; // the frame being built; 0 outside one
+double diri_os_frame_time(void) { return g_frame_s > 0 ? g_frame_s : diri_os_media_time(); }
 
 static void rescale(void) {
     float s = g_dev_scale * g_zoom;
@@ -88,6 +89,7 @@ static GlyphEntry g_glyphs[TABLE_CAP];
 static uint32_t g_glyph_count, g_gen = 1;
 static Shelf g_shelf = {1, 1, 0}, g_img_shelf = {1, 1, 0};
 static bool g_gfx;
+static bool g_prelaying; // plat_prelayout: glyphs are made, and kept until the device takes them
 static int32_t g_img_size; // the image texture's side now: 0 until there is an image, then 1024, doubled when full
 
 static bool shelf_put(Shelf *s, int32_t w, int32_t h, int32_t gap, int32_t limit) { // false: it started over
@@ -109,6 +111,8 @@ static void atlas_reset(void) {
     g_gen++;
     if (g_gfx) gfx_upload(0, 0, 0, PLAT_ATLAS, PLAT_ATLAS, NULL);
 }
+
+uint32_t diri_os_atlas_gen(void) { return g_gen; }
 
 // The entry for `key`: found (*hit) or free to fill.
 static GlyphEntry *glyph_slot(uint64_t key, bool *hit) {
@@ -141,6 +145,7 @@ static DiriGlyph coverage_put(const uint8_t *px, int32_t w, int32_t h) {
 }
 
 static void images_forget_ready(void);
+static bool g_images_lost; // an image was put in the atlas before there was a device (plat_prelayout)
 
 // Room for w x h in the image atlas: a bigger texture while there is one to have, since 4096 x 4096
 // is 64 MB and a few project icons need 1. Places are fractions of the full size at every size, so
@@ -162,6 +167,7 @@ static bool image_room(int32_t w, int32_t h) {
 // colour emoji) is about to be drawn over, so forget it all: each is read again when next drawn.
 // Keeping the old coordinates showed a pasted screenshot where a project icon used to be.
 static void image_put(const uint8_t *rgba, int32_t w, int32_t h, float uv[4]) {
+    if (!g_gfx) g_images_lost = true;
     if (!image_room(w, h)) {
         g_img_shelf = (Shelf){1, 1, 0};
         images_forget_ready();
@@ -200,7 +206,7 @@ static DiriGlyph glyph_get(uint32_t face, uint32_t id, float pt, int32_t phase) 
 }
 
 static bool icon_get(bool logo, int32_t id, float pt, DiriGlyph *out) {
-    if (!out || !g_gfx || pt < 4.0f) return false;
+    if (!out || !(g_gfx || g_prelaying) || pt < 4.0f) return false;
     uint64_t size_q = (uint64_t)(pt * 8.0f + 0.5f) & 0xFFF;
     uint64_t key = (1ULL << 62) | (logo ? 1ULL << 61 : 0) | ((uint64_t)(id & 0xFF) << 18) | (size_q << 6);
     bool hit;
@@ -279,7 +285,7 @@ static int32_t line_get(const char *s, int32_t len, float pt, int32_t style, con
     return n;
 }
 
-int32_t diri_os_shape_text(const char *s, int32_t len, float pt, int32_t style, DiriShapedGlyph *out, int32_t cap, float *out_width) {
+int32_t diri_os_shape_text(const char *s, int32_t len, float pt, int32_t style, float origin_x, DiriShapedGlyph *out, int32_t cap, float *out_width) {
     if (out_width) *out_width = 0;
     if (!s || len <= 0) return 0;
     const PlatGlyph *g;
@@ -288,14 +294,16 @@ int32_t diri_os_shape_text(const char *s, int32_t len, float pt, int32_t style, 
     int32_t n = line_get(s, len, pt, style, &g, &w);
     if (out_width) *out_width = w;
     int32_t count = 0;
-    if (out && cap > 0 && g_gfx) {
+    if (out && cap > 0 && (g_gfx || g_prelaying)) {
+        // The phase comes from the absolute position (platform.h): where the origin falls in its pixel.
+        float o = origin_x * g_scale, f = o - floorf(o);
         for (int32_t i = 0; i < n && count < cap; i++) {
-            float px = g[i].x * g_scale, ix = floorf(px); // quarter-pixel steps keep the kerning
+            float px = f + g[i].x * g_scale, ix = floorf(px); // quarter-pixel steps keep the kerning
             int32_t phase = (int32_t)floorf((px - ix) * 4.0f + 0.5f);
             if (phase >= 4) { phase = 0; ix += 1.0f; }
             DiriGlyph d = glyph_get(g[i].face, g[i].id, pt, phase);
             if (d.w <= 0 || d.h <= 0) continue;
-            out[count++] = (DiriShapedGlyph){d.u0, d.v0, d.u1, d.v1, ix / g_scale + d.bearing_x, -g[i].y - d.bearing_y, d.w, d.h};
+            out[count++] = (DiriShapedGlyph){d.u0, d.v0, d.u1, d.v1, (ix - f) / g_scale + d.bearing_x, -g[i].y - d.bearing_y, d.w, d.h};
         }
     }
     plat_unlock(&g_text_mu);
@@ -644,8 +652,8 @@ int32_t diri_os_fd_write(int32_t fd, const uint8_t *buf, int32_t len) { return d
 // ── Events and frames ────────────────────────────────────────────────────────
 
 DiriFrameFn g_plat_frame_fn;
-static DiriEvent g_events[MAX_EVENTS];
-static int32_t g_event_count;
+static DiriEvQueue g_events;
+double g_plat_event_s; // when the message being handled happened (0: now)
 static DiriQuad *g_quads;
 static int32_t g_last_quads;
 static bool g_dirty = true, g_want_anim, g_key = true, g_shown = true, g_dark, g_in_frame;
@@ -703,11 +711,10 @@ void diri_os_request_term_pump_after(double ms) {
 
 DiriEvent *plat_event(int32_t kind) {
     g_dirty = true;
-    DiriEvent *last = g_event_count ? &g_events[g_event_count - 1] : NULL;
-    if (last && last->kind == kind && (kind == DIRI_EV_MOUSE_MOVE || kind == DIRI_EV_SCROLL || kind == DIRI_EV_DRAG_UPDATE || kind == DIRI_EV_RESIZE)) return last;
-    if (g_event_count >= MAX_EVENTS) g_event_count = MAX_EVENTS - 1;
-    DiriEvent *e = &g_events[g_event_count++];
-    *e = (DiriEvent){.kind = kind};
+    bool joins = kind == DIRI_EV_MOUSE_MOVE || kind == DIRI_EV_SCROLL || kind == DIRI_EV_DRAG_UPDATE || kind == DIRI_EV_RESIZE;
+    DiriEvent *e = joins ? diri_evq_last(&g_events, kind) : NULL;
+    if (!e) e = diri_evq_push(&g_events, kind);
+    e->timestamp_s = g_plat_event_s > 0 ? g_plat_event_s : diri_os_media_time();
     return e;
 }
 
@@ -740,6 +747,24 @@ static int32_t g_mark_n, g_sprite_n;
 static double g_loops_ms;           // when they were last drawn
 static bool g_loops_due;            // the frame asked for is only theirs
 static struct { int32_t n, pw, ph; uint32_t gen; float clear[4]; bool ok; } g_built; // the app's last frame, still in g_quads
+
+// The blur's regions, as the app laid them out with the frame in g_quads.
+DiriComposerBlurRegion g_blur[DIRI_COMPOSER_BLUR_MAX];
+int32_t g_blur_n;
+void diri_os_composer_blur_set(const DiriComposerBlurRegion *r, int32_t n) {
+    static int32_t idle;
+    g_blur_n = n < 0 || !r ? 0 : n > DIRI_COMPOSER_BLUR_MAX ? DIRI_COMPOSER_BLUR_MAX : n;
+    if (g_blur_n) memcpy(g_blur, r, sizeof *r * (size_t)g_blur_n);
+    idle = g_blur_n ? 0 : idle < 61 ? idle + 1 : 61;
+    if (idle == 60) gfx_blur_drop();
+}
+void diri_os_composer_blur_release(void) { gfx_blur_drop(); }
+int32_t diri_os_composer_blur_bytes(void) { return gfx_blur_bytes(); }
+bool diri_os_composer_blur_ready(void) { // DIRI_BLUR=1 blurs in software too, 0 never
+    static int8_t want = -1;
+    if (want < 0) { const char *e = getenv("DIRI_BLUR"); want = !e || !*e ? 2 : *e != '0'; }
+    return want == 2 ? gfx_blurs() : want;
+}
 
 bool diri_os_marks_supported(void) { return g_window_loop; }
 void diri_os_marks_set(const DiriMark *m, int32_t n) {
@@ -809,27 +834,28 @@ static bool loops_alone(void) {
     return g_mark_n + g_sprite_n > 0 && g_built.ok && !g_dirty && !g_want_anim && g_built.gen == g_gen && g_zoom == g_zoom_next;
 }
 
-static void build_frame(float lw, float lh, float bg[4], int32_t *count) {
-    double now = plat_now_ms();
-    float dt = (float)((now - g_last_frame_ms) / 1000.0);
-    dt = dt < 0 || dt > 0.25f ? 1.0f / 60.0f : dt > 0.08f ? 0.08f : dt;
+// `again`: the same frame once more, after it changed its own zoom. No time has passed for it.
+static void build_frame(float lw, float lh, float bg[4], int32_t *count, bool again) {
+    double now = again ? g_last_frame_ms : plat_now_ms();
+    // An animation paced by the loop's timer (PLAT_TIMER_FPS) reads its own clock: it owes no time.
+    float dt = again ? 0 : diri_pacing_dt((now - g_last_frame_ms) / 1000.0, g_want_anim && g_anim_fps >= PLAT_TIMER_FPS, g_plat_display_hz);
     g_last_frame_ms = now;
+    g_frame_s = now / 1000.0;
     g_serial++;
     g_dirty = false;
-    DiriEvent events[MAX_EVENTS];
-    int32_t n = g_event_count;
-    memcpy(events, g_events, sizeof(DiriEvent) * (size_t)n);
-    g_event_count = 0;
+    int32_t n = 0;
+    const DiriEvent *events = diri_evq_take(&g_events, &n);
     uint32_t gen = g_gen;
     bool dark = false;
     g_in_frame = true;
     g_want_anim = g_plat_frame_fn(events, n, lw, lh, dt, g_quads, PLAT_MAX_QUADS, count, bg, &dark, g_ime);
     g_in_frame = false;
+    g_frame_s = 0;
     g_dark = dark;
     // The glyph atlas started over mid-frame: draw once more, not again if one screen overfills it.
-    static bool again;
-    again = g_gen != gen && !again;
-    if (again) g_dirty = true;
+    static bool redraw;
+    redraw = g_gen != gen && !redraw;
+    if (redraw) g_dirty = true;
 }
 
 bool plat_render(int32_t pw, int32_t ph) {
@@ -854,7 +880,15 @@ bool plat_render(int32_t pw, int32_t ph) {
     float lw = (float)pw / g_scale, lh = (float)ph / g_scale;
     float bg[4] = {0.98f, 0.98f, 0.98f, 1};
     int32_t count = 0;
-    build_frame(lw, lh, bg, &count);
+    build_frame(lw, lh, bg, &count, false);
+    if (g_zoom != g_zoom_next) { // the frame changed the zoom (Ctrl+=): what it drew is at the old scale
+        g_zoom = g_zoom_next;
+        rescale();
+        lw = (float)pw / g_scale;
+        lh = (float)ph / g_scale;
+        count = 0;
+        build_frame(lw, lh, bg, &count, true);
+    }
     double t1 = plat_now_ms();
     g_last_quads = count;
     // The window is opaque: what macOS shows through its glass is this backdrop.
@@ -945,10 +979,35 @@ void diri_os_run(const char *title, int32_t w, int32_t h, DiriFrameFn fn) {
     g_quads = calloc(PLAT_MAX_QUADS, sizeof(DiriQuad));
     g_window_loop = true;
     plat_set_main_thread();
+#ifndef _WIN32 // Windows: win_run calls it once the window is made, so the device is made meanwhile
+    plat_gfx_start();
+#endif
+    win_run(title, w, h);
+}
+
+void plat_gfx_start(void) {
+    bool staged = gfx_staged();
     g_gfx = gfx_init();
     if (!g_gfx) { fprintf(stderr, "diri: no graphics device\n"); exit(1); }
+    bool images_lost = g_images_lost;
+    g_images_lost = false;
+    if (images_lost) plat_gfx_lost(); // it went nowhere: every glyph and image is put again
+    else if (!staged) atlas_reset();  // the glyphs laid out before are in the device now (gfx_init)
+}
+
+// The first frame's layout while the device is still being made (win_run): text is shaped and
+// rasterized once, so the frame that is shown costs a few milliseconds instead of 35. Its glyphs
+// are kept in memory and uploaded with the device (gfx_init).
+void plat_prelayout(int32_t pw, int32_t ph) {
+    if (!g_plat_frame_fn || !g_quads || g_gfx || pw < 1 || ph < 1) return;
+    if (g_zoom != g_zoom_next) { g_zoom = g_zoom_next; rescale(); }
+    float bg[4] = {0.98f, 0.98f, 0.98f, 1};
+    int32_t count = 0;
     atlas_reset();
-    win_run(title, w, h);
+    g_prelaying = true;
+    build_frame((float)pw / g_scale, (float)ph / g_scale, bg, &count, false);
+    g_prelaying = false;
+    g_dirty = true;
 }
 
 void plat_set_key(bool on) { if (g_key != on) { g_key = on; g_dirty = true; } }
@@ -1257,13 +1316,24 @@ static void image_decode(void *ctx) {
     s->px = px;
 }
 
+static uint32_t g_img_gen;
+uint32_t diri_os_image_gen(void) { return g_img_gen; } // changes whenever an image finishes loading
+
 static void image_done(void *ctx) {
     ImageSlot *s = ctx;
+    g_img_gen++;
     if (s->px) image_put(s->px, s->pw, s->ph, s->uv); // before it is ready: a restart forgets ready ones
     s->state = s->px ? 2 : -1;
     free(s->px);
     s->px = NULL;
     diri_os_request_render();
+}
+
+// Tests: images asked for from now on stay "loading"; off finishes them.
+static bool g_held_images;
+void diri_os_headless_images_hold(bool on) {
+    g_held_images = on;
+    for (int i = 0; !on && i < 64; i++) if (g_images[i].state == 1) { image_decode(&g_images[i]); image_done(&g_images[i]); }
 }
 
 int32_t diri_os_image_slot(const char *url, float *w, float *h, float *u0, float *v0, float *u1, float *v1) {
@@ -1278,7 +1348,8 @@ int32_t diri_os_image_slot(const char *url, float *w, float *h, float *u0, float
         if (strlen(url) >= sizeof s->url) return -1;
         strcpy(s->url, url);
         s->state = 1;
-        if (g_inline_images) { image_decode(s); image_done(s); }
+        if (g_held_images) {}
+        else if (g_inline_images) { image_decode(s); image_done(s); }
         else diri_os_dispatch_async_bg(image_decode, image_done, s);
     }
     if (s->state != 2) return s->state == 1 ? 0 : -1;
@@ -1388,6 +1459,27 @@ uint32_t diri_os_drag_payload(DiriDragPayload *out) { if (out) *out = g_drag; re
 void diri_os_set_drop_accept(bool on) { (void)on; }
 int32_t diri_os_pick_files(char *out, int32_t cap) { return g_window_loop ? win_pick(false, out, cap) : 0; }
 int32_t diri_os_pick_folder(char *out, int32_t cap) { return g_window_loop ? win_pick(true, out, cap) : 0; }
+int32_t diri_os_pick_file(const char *ext, char *out, int32_t cap) {
+    (void)ext;
+    if (!g_window_loop || !out || cap <= 1) return 0;
+    int32_t n = win_pick(false, out, cap);
+    if (n <= 0) return 0;
+    for (int32_t i = 0; i < n; i++) {
+        if (out[i] == '\n') { out[i] = '\0'; return i; }
+    }
+    return n;
+}
+int32_t diri_os_save_file(const char *default_name, const char *ext, char *out, int32_t cap) {
+    (void)ext;
+    if (!g_window_loop || !out || cap <= 1) return 0;
+    char dir[1024];
+    int32_t n = win_pick(true, dir, (int32_t)sizeof dir);
+    if (n <= 0) return 0;
+    while (n > 1 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) dir[--n] = '\0';
+    const char *name = (default_name && default_name[0]) ? default_name : "diri-backup.diri-backup";
+    int r = snprintf(out, (size_t)cap, "%s/%s", dir, name);
+    return (r > 0 && r < cap) ? (int32_t)r : 0;
+}
 
 // ── The window's frame between launches ──────────────────────────────────────
 

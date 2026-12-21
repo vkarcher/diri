@@ -23,7 +23,7 @@ Ph_Dots :: struct {
 
 @(private = "file")
 ph_agent :: proc(app: ^App_State, i: int, id: string, group: int, ts: i64, working: bool) {
-	app.agents[i] = Agent_Thread{group = group, term_slot = -1, sort_ts = ts, is_thinking = working}
+	app.agents[i] = Agent_Thread{group = group, sort_ts = ts, turn = working ? .Working : .Idle}
 	a := &app.agents[i]
 	copy(a.id_buf[:], id)
 	a.id_len = len(id)
@@ -121,8 +121,13 @@ test_spinner_phase_survives_hover_and_resort :: proc(t: ^testing.T) {
 		}
 	}
 
-	check :: proc(t: ^testing.T, base: []Ph_Dots, got: []Ph_Dots, keys: [2]u64, what: string) {
+	check :: proc(t: ^testing.T, base: []Ph_Dots, got: []Ph_Dots, keys: [2]u64, what: string, under: u64 = 0) {
 		for key in keys {
+			if key == under { // the row under the pointer says Close instead
+				_, there := ph_find(got, key)
+				testing.expectf(t, !there, "%s: no mark beside Close", what)
+				continue
+			}
 			b, ok0 := ph_find(base, key)
 			g, ok1 := ph_find(got, key)
 			testing.expectf(t, ok0 && ok1, "%s: loader drawn", what)
@@ -136,7 +141,7 @@ test_spinner_phase_survives_hover_and_resort :: proc(t: ^testing.T) {
 		r := sg.rows[ri].r
 		app.elapsed_sec += 0.37
 		n, _ := ph_frame(app, r.x + r.w * 0.5, r.y + r.h * 0.5, &got)
-		check(t, base[:nb], got[:n], keys, fmt.tprintf("hover row %d", ri))
+		check(t, base[:nb], got[:n], keys, fmt.tprintf("hover row %d", ri), sg.rows[ri].kind == .Agent ? ca_mark_key_for(agent_id(&app.agents[sg.rows[ri].agent_idx])) : 0)
 		n, _ = ph_frame(app, -1, -1, &got)
 		check(t, base[:nb], got[:n], keys, fmt.tprintf("leave row %d", ri))
 	}
@@ -171,7 +176,7 @@ test_loader_phase_one_clock :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&g_dterm_test_mu)
 	defer g_loader_clock = 0
 	g_loader_clock = 0
-	testing.expect_value(t, loader_phase(2.0, 1.0), f32(10.4)) // no clock: the caller's seconds
+	testing.expect(t, abs(loader_phase(2.0, 1.0) - f32(10.4 - 2 * math.PI)) < 1e-5) // no clock: the caller's seconds
 	g_loader_clock = 1000.0
 	a := loader_phase(2.0, 1.0)
 	b := loader_phase(777.0, 1.0)

@@ -72,7 +72,7 @@ test_msg_edit_waits_for_a_running_turn :: proc(t: ^testing.T) {
 		delete(app.client.state.threads)
 	}
 	app.agent_count = 1
-	app.agents[0] = Agent_Thread{group = -1, id_len = 6, term_slot = -1, browser_slot = -1, note_slot = -1}
+	app.agents[0] = Agent_Thread{group = -1, id_len = 6}
 	copy(app.agents[0].id_buf[:], "t-edit")
 	app.prev_active_agent, app.new_chat_group, app.split_vis.resizing_div = -1, -1, -1
 	app_set_active_thread_id(app, "t-edit")
@@ -89,8 +89,15 @@ test_msg_edit_waits_for_a_running_turn :: proc(t: ^testing.T) {
 	testing.expect_value(t, g_msg_act.edit_mi, 0)
 
 	st.running = false
+	// The edit goes out with the message's own attachments: a file added to it is named by its path.
+	FILE :: #directory + "main.odin"
+	defer delete(app.composer_attachments)
+	defer composer_clear_attachments(app)
+	_ = field_append_text(&app.composer_field, " as in ", true)
+	testing.expect(t, composer_add_attachment(app, FILE))
 	submit_prompt(app, field_str(&app.composer_field))
 	sent := ac_drain(peer)
+	testing.expect(t, strings.contains(sent, "main.odin") && !strings.contains(sent, "[File 1]"), sent)
 	testing.expectf(t, strings.contains(sent, "Fix the login test and the logout test"), "sent: %s", sent)
 	testing.expect(t, !strings.contains(sent, "an older draft"))
 	testing.expect_value(t, g_msg_act.edit_mi, -1)

@@ -65,23 +65,25 @@ Msg_Actions :: struct {
 	confirm_mi:   int,  // Revert asks once: second click within 3 s confirms
 	confirm_t:    f32,
 	// Composer-based edit of a user prompt
-	edit_mi:      int,
-	edit_tid:     [64]u8,
-	edit_tid_len: int,
-	edit_draft:   [FIELD_CAP]u8, // composer draft before Edit (restored on cancel)
-	edit_draft_n: int,
-	edit_x_r:     Rect,
+	edit_mi:          int,
+	edit_tid:         [64]u8,
+	edit_tid_len:     int,
+	edit_quotes:      u32, // numbers the prompt's quotes have (inline_images.odin)
+	edit_keep_quotes: [2]u64, // draft quote keys in g_cinline.entries before Edit began
+	edit_draft:       [FIELD_CAP]u8, // composer draft before Edit (restored on cancel)
+	edit_draft_n:     int,
+	edit_pastes:      Composer_Paste_Chips, // and its pasted text
+	edit_x_r:         Rect,
 	// Fork: select the new thread once the daemon broadcasts it, then prefill the composer
 	pend_tid:     [64]u8,
 	pend_tid_len: int,
-	pend_text:    [FIELD_CAP]u8,
-	pend_text_n:  int,
+	pend_text:    string, // heap
 	pend_t:       f32,
 	// Revert availability (git work tree), cached per thread
 	git_tid:      [64]u8,
 	git_tid_len:  int,
 	git_ok:       bool,
-	date_buf:     [96]u8, // full-date tooltip text
+	date_buf:     [192]u8, // the time's tooltip: full date, and the model for a reply
 }
 
 g_msg_act := Msg_Actions{hov_mi = -1, copied_mi = -1, confirm_mi = -1, edit_mi = -1}
@@ -200,6 +202,13 @@ msg_actions_begin :: proc() {
 	g_msg_act.fresh = true
 }
 
+// Nothing it drew can be clicked any more (drawn_hits.odin). What is hovered fades by itself.
+msg_actions_forget :: proc() {
+	g_msg_act.hit_count = 0
+	g_msg_act.row_count = 0
+	g_msg_act.edit_x_r = {}
+}
+
 msg_actions_tick :: proc(app: ^App_State, dt: f32) -> (animating: bool) {
 	a := &g_msg_act
 	if !a.fresh {
@@ -236,9 +245,9 @@ msg_actions_tick :: proc(app: ^App_State, dt: f32) -> (animating: bool) {
 		for ai in 0 ..< app.agent_count {
 			if agent_id(&app.agents[ai]) == want {
 				select_agent(app, ai)
-				if a.pend_text_n > 0 {
+				if len(a.pend_text) > 0 {
 					field_clear(&app.composer_field)
-					_ = field_append_text(&app.composer_field, string(a.pend_text[:a.pend_text_n]), true)
+					_ = field_append_text(&app.composer_field, composer_take_pasted(a.pend_text), true)
 					composer_quotes_absorb(app)
 				}
 				app.beh.focused_id = ID_COMPOSER_INPUT
@@ -375,8 +384,8 @@ msg_actions_register_row :: proc(r: Rect, mi: int, from_user: bool) {
 	}
 }
 
-// Under a settled reply, left-aligned in its reserved row (Fluid Functionalism ChatMessage):
-// actions, then "Model · time" so replies without a logo still say who wrote them.
+// Under a settled reply, left-aligned in its reserved row: Copy and the time. The rest (Retry, Fork,
+// Reply, Read aloud) is in the right-click menu, and the model is in the time's tooltip.
 msg_actions_assistant_row :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_Thread, mi: int, block: Rect, row_y: f32, col_x, col_w: f32, vp: Rect, th: ^Theme, mx, my: f32, blocked: bool) {
 	a := &g_msg_act
 	m := &live.messages[mi]
@@ -390,16 +399,14 @@ msg_actions_assistant_row :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_
 	row := Rect{col_x - 6, row_y, col_w * 0.6, MSG_ACT_BTN}
 	alpha := row_alpha(mi, block, row, live.id, mx, my, blocked)
 	if alpha <= 0.01 do return
-	x := col_x - 6
+	x := col_x - (MSG_ACT_BTN - MSG_ACT_ICON) * 0.5 // the icon, not its button, lines up with the text
 	for i in 0 ..< n {
+		// While it is being read aloud, its stop button stays in the row.
+		if acts[i] != .Copy && !(acts[i] == .Read_Aloud && cvoice_reading(live.id, mi)) do continue
 		draw_act_btn(dl, Rect{x, row_y, MSG_ACT_BTN, MSG_ACT_BTN}, acts[i], mi, alpha, th, mx, my, blocked, live.id)
-		x += MSG_ACT_BTN + 2
+		x += MSG_ACT_BTN
 	}
-	x += 6
-	label := model_spec_by_id(len(m.model_id) > 0 ? m.model_id : live.model_id).label
-	lw := measure_text(label, 11.0, .Regular)
-	draw_text_centered_y(dl, label, x, Rect{x, row_y, lw, MSG_ACT_BTN}, 11.0, fade(th.text_muted, alpha), .Regular)
-	x += lw
+	x = max(x + 1, col_x)
 	ts := msg_timestamp(live.messages[:], mi)
 	if ts <= 0 do return
 	t, ok := msg_local_time(ts)
@@ -407,10 +414,6 @@ msg_actions_assistant_row :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_
 	if !ok || !ok2 do return
 	b: [32]u8
 	tl := msg_time_short(t, now, b[:])
-	dot := " · "
-	dw := measure_text(dot, 11.0, .Regular)
-	draw_text_centered_y(dl, dot, x, Rect{x, row_y, dw, MSG_ACT_BTN}, 11.0, fade(th.text_muted, alpha), .Regular)
-	x += dw
 	tw := measure_text(tl, 11.0, .Regular)
 	r := Rect{x, row_y, tw, MSG_ACT_BTN}
 	draw_text_centered_y(dl, tl, x, r, 11.0, fade(th.text_muted, alpha), .Regular)
@@ -418,25 +421,98 @@ msg_actions_assistant_row :: proc(dl: ^Draw_List, app: ^App_State, live: ^Store_
 	_ = vp
 }
 
-// Quote / Copy / Read aloud bar above a transcript text selection.
+@(private = "file")
+msg_sel_btn_label :: proc(a: Msg_Action) -> string {
+	#partial switch a {
+	case .Sel_Quote: return "Quote"
+	case .Sel_Copy:  return "Copy"
+	case .Sel_Read:  return "Read"
+	}
+	return ""
+}
+
+// Quote / Copy / Read bar above a transcript text selection.
 msg_actions_selection_bar :: proc(dl: ^Draw_List, app: ^App_State, vp: Rect, th: ^Theme, mx, my: f32, blocked: bool) {
 	sel := &app.words_sel
 	if blocked || sel.dragging do return
 	x0, y0, _, _, ok := words_selection_bounds(sel)
 	if !ok do return
-	sy := y0 - chat_active_scroll(app).offset
-	bw: f32 = 3 * (MSG_ACT_BTN + 2) + 6
-	bh: f32 = MSG_ACT_BTN + 6
+	sy := y0 - scroll_shown(chat_active_scroll(app))
+
+	acts := [3]Msg_Action{.Sel_Quote, .Sel_Copy, .Sel_Read}
+	pad_x: f32 = 3.0
+	btn_h: f32 = 26.0
+	bh: f32 = btn_h + pad_x * 2.0 // 32pt capsule
+	rad: f32 = bh * 0.5
+	btn_rad: f32 = btn_h * 0.5
+	icon_sz: f32 = 13.0
+	font_sz: f32 = 12.0
+	gap: f32 = 2.0
+
+	btn_ws: [3]f32
+	bw: f32 = pad_x * 2.0
+	for act, i in acts {
+		lbl := msg_sel_btn_label(act)
+		tw := measure_text(lbl, font_sz, .Medium)
+		btn_ws[i] = 10.0 + icon_sz + 5.0 + tw + 11.0
+		bw += btn_ws[i]
+		if i + 1 < len(acts) do bw += gap
+	}
 	bx := clamp(x0 - 6, vp.x + 4, vp.x + vp.w - bw - 4)
-	by := sy - bh - 6
+	by := sy - bh - 14
 	if by < vp.y + 4 do by = sy + 26 // no room above: below the first line
 	if by > vp.y + vp.h - bh || by < vp.y do return
 	bar := Rect{bx, by, bw, bh}
-	draw_surface(dl, bar, 4, 10.0, th, 2)
-	acts := [3]Msg_Action{.Sel_Quote, .Sel_Copy, .Sel_Read}
-	for act, i in acts {
-		draw_act_btn(dl, Rect{bar.x + 3 + f32(i) * (MSG_ACT_BTN + 2), bar.y + 3, MSG_ACT_BTN, MSG_ACT_BTN}, act, -1, 1, th, mx, my, blocked, "")
+
+	sb_glass := glass_enabled() && !glass_workspace_covered()
+	sb_tok: Glass_Token
+	if sb_glass {
+		// Calibrated smoked/frosted tint keeps Liquid Glass edge refraction while ensuring high
+		// contrast over bold chat text and blue selection highlights underneath.
+		tint := th.dark ? Color{0.07, 0.075, 0.09, 0.62} : Color{0.97, 0.975, 0.99, 0.72}
+		sb_tok = glass_surface_begin(dl, GLASS_ID_SELECTION_BAR, bar, rad, tint = tint, interactive = true)
+		// Subtle contrast veil + crisp hairline rim for legibility over dense text.
+		scrim := th.dark ? Color{0.06, 0.065, 0.08, 0.36} : Color{1.0, 1.0, 1.0, 0.34}
+		rim := th.dark ? Color{1.0, 1.0, 1.0, 0.14} : Color{0.0, 0.0, 0.0, 0.10}
+		draw_rect(dl, bar, scrim, rad, rim, 1.0)
+	} else {
+		draw_surface(dl, bar, 4, rad, th, 2)
 	}
+
+	// Precompute hover index so adjacent dividers fade out cleanly around the active pill.
+	hov_idx := -1
+	bx_cur := bar.x + pad_x
+	btn_rs: [3]Rect
+	for i in 0 ..< len(acts) {
+		btn_rs[i] = Rect{bx_cur, bar.y + pad_x, btn_ws[i], btn_h}
+		if !blocked && rect_contains(btn_rs[i], mx, my) do hov_idx = i
+		bx_cur += btn_ws[i] + gap
+	}
+
+	hov_fill := sb_glass ? (th.dark ? Color{1, 1, 1, 0.15} : Color{0, 0, 0, 0.08}) : th.hover_fill
+	div_col := sb_glass ? (th.dark ? Color{1, 1, 1, 0.12} : Color{0, 0, 0, 0.10}) : fade(th.border_strong, 0.55)
+
+	for act, i in acts {
+		r := btn_rs[i]
+		hov := (hov_idx == i)
+		if hov {
+			draw_rect(dl, r, hov_fill, btn_rad)
+		}
+		icon_col := hov ? th.text : fade(th.text, 0.80)
+		text_col := hov ? th.text : fade(th.text, 0.92)
+		icx := r.x + 10.0 + icon_sz * 0.5
+		icy := r.y + r.h * 0.5
+		draw_ui_icon(dl, msg_action_icon(act), icx, icy, icon_sz, icon_col)
+		draw_text_centered_y(dl, msg_sel_btn_label(act), r.x + 10.0 + icon_sz + 5.0, r, font_sz, text_col, .Medium)
+		push_hit(r, act, -1)
+
+		if i + 1 < len(acts) && hov_idx != i && hov_idx != i + 1 {
+			dx := r.x + r.w + gap * 0.5
+			draw_rect(dl, Rect{dx, bar.y + 9.0, 1.0, bh - 18.0}, div_col, 0.5)
+		}
+	}
+
+	if sb_glass do glass_surface_end(dl, sb_tok)
 	push_hit(bar, .None, -1) // swallow clicks on the bar's padding
 }
 
@@ -485,30 +561,34 @@ msg_edit_draw_banner :: proc(dl: ^Draw_List, comp_r: Rect, th: ^Theme, mx, my: f
 	a.edit_x_r = xr
 }
 
-msg_actions_tooltip :: proc(tt: ^Tooltip_State, app: ^App_State, mx, my: f32, blocked: bool) {
+msg_actions_tooltip :: proc(app: ^App_State, mx, my: f32, blocked: bool) {
 	a := &g_msg_act
-	if blocked || tt.active do return
+	if blocked do return
 	if a.edit_x_r.w > 0 && rect_contains(a.edit_x_r, mx, my) {
-		tt.text = msg_action_label(.Edit_Cancel)
-		tt.anchor = a.edit_x_r
-		tt.active = true
+		tip_hov(true, a.edit_x_r, msg_action_label(.Edit_Cancel))
 		return
 	}
 	tid := app_active_thread_id(app)
 	for i in 0 ..< a.hit_count {
 		h := a.hits[i]
 		if h.act == .None || !rect_contains(h.r, mx, my) do continue
+		// Selection bar buttons already show explicit text labels ("Quote", "Copy", "Read"),
+		// so skip floating a tooltip over the selected text right below the bar.
+		if h.act == .Sel_Quote || h.act == .Sel_Copy || h.act == .Sel_Read do return
+		lbl := msg_action_label(h.act, cvoice_reading(tid, h.mi), a.confirm_mi == h.mi)
 		if h.act == .Time {
 			st := app_active_store_thread(app)
 			if st == nil do return
 			t, ok := msg_local_time(msg_timestamp(st.messages[:], h.mi))
 			if !ok do return
-			tt.text = msg_time_full(t, a.date_buf[:])
-		} else {
-			tt.text = msg_action_label(h.act, cvoice_reading(tid, h.mi), a.confirm_mi == h.mi)
+			lbl = msg_time_full(t, a.date_buf[:])
+			if m := &st.messages[h.mi]; !m.from_user {
+				model := model_spec_by_id(len(m.model_id) > 0 ? m.model_id : st.model_id).label
+				db: [96]u8
+				lbl = fmt.bprintf(a.date_buf[:], "%s · %s", model, msg_time_full(t, db[:]))
+			}
 		}
-		tt.anchor = h.r
-		tt.active = true
+		tip_hov(true, h.r, lbl)
 		return
 	}
 }
@@ -522,19 +602,31 @@ clip_set :: proc(s: string) {
 
 msg_edit_begin :: proc(app: ^App_State, tid: string, mi: int, text: string) {
 	a := &g_msg_act
-	if a.edit_mi < 0 {
-		composer_quotes_flatten(app) // the stashed draft keeps its quotes as markdown
+	fresh := a.edit_mi < 0
+	if fresh {
 		cur := field_str(&app.composer_field)
 		n := min(len(cur), len(a.edit_draft))
 		copy(a.edit_draft[:n], cur[:n])
 		a.edit_draft_n = n
+		a.edit_pastes, g_paste_chips = g_paste_chips, {}
 	}
 	a.edit_mi = mi
+	a.edit_quotes = 0
+	if st := app_active_store_thread(app); st != nil && st.id == tid && mi < len(st.messages) do a.edit_quotes = user_msg_quote_mask(&st.messages[mi])
 	n := min(len(tid), len(a.edit_tid))
 	copy(a.edit_tid[:n], tid[:n])
 	a.edit_tid_len = n
 	field_clear(&app.composer_field)
-	_ = field_append_text(&app.composer_field, text, true)
+	composer_paste_clear()
+	if fresh {
+		composer_inline_sync(app) // the draft's attachments and quotes wait for it to come back
+		a.edit_keep_quotes = composer_inline_quote_key_mask()
+	} else {
+		composer_quote_words_clear()
+		composer_inline_forget_quotes_except(a.edit_keep_quotes)
+		composer_inline_sync(app)
+	}
+	_ = field_append_text(&app.composer_field, composer_take_pasted(text), true)
 	composer_quotes_absorb(app)
 	app.beh.focused_id = ID_COMPOSER_INPUT
 }
@@ -543,10 +635,39 @@ msg_edit_cancel :: proc(app: ^App_State) {
 	a := &g_msg_act
 	if a.edit_mi < 0 do return
 	a.edit_mi = -1
+	msg_edit_draft_back(app)
+}
+
+// The draft Edit took out of the box.
+@(private = "file")
+msg_edit_draft_back :: proc(app: ^App_State) {
+	a := &g_msg_act
+	keep := a.edit_keep_quotes
+	a.edit_keep_quotes = {}
+	composer_quote_words_clear()
+	composer_inline_forget_quotes_except(keep) // drop abandoned edit quotes before restoring draft
 	field_clear(&app.composer_field)
+	composer_paste_clear()
+	g_paste_chips, a.edit_pastes = a.edit_pastes, {}
 	if a.edit_draft_n > 0 do _ = field_append_text(&app.composer_field, string(a.edit_draft[:a.edit_draft_n]), true)
 	a.edit_draft_n = 0
-	composer_quotes_absorb(app)
+	composer_inline_sync(app) // with its attachments and quotes
+}
+
+// What "[Image N]" and "[File N]" in the prompt being edited name. False when none is.
+Msg_Edit_Refs :: struct {
+	atts:     []string,
+	att_refs: int,
+	quotes:   u32, // the numbers its quotes had when the edit began
+}
+
+msg_edit_refs :: proc(app: ^App_State) -> (refs: Msg_Edit_Refs, ok: bool) {
+	a := &g_msg_act
+	if a.edit_mi < 0 do return
+	st := app_active_store_thread(app)
+	if st == nil || st.id != string(a.edit_tid[:a.edit_tid_len]) || a.edit_mi >= len(st.messages) do return
+	m := &st.messages[a.edit_mi]
+	return {m.attachments[:], m.att_refs, a.edit_quotes}, true
 }
 
 msg_edit_escape :: proc(app: ^App_State) -> bool {
@@ -577,8 +698,7 @@ msg_edit_submit :: proc(app: ^App_State, prompt: string) -> bool {
 	atts := st.messages[mi].attachments[:]
 	_ = daemon_client_branch_thread(&app.client, st.id, .Rewind, mi, prompt, "", model_current(app).id, atts)
 	a.edit_mi = -1
-	a.edit_draft_n = 0
-	field_clear(&app.composer_field)
+	msg_edit_draft_back(app)
 	return true
 }
 
@@ -586,13 +706,13 @@ msg_actions_run :: proc(app: ^App_State, act: Msg_Action, mi: int) {
 	a := &g_msg_act
 	st := app_active_store_thread(app)
 	if act == .Sel_Quote || act == .Sel_Copy || act == .Sel_Read {
-		txt := inline_runes_to_text(words_extract_selected_text(&app.words_wi, &app.words_sel, context.temp_allocator)) // "[Image N]" (inline_images.odin)
+		txt := chat_selected_text(app) // words_keep.odin
 		if len(txt) == 0 do return
 		switch act {
 		case .Sel_Quote:
 			who := ""
 			if st != nil do who = model_spec_by_id(st.model_id).label
-			_ = composer_quote_add(txt, who, true) // composer_quotes.odin
+			_ = composer_quote_add(txt, who, true, app = app) // composer_quotes.odin
 			app.beh.focused_id = ID_COMPOSER_INPUT
 		case .Sel_Copy:
 			clip_set(txt)
@@ -636,13 +756,8 @@ msg_actions_run :: proc(app: ^App_State, act: Msg_Action, mi: int) {
 		copy(a.pend_tid[:n], new_id[:n])
 		a.pend_tid_len = n
 		a.pend_t = 0
-		a.pend_text_n = 0
-		if m.from_user {
-			pt := prompt_strip_side(m.text)
-			k := min(len(pt), len(a.pend_text))
-			copy(a.pend_text[:k], pt[:k])
-			a.pend_text_n = k
-		}
+		delete(a.pend_text)
+		a.pend_text = m.from_user ? strings.clone(prompt_strip_side(m.text)) : ""
 	case .Revert:
 		if thread_working(st) || !a.git_ok do return
 		if a.confirm_mi != mi {
@@ -655,7 +770,7 @@ msg_actions_run :: proc(app: ^App_State, act: Msg_Action, mi: int) {
 		_ = daemon_client_branch_thread(&app.client, st.id, .Rewind, mi, restore_files = true)
 	case .Reply:
 		txt := reply_run_text(st.messages[:], mi, st.id, st.model_id, group_live_idx(st))
-		_ = composer_quote_add(txt, model_spec_by_id(len(m.model_id) > 0 ? m.model_id : st.model_id).label, false) // composer_quotes.odin
+		_ = composer_quote_add(txt, model_spec_by_id(len(m.model_id) > 0 ? m.model_id : st.model_id).label, false, app = app) // composer_quotes.odin
 		app.beh.focused_id = ID_COMPOSER_INPUT
 	case .Read_Aloud:
 		txt := reply_run_text(st.messages[:], mi, st.id, st.model_id, group_live_idx(st))

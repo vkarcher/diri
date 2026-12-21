@@ -87,7 +87,7 @@ main :: proc() {
 	cua_ignore_sigpipe()
 	args := os.args
 	if len(args) < 2 {
-		fmt.println("Usage: diri-cua [--version | list-tools | call <tool> <json> | mcp | surfaces | observe | bench]")
+		fmt.println("Usage: diri-cua [--version | list-tools | call <tool> <json> | mcp [--text-only] | surfaces | observe | bench]")
 		return
 	}
 
@@ -162,7 +162,10 @@ main :: proc() {
 	defer skills_destroy(&skills)
 	defer recorder_destroy(&rec)
 	defer watch_registry_destroy(&watches)
+	defer cua_hal_virtual_display_remove_all()
 	defer stream_shutdown_all()
+	defer cua_live_shm_shutdown()
+	defer cua_hal_damage_shutdown()
 
 	// Each chat runs its own `diri-cua mcp`; Diri passes the agent's icon colour so the cursor
 	// matches the sidebar (Claude coral, Gemini blue). Monochrome brands get the neutral colour.
@@ -175,6 +178,11 @@ main :: proc() {
 
 	switch cmd {
 	case "mcp":
+		for i := 2; i < len(args); i += 1 {
+			if args[i] == "--text-only" {
+				ctx.text_only = true
+			}
+		}
 		if cua_hal_gui_session_available() {
 			// AppKit (the agent cursor) needs the main thread's run loop; MCP stdio moves to a
 			// worker. The loop sleeps in the kernel while idle.

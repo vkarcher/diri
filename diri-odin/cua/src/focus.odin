@@ -105,6 +105,7 @@ Open_Report :: struct {
 	snapshot:   string, // initial compact AX tree when a desktop window is ready
 	app:        string,
 	pid:        i32,
+	display_id: u32,    // non-zero when hosted on a session-owned virtual display
 	via:        string,
 	foreground: string, // non-empty when an app came to the front (and whether it was undone)
 }
@@ -459,8 +460,8 @@ open_target :: proc(
 					if is_new {
 						reg.agent_opened_windows[doc_wid] = true
 					}
-					if !foreground && elapsed < 120 {
-						time.sleep(time.Duration(120 - int(elapsed)) * time.Millisecond)
+					if !foreground && elapsed < 40 {
+						time.sleep(time.Duration(40 - int(elapsed)) * time.Millisecond)
 					}
 					break wait_loop
 				case .Create_New:
@@ -476,9 +477,9 @@ open_target :: proc(
 				if !is_mirror && !(found_wid in before_wids) {
 					reg.agent_opened_windows[found_wid] = true
 				}
-				// Brief settle (120ms) so self-activating apps are still caught by focus guard.
-				if !foreground && elapsed < 120 {
-					time.sleep(time.Duration(120 - int(elapsed)) * time.Millisecond)
+				// Brief settle (40ms) so self-activating apps are still caught by focus guard.
+				if !foreground && elapsed < 40 {
+					time.sleep(time.Duration(40 - int(elapsed)) * time.Millisecond)
 				}
 				break
 			}
@@ -502,7 +503,7 @@ open_target :: proc(
 				}
 				break
 			}
-			time.sleep(40 * time.Millisecond)
+			time.sleep(15 * time.Millisecond)
 		}
 	}
 
@@ -539,6 +540,7 @@ open_report_json :: proc(rep: Open_Report, allocator := context.allocator) -> st
 	strings.write_string(&sb, `,"app":`)
 	write_json_string(&sb, rep.app)
 	if rep.pid > 0 do fmt.sbprintf(&sb, `,"pid":%d`, rep.pid)
+	if rep.display_id > 0 do fmt.sbprintf(&sb, `,"display_id":%d`, rep.display_id)
 	strings.write_string(&sb, `,"how":`)
 	write_json_string(&sb, rep.via)
 	if len(rep.foreground) > 0 {
@@ -561,23 +563,15 @@ open_report_json :: proc(rep: Open_Report, allocator := context.allocator) -> st
 // its own invisible headless window (`newWindow:true, background:false`) so Chromium's
 // InputRouter ticks compositor frames immediately instead of stalling 5 s on mouse events
 // while 10 parallel tabs stay active simultaneously with zero desktop focus impact.
-cdp_spawn_background_tab :: proc(url: string, port := 0, allocator := context.temp_allocator, cached_browser_ws := "", headless_own := false) -> (Surface_Info, bool) {
+cdp_spawn_background_tab :: proc(
+	url: string,
+	port := 0,
+	allocator := context.temp_allocator,
+	cached_browser_ws := "",
+	headless_own := false,
+	browser_conn: ^Cdp_Conn = nil,
+) -> (Surface_Info, bool) {
 	p := port > 0 ? port : cdp_resolve_port()
-	browser_ws := cached_browser_ws
-	if len(browser_ws) == 0 {
-		body, _, ok := cdp_http_request("127.0.0.1", p, "GET", "/json/version", "", "", 300, context.temp_allocator)
-		if !ok || len(body) == 0 do return {}, false
-		val, perr := json.parse(transmute([]u8)body, allocator = context.temp_allocator)
-		if perr != .None do return {}, false
-		obj, is_obj := val.(json.Object)
-		if !is_obj do return {}, false
-		browser_ws = cdp_json_str(obj, "webSocketDebuggerUrl")
-		if len(browser_ws) == 0 do return {}, false
-	}
-
-	conn, cok := cdp_connect(browser_ws, 1500)
-	if !cok do return {}, false
-	defer cdp_close(&conn)
 
 	sb: strings.Builder
 	strings.builder_init(&sb, context.temp_allocator)
@@ -588,8 +582,44 @@ cdp_spawn_background_tab :: proc(url: string, port := 0, allocator := context.te
 	} else {
 		strings.write_string(&sb, `,"background":true,"newWindow":false}`)
 	}
-	raw, rok := cdp_call(&conn, "Target.createTarget", strings.to_string(sb), context.temp_allocator)
-	if !rok do return {}, false
+	params := strings.to_string(sb)
+
+	raw: string
+	rok: bool
+	if browser_conn != nil && browser_conn.open {
+		raw, rok = cdp_call(browser_conn, "Target.createTarget", params, context.temp_allocator)
+		if !rok {
+			cdp_close(browser_conn)
+		}
+	}
+
+	if !rok {
+		browser_ws := cached_browser_ws
+		if len(browser_ws) == 0 {
+			body, _, ok := cdp_http_request("127.0.0.1", p, "GET", "/json/version", "", "", 300, context.temp_allocator)
+			if !ok || len(body) == 0 do return {}, false
+			val, perr := json.parse(transmute([]u8)body, allocator = context.temp_allocator)
+			if perr != .None do return {}, false
+			obj, is_obj := val.(json.Object)
+			if !is_obj do return {}, false
+			browser_ws = cdp_json_str(obj, "webSocketDebuggerUrl")
+			if len(browser_ws) == 0 do return {}, false
+		}
+
+		conn, cok := cdp_connect(browser_ws, 1500)
+		if !cok do return {}, false
+		raw, rok = cdp_call(&conn, "Target.createTarget", params, context.temp_allocator)
+		if !rok {
+			cdp_close(&conn)
+			return {}, false
+		}
+		if browser_conn != nil {
+			if browser_conn.open || browser_conn.rx_buf != nil do cdp_close(browser_conn)
+			browser_conn^ = conn
+		} else {
+			cdp_close(&conn)
+		}
+	}
 	rv, rerr := json.parse(transmute([]u8)raw, allocator = context.temp_allocator)
 	if rerr != .None do return {}, false
 	robj, r_ok := rv.(json.Object)

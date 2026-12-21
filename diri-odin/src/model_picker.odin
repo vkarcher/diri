@@ -2,15 +2,14 @@ package diri
 
 import "core:strings"
 
-// ── Model picker ────────────────────────────────────────────────────────────
+// ── The schedule editor's model popup ───────────────────────────────────────
+// The composer's picker is model_line.odin, which takes its search from here.
+//
 // One list: every provider's models, a hairline between providers, and a search field on top that
 // filters as you type. An agent with models of its own (OpenCode, Goose; acp_models.odin) has a
 // chevron: a click on it or → slides its list in place, ← or the back row returns. Clicking the
-// agent itself leaves the choice to the agent.
-//
-// Under the list, the chosen model's Intelligence slider (its reasoning levels) and, for Claude,
-// Code Mode (code_mode.odin). The footer follows the chosen model, not the pointer, so it holds still
-// while the pointer crosses the list.
+// agent itself leaves the choice to the agent. Under the list, the chosen model's Intelligence
+// slider (its reasoning levels).
 
 PICKER_W         :: 300.0
 PICKER_PAD       :: 6.0
@@ -19,20 +18,17 @@ PICKER_ROW       :: 30.0 // pitch; rows are PICKER_ROW - 2 tall
 PICKER_GAP       :: 9.0  // hairline between providers
 PICKER_MAX_LIST  :: 10 * PICKER_ROW + 2 * PICKER_GAP
 PICKER_SLIDER_H  :: 36.0
-PICKER_TOGGLE_H  :: 30.0
 PICKER_CHEVRON_W :: 32.0
 PICKER_SL_INSET  :: 4.0 // handle travel stops this far from the track's ends
 PICKER_SL_SLOP   :: 8.0 // the track takes presses this far above and below it
 
 // Motion: opens on the fast tier, closes one quicker; the slider moves on the moderate tier.
-PICKER_OPEN_S   :: 0.08
-PICKER_CLOSE_S  :: 0.06
 PICKER_SLIDE_S  :: 0.16
 PICKER_KNOB_S   :: 0.16
 PICKER_BUBBLE_S :: 0.08
 PICKER_BUBBLE_DELAY :: 0.1
 
-Picker_Row_Kind :: enum u8 {Model, Note, Sub, Back, Update, Cli_Default} // Update: codex_update.odin; Cli_Default: agent_defaults.odin
+Picker_Row_Kind :: enum u8 {Model, Note, Sub, Back, Update, Cli_Default, Chosen} // Update: codex_update.odin; Cli_Default: agent_defaults.odin; Chosen: the model in use, when the list hasn't got it
 
 Picker_Row :: struct {
 	kind: Picker_Row_Kind,
@@ -43,6 +39,7 @@ Picker_Row :: struct {
 	gap:  bool,           // first of a provider's rows, under a hairline
 	mask: u64,            // letters of its name the search matched (first 64 bytes)
 	score: int,           // search rank, higher first
+	old:  bool,           // a newer version of the same model is listed (model_line.odin)
 }
 
 Model_Picker :: struct {
@@ -55,8 +52,6 @@ Model_Picker :: struct {
 	hover:     Fluid_Hover,
 	slide:     Spring, // the list sliding in after entering or leaving an agent: 0 → 1
 	slide_dir: f32,
-	open:      Spring,
-	shown:     bool, // drawn last frame; the close fades this one out
 	// Intelligence slider
 	knob:      Spring, // handle, 0..1 along the track
 	knob_set:  bool,
@@ -73,19 +68,10 @@ Model_Picker :: struct {
 }
 g_picker := Model_Picker{at = -1, hover_k = -1}
 
-model_picker_open_reset :: proc(app: ^App_State) {
-	if models_reload_acp() do app.assistant_mode = model_index_by_id(model_selected_id()) // acp_catalog.odin
-	models_refresh_maybe() // retries missing CLIs on background thread (rate-limited by MODEL_RETRY_SECS)
-	model_picker_open(model_catalog_slice(), model_selected_id())
-}
-
 // It opens where the choice is: inside the agent when one of its own models runs.
 model_picker_open :: proc(cat: []Model_Spec, sel_id: string) {
 	p := &g_picker
-	was := p.open
 	p^ = {at = -1, hover_k = -1}
-	p.open = was
-	p.open.target = 1
 	p.slide = spring_init(1)
 	base, sub := acp_model_split(sel_id)
 	if ai := model_index_by_id(base); ai >= 0 && len(sub) > 0 && len(acp_models_for(cat[ai].id)) > 0 do p.agent = cat[ai].id
@@ -121,7 +107,7 @@ picker_apply_effort :: proc(spec: Model_Spec, e: Effort_Level) {
 	if g_picker.scoped {
 		g_picker.local_effort = e
 	} else {
-		effort_select(spec.provider, e)
+		effort_choose(spec, e)
 	}
 }
 
@@ -169,8 +155,9 @@ picker_level_word :: proc(w: string) -> (Effort_Level, bool) {
 	case "med", "medium":     return .Medium, true
 	case "high":              return .High, true
 	case "xhigh", "extra":    return .XHigh, true
-	case "max":               return .Max, true
-	case "ultra":             return .Ultra, true
+	case "max":                   return .Max, true
+	case "ultra":                 return .Ultra, true
+	case "persistent", "persist": return .Persistent, true
 	}
 	return .Default, false
 }
@@ -178,7 +165,7 @@ picker_level_word :: proc(w: string) -> (Effort_Level, bool) {
 @(private = "file")
 picker_level_prefix :: proc(w: string) -> bool {
 	lw := strings.to_lower(w, context.temp_allocator)
-	for full in ([?]string{"default", "minimal", "low", "medium", "high", "xhigh", "extra", "max", "ultra"}) do if strings.has_prefix(full, lw) do return true
+	for full in ([?]string{"default", "minimal", "low", "medium", "high", "xhigh", "extra", "max", "ultra", "persistent"}) do if strings.has_prefix(full, lw) do return true
 	return false
 }
 
@@ -318,14 +305,14 @@ picker_rows_for :: proc(cat: []Model_Spec, q_in: string, agent: string) -> []Pic
 			if m.provider != .Acp && !agent_defaults_enabled(m.provider) do continue
 			if m.provider == .Acp && !agent_defaults_acp_enabled(m.id) do continue
 			has_prov[m.provider] = true
-			if sc, mask := picker_score(q, m.label, provider_name(m.provider), m.id); sc > 0 do append(&hits, Picker_Row{kind = .Model, mi = i, mask = mask, score = sc})
+			if sc, mask := picker_score(q, m.label, provider_name(m.provider), m.id, mln_name_text(mln_name(m))); sc > 0 do append(&hits, Picker_Row{kind = .Model, mi = i, mask = mask, score = sc})
 			if m.provider != .Acp do continue
 			for s in acp_models_for(m.id) {
 				name, from := acp_model_name(s)
 				if sc, mask := picker_score(q, name, m.label, from, s.id); sc > 0 do append(&hits, Picker_Row{kind = .Sub, mi = i, sub = s, mask = mask, score = sc})
 			}
 		}
-		for prov in ([3]Agent_Provider{.Claude, .Codex, .Gemini}) {
+		for prov in ([4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}) {
 			if !has_prov[prov] || !agent_defaults_enabled(prov) do continue
 			ds := model_cli_default_spec(prov)
 			if sc, mask := picker_score(q, ds.label, provider_name(prov), "default", "cli", ds.id); sc > 0 {
@@ -367,7 +354,13 @@ picker_rows_for :: proc(cat: []Model_Spec, q_in: string, agent: string) -> []Pic
 			first = false
 		}
 		if !has && prov != .Acp {
-			if note := model_provider_note(prov, model_provider_status(prov)); len(note) > 0 do picker_push(&out, {kind = .Note, prov = prov, gap = true}, &y)
+			st := model_provider_status(prov)
+			if prov == .Grok && st == .Empty {
+				// CLI installed (e.g. before sign-in): still allow picking Grok Build (default).
+				picker_push(&out, {kind = .Cli_Default, prov = prov, gap = true}, &y)
+			} else if !(prov == .Grok && (st == .Unavailable || st == .Unknown)) {
+				if note := model_provider_note(prov, st); len(note) > 0 do picker_push(&out, {kind = .Note, prov = prov, gap = true}, &y)
+			}
 		}
 		// A newer Codex is out: its models may be missing until it's updated.
 		if prov == .Codex && codex_update_row_shown() do picker_push(&out, {kind = .Update, prov = prov}, &y)
@@ -403,8 +396,7 @@ picker_content_h :: proc(rows: []Picker_Row) -> f32 {
 	return rows[len(rows) - 1].y + PICKER_ROW
 }
 
-@(private = "file")
-picker_selectable :: proc(r: Picker_Row) -> bool {return r.kind != .Note && !(r.kind == .Update && g_codex_update.state == .Running)}
+picker_selectable :: proc(r: Picker_Row) -> bool {return (r.kind != .Note || model_can_sign_in(r.prov)) && !(r.kind == .Update && g_codex_update.state == .Running)}
 
 @(private = "file")
 picker_next :: proc(cat: []Model_Spec, from, dir: int) -> int {
@@ -432,7 +424,7 @@ picker_rows_test :: proc(cat: []Model_Spec) -> []int {
 
 // The chosen model's footer: the slider's steps, and whether Code Mode shows.
 @(private = "file")
-picker_footer :: proc(cat: []Model_Spec, efforts: bool) -> (spec: Model_Spec, steps: int, opts: [16]Effort_Level, toggle: bool) {
+picker_footer :: proc(cat: []Model_Spec, efforts: bool) -> (spec: Model_Spec, steps: int, opts: [16]Effort_Level) {
 	if !efforts do return
 	sel := picker_sel_id()
 	if i := model_index_by_id(sel); i >= 0 && i < len(cat) {
@@ -447,17 +439,13 @@ picker_footer :: proc(cat: []Model_Spec, efforts: bool) -> (spec: Model_Spec, st
 	}
 	steps = effort_options(spec, &opts)
 	if steps < 2 do steps = 0 // one level isn't a choice
-	toggle = !g_picker.scoped && spec.provider == .Claude
 	return
 }
 
 @(private = "file")
 picker_footer_h :: proc(cat: []Model_Spec, efforts: bool) -> f32 {
-	_, steps, _, toggle := picker_footer(cat, efforts)
-	h: f32 = 0
-	if steps > 0 do h += PICKER_SLIDER_H
-	if toggle do h += (steps > 0 ? 2 : 0) + PICKER_TOGGLE_H
-	return h > 0 ? h + PICKER_PAD * 2 + 1 : 0
+	_, steps, _ := picker_footer(cat, efforts)
+	return steps > 0 ? PICKER_SLIDER_H + PICKER_PAD * 2 + 1 : 0
 }
 
 // efforts=false leaves the footer out (a schedule has no reasoning level of its own).
@@ -501,20 +489,12 @@ picker_footer_top :: proc(popup: Rect, cat: []Model_Spec, efforts: bool) -> f32 
 
 @(private = "file")
 picker_slider_rect :: proc(popup: Rect, cat: []Model_Spec, efforts: bool) -> Rect {
-	_, steps, _, _ := picker_footer(cat, efforts)
+	_, steps, _ := picker_footer(cat, efforts)
 	if steps == 0 do return {}
 	return Rect{popup.x + PICKER_PAD, picker_footer_top(popup, cat, efforts), popup.w - PICKER_PAD * 2, PICKER_SLIDER_H}
 }
 
 model_picker_slider_rect :: proc(popup: Rect, cat: []Model_Spec) -> Rect {return picker_slider_rect(popup, cat, true)}
-
-// Claude's Code Mode row, under the slider; zero when the chosen model isn't Claude's.
-model_picker_code_mode_rect :: proc(popup: Rect, cat: []Model_Spec, efforts := true) -> Rect {
-	_, steps, _, toggle := picker_footer(cat, efforts)
-	if !toggle do return {}
-	y := picker_footer_top(popup, cat, efforts) + (steps > 0 ? PICKER_SLIDER_H + 2 : 0)
-	return Rect{popup.x + PICKER_PAD, y, popup.w - PICKER_PAD * 2, PICKER_TOGGLE_H - 2}
-}
 
 @(private = "file")
 picker_step_x :: proc(track: Rect, k, n: int) -> f32 {
@@ -570,12 +550,12 @@ picker_leave_agent :: proc(cat: []Model_Spec) {
 	p.hover = {}
 }
 
-@(private = "file")
 picker_pick :: proc(cat: []Model_Spec, r: Picker_Row) -> string {
 	switch r.kind {
 	case .Model:       return cat[r.mi].id
 	case .Sub:         return strings.concatenate({cat[r.mi].id, "/", r.sub.id}, context.temp_allocator)
 	case .Cli_Default: return model_cli_default_id(r.prov)
+	case .Chosen:      return model_selected_id()
 	case .Note, .Back, .Update:
 	}
 	return ""
@@ -603,7 +583,7 @@ picker_take :: proc(cat: []Model_Spec, r: Picker_Row, efforts: bool) -> string {
 			spec = model_cli_default_spec(r.prov)
 		case .Sub:
 			spec = model_spec_by_id(pick)
-		case .Note, .Back, .Update:
+		case .Note, .Back, .Update, .Chosen:
 		}
 		if lv, ok := picker_typed_level(spec); ok do picker_apply_effort(spec, lv)
 	}
@@ -612,7 +592,7 @@ picker_take :: proc(cat: []Model_Spec, r: Picker_Row, efforts: bool) -> string {
 
 @(private = "file")
 picker_step_effort :: proc(cat: []Model_Spec, efforts: bool, d: int) -> bool {
-	spec, steps, opts, _ := picker_footer(cat, efforts)
+	spec, steps, opts := picker_footer(cat, efforts)
 	if steps == 0 do return false
 	k := clamp(picker_cur_step(spec, opts, steps) + d, 0, steps - 1)
 	picker_apply_effort(spec, opts[k])
@@ -625,7 +605,7 @@ model_picker_hover :: proc(popup: Rect, cat: []Model_Spec, x, y: f32, efforts :=
 	p.mx, p.my = x, y
 	track := picker_slider_rect(popup, cat, efforts)
 	if p.pressed {
-		spec, steps, opts, _ := picker_footer(cat, efforts)
+		spec, steps, opts := picker_footer(cat, efforts)
 		if steps == 0 {p.pressed = false; return}
 		t := picker_frac_at(track, x)
 		p.knob = spring_init(t)
@@ -635,7 +615,7 @@ model_picker_hover :: proc(popup: Rect, cat: []Model_Spec, x, y: f32, efforts :=
 	}
 	p.hover_k = -1
 	if picker_slider_hit(track, x, y) {
-		_, steps, _, _ := picker_footer(cat, efforts)
+		_, steps, _ := picker_footer(cat, efforts)
 		p.hover_k = int(picker_frac_at(track, x) * f32(steps - 1) + 0.5)
 		return
 	}
@@ -654,15 +634,11 @@ model_picker_click :: proc(popup: Rect, cat: []Model_Spec, x, y: f32, efforts :=
 	if !rect_contains(popup, x, y) do return "", false
 	track := picker_slider_rect(popup, cat, efforts)
 	if picker_slider_hit(track, x, y) {
-		spec, steps, opts, _ := picker_footer(cat, efforts)
+		spec, steps, opts := picker_footer(cat, efforts)
 		k := int(picker_frac_at(track, x) * f32(steps - 1) + 0.5)
 		picker_apply_effort(spec, opts[k])
 		p.pressed = true
 		p.knob.target = picker_frac_at(track, x)
-		return "", true
-	}
-	if cm := model_picker_code_mode_rect(popup, cat, efforts); cm.w > 0 && rect_contains(cm, x, y) {
-		code_mode_toggle(&g_app) // code_mode.odin; the menu stays open to show it
 		return "", true
 	}
 	vp := picker_list_vp(popup, cat, efforts)
@@ -679,6 +655,10 @@ model_picker_click :: proc(popup: Rect, cat: []Model_Spec, x, y: f32, efforts :=
 			codex_update_start() // the menu stays open to show it
 			return "", true
 		}
+		if r.kind == .Note {
+			model_sign_in(&g_app, r.prov)
+			return "", true
+		}
 		if picker_has_subs(cat, r) && x >= rr.x + rr.w - PICKER_CHEVRON_W {
 			picker_enter_agent(cat, r.mi)
 			return "", true
@@ -688,9 +668,12 @@ model_picker_click :: proc(popup: Rect, cat: []Model_Spec, x, y: f32, efforts :=
 	return "", true
 }
 
-model_picker_wheel :: proc(popup: Rect, cat: []Model_Spec, dy: f32, efforts := true) {
+// The list moves under a pointer at (x, y): the row now there is the one a click would pick, so it is
+// the one highlighted.
+model_picker_wheel :: proc(popup: Rect, cat: []Model_Spec, x, y, dy: f32, efforts := true) {
 	g_picker.scroll -= dy
 	picker_clamp(popup, cat, efforts, false)
+	if !g_picker.pressed do model_picker_hover(popup, cat, x, y, efforts)
 }
 
 @(private = "file")
@@ -764,6 +747,10 @@ model_picker_event :: proc(popup: Rect, cat: []Model_Spec, ev_in: Event, efforts
 			codex_update_start()
 			break
 		}
+		if cur.kind == .Note {
+			model_sign_in(&g_app, cur.prov)
+			return "", true
+		}
 		return picker_take(cat, cur, efforts), true
 	case:
 		return "", false
@@ -793,30 +780,6 @@ picker_fade :: proc(dl: ^Draw_List, from: i32, alpha, dx, dy: f32) {
 			q.fade_y1 += dy
 		}
 	}
-}
-
-// The composer's picker: surface, contents and motion. Call it every frame while open, and with
-// open=false after it closes, until it has faded (it returns whether it is still moving).
-model_picker_draw_popup :: proc(dl: ^Draw_List, popup, trigger: Rect, cat: []Model_Spec, sel_id: string, mx, my: f32, th: ^Theme, pt, dt: f32, open: bool) -> bool {
-	p := &g_picker
-	if !open && !p.shown do return false
-	p.open.target = open ? 1 : 0
-	anim := spring_step(&p.open, dt, open ? PICKER_OPEN_S : PICKER_CLOSE_S)
-	if !open && p.open.value < 0.01 {
-		p.shown = false
-		p.open = {}
-		return false
-	}
-	p.shown = true
-	start := dl.count
-	draw_surface(dl, popup, 3, 14.0, th, 2)
-	old := clip_push(dl, popup)
-	anim |= draw_model_picker(dl, popup, cat, sel_id, mx, my, th, pt, dt)
-	dl.clip = old
-	o := p.open.value
-	toward := popup.y + popup.h * 0.5 < trigger.y ? f32(1) : f32(-1) // slides out of the button
-	picker_fade(dl, start, o, 0, (1 - o) * 4 * toward)
-	return anim
 }
 
 // The picker's contents inside `popup`; efforts=false leaves the footer out.
@@ -887,7 +850,6 @@ draw_model_picker :: proc(dl: ^Draw_List, popup: Rect, cat: []Model_Spec, sel_id
 	if fh <= 0 do return
 	draw_rect(dl, Rect{popup.x, popup.y + popup.h - PICKER_PAD - fh + PICKER_PAD, popup.w, 1}, th.border)
 	anim |= draw_picker_slider(dl, popup, cat, mx, my, th, pt, dt)
-	draw_picker_code_mode(dl, popup, cat, mx, my, th, pt)
 	return
 }
 
@@ -902,7 +864,7 @@ draw_picker_row :: proc(dl: ^Draw_List, rr: Rect, cat: []Model_Spec, r: Picker_R
 		c := th.text_muted
 		c[3] *= 0.6
 		draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, c)
-		draw_text_ellipsized(dl, model_provider_note(r.prov, model_provider_status(r.prov)), lx, rr, right - lx, pt, th.text_muted, .Regular)
+		draw_text_ellipsized(dl, model_row_note(r.prov), lx, rr, right - lx, pt, !model_can_sign_in(r.prov) ? th.text_muted : hot ? th.text : th.text_secondary, .Regular)
 	case .Update:
 		label, action := codex_update_row_text(g_app.locale)
 		running := g_codex_update.state == .Running
@@ -921,7 +883,7 @@ draw_picker_row :: proc(dl: ^Draw_List, rr: Rect, cat: []Model_Spec, r: Picker_R
 		if m.provider == .Acp do m.efforts = acp_model_efforts(m.id)
 		chosen := m.id == sel_id || (m.id == base && len(cur_sub) > 0 && len(g_picker.agent) == 0)
 		logo := m.provider == .Acp ? m.logo_id : model_logo_for_provider(m.provider)
-		if logo >= 0 do draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, hot || chosen ? agent_logo_tint(logo, th) : th.text_muted)
+		if logo != .None do draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, hot || chosen ? agent_logo_tint(logo, th) : th.text_muted)
 		if picker_has_subs(cat, r) {
 			on := hot && mx >= rr.x + rr.w - PICKER_CHEVRON_W && rect_contains(rr, mx, my)
 			draw_ui_icon(dl, .Chevron_Right, rr.x + rr.w - 14, cy, 11.0, on ? th.text : th.text_muted)
@@ -945,11 +907,12 @@ draw_picker_row :: proc(dl: ^Draw_List, rr: Rect, cat: []Model_Spec, r: Picker_R
 			right -= tw + 10
 		}
 		draw_picker_name(dl, m.label, r.mask, lx, rr, max(0, right - lx), pt, hot || chosen ? th.text : th.text_secondary, th)
+	case .Chosen: // the composer's only (model_line.odin)
 	case .Cli_Default:
 		m := model_cli_default_spec(r.prov)
 		chosen := m.id == sel_id
 		logo := model_logo_for_provider(r.prov)
-		if logo >= 0 do draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, hot || chosen ? agent_logo_tint(logo, th) : th.text_muted)
+		if logo != .None do draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, hot || chosen ? agent_logo_tint(logo, th) : th.text_muted)
 		if chosen {
 			draw_check_icon(dl, right - 3, cy, th.text_secondary)
 			right -= 20
@@ -972,7 +935,7 @@ draw_picker_row :: proc(dl: ^Draw_List, rr: Rect, cat: []Model_Spec, r: Picker_R
 		inside := len(g_picker.agent) > 0
 		if !inside {
 			from = cat[r.mi].label // a search result: whose model it is
-			if logo := cat[r.mi].logo_id; logo >= 0 do draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, hot ? agent_logo_tint(logo, th) : th.text_muted)
+			if logo := cat[r.mi].logo_id; logo != .None do draw_agent_logo(dl, logo, rr.x + 17, cy, 13.0, hot ? agent_logo_tint(logo, th) : th.text_muted)
 		}
 		chosen := base == cat[r.mi].id && r.sub.id == cur_sub
 		if chosen {
@@ -1004,7 +967,6 @@ draw_picker_row :: proc(dl: ^Draw_List, rr: Rect, cat: []Model_Spec, r: Picker_R
 }
 
 // A name with the letters the search matched drawn brighter.
-@(private = "file")
 draw_picker_name :: proc(dl: ^Draw_List, name: string, mask: u64, x: f32, rr: Rect, max_w, pt: f32, col: Color, th: ^Theme) {
 	if mask == 0 || measure_text(name, pt, .Regular) > max_w {
 		draw_text_ellipsized(dl, name, x, rr, max_w, pt, col, .Regular)
@@ -1027,7 +989,7 @@ draw_picker_name :: proc(dl: ^Draw_List, name: string, mask: u64, x: f32, rr: Re
 @(private = "file")
 draw_picker_slider :: proc(dl: ^Draw_List, popup: Rect, cat: []Model_Spec, mx, my: f32, th: ^Theme, pt, dt: f32) -> (anim: bool) {
 	p := &g_picker
-	spec, steps, opts, _ := picker_footer(cat, true)
+	spec, steps, opts := picker_footer(cat, true)
 	track := picker_slider_rect(popup, cat, true)
 	if steps == 0 || track.w <= 0 do return
 	k := picker_cur_step(spec, opts, steps)
@@ -1106,17 +1068,3 @@ draw_picker_slider :: proc(dl: ^Draw_List, popup: Rect, cat: []Model_Spec, mx, m
 	return
 }
 
-// A setting of the chat, not of the model: it stays with the chat whichever Claude model runs it.
-@(private = "file")
-draw_picker_code_mode :: proc(dl: ^Draw_List, popup: Rect, cat: []Model_Spec, mx, my: f32, th: ^Theme, pt: f32) {
-	r := model_picker_code_mode_rect(popup, cat)
-	if r.w <= 0 do return
-	on, locked := code_mode_current(&g_app)
-	hov := rect_contains(r, mx, my) && !locked
-	if hov do draw_rect(dl, r, th.hover_fill, 8.0)
-	draw_text_ellipsized(dl, "Code Mode", r.x + 12, r, max(0, r.w - 60), pt, locked ? th.text_muted : th.text_secondary, .Regular)
-	start := dl.count
-	draw_settings_switch(dl, Rect{r.x + r.w - 8 - 26, r.y + (r.h - 16) * 0.5, 26, 16}, on, hov, th)
-	if locked do picker_fade(dl, start, 0.5, 0, 0)
-	tip(r, locked ? "Set when the chat starts" : "Claude runs its tools from code, several at a time")
-}

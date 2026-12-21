@@ -33,7 +33,6 @@ Edit_Surface :: enum u8 {
 	Cmd_Palette,
 	Project_Filter, // the new-chat project menu (project_picker.odin)
 	Schedule,      // a field of the schedule editor (sched_editor.odin)
-	Ask_Other,
 	Approval_Edit,
 	Browser_URL,
 	Browser_Page,  // browser pane focused in Diri, page itself not focused
@@ -90,7 +89,6 @@ edit_route_surface :: proc(f: Edit_Focus_Facts) -> Edit_Surface {
 	if f.overlay_count > 0 && f.focused_id == ID_PROJECT_FILTER do return .Project_Filter
 	if f.sched_field do return .Schedule // also under its own calendar or list of times
 	if f.overlay_count > 0 || f.sched_page do return .None
-	if f.focused_id == ID_ASK_OTHER_INPUT do return .Ask_Other
 	if f.approval_editing do return .Approval_Edit
 	if f.is_diff do return f.diff_editing ? .Diff_Comment : .Diff
 	if f.is_term do return .Terminal
@@ -114,7 +112,7 @@ edit_facts :: proc(app: ^App_State, env: Edit_Env) -> Edit_Focus_Facts {
 	if env.is_browser {
 		if bt := app_browser_for_agent(app, app.active_agent); bt != nil do f.browser_editing_url = bt.editing_url
 	}
-	if app.active_agent >= 0 && app.active_agent < app.agent_count && app.agents[app.active_agent].kind == .Diff {
+	if app.active_agent >= 0 && app.active_agent < app.agent_count && row_kind(&app.agents[app.active_agent]) == .Diff {
 		f.is_diff = true
 		f.diff_editing = diff_view_has_active_text_field()
 	}
@@ -134,28 +132,33 @@ Field_Snap :: struct {
 }
 
 FIELD_HISTORY_MAX :: 100
-FIELD_HISTORY_COALESCE_SEC :: f32(1.5)
+FIELD_HISTORY_COALESCE_SEC :: 1.5
 
 Field_History :: struct {
 	field:       ^Text_Field,
 	ctx_key:     i64, // e.g. which note block the shared field is editing; history resets when it changes
-	seen:        Field_Snap,
+	seen_buf:    [dynamic]u8, // reusable buffer: updated in place on coalesced edits without 60 KB malloc/free
+	seen_cursor: int,
 	has_seen:    bool,
 	undo:        [dynamic]Field_Snap,
 	redo:        [dynamic]Field_Snap,
 	last_kind:   int, // +1 typing, -1 deleting, 0 anything else (never coalesced)
-	last_t:      f32,
+	last_t:      f64,
 	last_cursor: int,
-	sync_t:      f32, // when the field was last looked at: a change found now happened after it
+	sync_t:      f64, // when the field was last looked at: a change found now happened after it
 }
 
 Edit_State :: struct {
-	owner:      Edit_Sel_Owner,
-	hist:       [8]Field_History,
-	hist_n:     int,
-	hit_field:  ^Text_Field, // multiline input drawn last frame, and its text rect
-	hit_r:      Rect,
-	drag_field: ^Text_Field, // pointer drag-selecting inside hit_field
+	owner:         Edit_Sel_Owner,
+	hist:          [8]Field_History,
+	hist_n:        int,
+	hit_field:     ^Text_Field, // multiline input drawn last frame, and its text rect
+	hit_r:         Rect,
+	drag_field:    ^Text_Field, // pointer drag-selecting inside hit_field
+	passive_ok:    bool,        // last observed event in this frame was passive (Mouse_Move / Scroll)
+	passive_field: ^Text_Field,
+	passive_len:   int,
+	passive_t:     f64,
 }
 
 g_edit: Edit_State
@@ -178,6 +181,7 @@ snap_take :: proc(f: ^Text_Field) -> Field_Snap {
 
 @(private = "file")
 snap_restore :: proc(f: ^Text_Field, s: Field_Snap) {
+	field_reserve(f, len(s.text))
 	b := field_bytes(f)
 	n := min(len(s.text), len(b))
 	copy(b[:n], s.text[:n])
@@ -185,9 +189,34 @@ snap_restore :: proc(f: ^Text_Field, s: Field_Snap) {
 	f.cursor = clamp(s.cursor, 0, n)
 	f.sel_anchor = -1
 	f.cursor_active = true
-	f.select_all = false
 	f.marked_len = 0
 	f.stick_bottom = (f.cursor == f.len)
+	f.shown_caret = -1 // the view goes to the caret
+}
+
+@(private = "file")
+history_seen_set :: proc(h: ^Field_History, cur: string, cursor: int) {
+	if h.seen_buf == nil {
+		h.seen_buf = make([dynamic]u8, 0, max(256, len(cur)), edit_alloc())
+	}
+	old_len := len(h.seen_buf)
+	if len(cur) > old_len && old_len > 0 && bytes_equal_fast(string(h.seen_buf[:]), cur[:old_len]) {
+		append(&h.seen_buf, cur[old_len:])
+	} else if len(cur) < old_len && bytes_equal_fast(string(h.seen_buf[:len(cur)]), cur) {
+		resize(&h.seen_buf, len(cur))
+	} else {
+		resize(&h.seen_buf, len(cur))
+		if len(cur) > 0 do copy(h.seen_buf[:], cur)
+	}
+	h.seen_cursor = cursor
+}
+
+@(private = "file")
+history_seen_clone :: proc(h: ^Field_History) -> Field_Snap {
+	return Field_Snap{
+		text   = len(h.seen_buf) > 0 ? strings.clone(string(h.seen_buf[:]), edit_alloc()) : "",
+		cursor = h.seen_cursor,
+	}
 }
 
 @(private = "file")
@@ -206,7 +235,8 @@ field_history_for :: proc(f: ^Text_Field, ctx_key: i64 = 0) -> ^Field_History {
 		if h.field != f do continue
 		if h.ctx_key != ctx_key {
 			history_clear_stacks(h)
-			snap_free(&h.seen)
+			clear(&h.seen_buf)
+			h.seen_cursor = 0
 			h.has_seen = false
 			h.ctx_key = ctx_key
 		}
@@ -235,7 +265,7 @@ field_history_drop :: proc(h: ^Field_History) {
 	history_clear_stacks(h)
 	delete(h.undo)
 	delete(h.redo)
-	snap_free(&h.seen)
+	delete(h.seen_buf)
 	h^ = {}
 }
 
@@ -247,8 +277,8 @@ edit_history_reset_all :: proc() {
 
 // Classifies the change from `old` to `new_s`: +1 a short insertion, -1 a short deletion, 0 other.
 @(private = "file")
-change_kind :: proc(old, new_s: string) -> int {
-	d := len(new_s) - len(old)
+change_kind :: proc(old_len, new_len: int) -> int {
+	d := new_len - old_len
 	if d > 0 && d <= 4 do return 1
 	if d < 0 && d >= -4 do return -1
 	return 0
@@ -256,71 +286,73 @@ change_kind :: proc(old, new_s: string) -> int {
 
 // Records the field's current content if it changed since the last look. Called before every event,
 // so each event's edit is captured by the next one; ⌘Z syncs first so nothing is lost.
-field_history_sync :: proc(h: ^Field_History, now: f32) {
+field_history_sync :: proc(h: ^Field_History, now: f64) {
 	if h == nil || h.field == nil do return
 	f := h.field
 	cur := field_str(f)
 	if !h.has_seen {
-		h.seen = snap_take(f)
+		history_seen_set(h, cur, field_cursor(f))
 		h.has_seen = true
 		h.sync_t = now
 		return
 	}
 	t_change := h.sync_t
 	h.sync_t = now
-	if cur == h.seen.text {
-		h.seen.cursor = field_cursor(f)
+	if bytes_equal_fast(cur, string(h.seen_buf[:])) {
+		h.seen_cursor = field_cursor(f)
 		return
 	}
 	// field_clear (prompt sent, conversation switched) leaves the caret inactive: a fresh start,
 	// so ⌘Z on an empty composer still reopens the last closed tab.
 	if f.len == 0 && !f.cursor_active {
 		history_clear_stacks(h)
-		snap_free(&h.seen)
-		h.seen = snap_take(f)
+		clear(&h.seen_buf)
+		h.seen_cursor = 0
 		return
 	}
-	kind := change_kind(h.seen.text, cur)
+	kind := change_kind(len(h.seen_buf), len(cur))
 	c := field_cursor(f)
 	coalesce := kind != 0 && kind == h.last_kind && t_change - h.last_t < FIELD_HISTORY_COALESCE_SEC && abs(c - h.last_cursor) <= 4
-	if coalesce {
-		snap_free(&h.seen)
-	} else {
+	if !coalesce {
 		if len(h.undo) >= FIELD_HISTORY_MAX {
 			snap_free(&h.undo[0])
 			ordered_remove(&h.undo, 0)
 		}
-		append(&h.undo, h.seen)
+		append(&h.undo, history_seen_clone(h))
 	}
-	for &s in h.redo do snap_free(&s)
-	clear(&h.redo)
-	h.seen = snap_take(f)
+	if len(h.redo) > 0 {
+		for &s in h.redo do snap_free(&s)
+		clear(&h.redo)
+	}
+	history_seen_set(h, cur, c)
 	h.last_kind = kind
 	h.last_t = t_change
 	h.last_cursor = c
 }
 
-field_history_undo :: proc(h: ^Field_History, now: f32) -> bool {
+field_history_undo :: proc(h: ^Field_History, now: f64) -> bool {
 	if h == nil || h.field == nil do return false
 	field_history_sync(h, now)
 	if len(h.undo) == 0 do return false
 	prev := pop(&h.undo)
-	append(&h.redo, h.seen)
+	append(&h.redo, history_seen_clone(h))
 	snap_restore(h.field, prev)
-	h.seen = prev
+	history_seen_set(h, prev.text, prev.cursor)
+	snap_free(&prev)
 	if h.field == &g_app.composer_field do composer_inline_baseline(h.field) // restored exactly, spaces too (inline_images.odin)
 	h.last_kind = 0
 	return true
 }
 
-field_history_redo :: proc(h: ^Field_History, now: f32) -> bool {
+field_history_redo :: proc(h: ^Field_History, now: f64) -> bool {
 	if h == nil || h.field == nil do return false
 	field_history_sync(h, now)
 	if len(h.redo) == 0 do return false
 	next := pop(&h.redo)
-	append(&h.undo, h.seen)
+	append(&h.undo, history_seen_clone(h))
 	snap_restore(h.field, next)
-	h.seen = next
+	history_seen_set(h, next.text, next.cursor)
+	snap_free(&next)
 	if h.field == &g_app.composer_field do composer_inline_baseline(h.field) // restored exactly, spaces too (inline_images.odin)
 	h.last_kind = 0
 	return true
@@ -330,7 +362,7 @@ field_history_redo :: proc(h: ^Field_History, now: f32) -> bool {
 
 // Applies `cmd` to a plain Text_Field. Copy/Cut return handled=false when there is no selection so
 // callers can fall back (the composer falls back to the chat selection).
-edit_field_apply :: proc(f: ^Text_Field, cmd: Edit_Cmd, allow_newlines: bool, h: ^Field_History, now: f32) -> (handled, changed: bool) {
+edit_field_apply :: proc(f: ^Text_Field, cmd: Edit_Cmd, allow_newlines: bool, h: ^Field_History, now: f64) -> (handled, changed: bool) {
 	if f == nil do return false, false
 	#partial switch cmd {
 	case .Copy:
@@ -354,12 +386,7 @@ edit_field_apply :: proc(f: ^Text_Field, cmd: Edit_Cmd, allow_newlines: bool, h:
 		if f == &g_app.composer_field do clip = composer_inline_paste(clip) // plain text never makes an image (inline_images.odin)
 		return true, field_append_text(f, clip, allow_newlines)
 	case .Select_All:
-		if f.len > 0 {
-			f.cursor_active = true
-			f.sel_anchor = 0
-			f.cursor = f.len
-			f.select_all = true
-		}
+		field_select_all(f)
 		return true, false
 	case .Undo:
 		ok := field_history_undo(h, now)
@@ -378,7 +405,6 @@ edit_surface_field :: proc(app: ^App_State, surface: Edit_Surface) -> (f: ^Text_
 	case .Cmd_Palette:   return &app.cmd_field, 0, false
 	case .Project_Filter: return &g_pp.field, 0, false
 	case .Schedule:      return sched_ed_focus_field()
-	case .Ask_Other:     return &app.ask_q.other_field, 0, false
 	case .Approval_Edit: return &app.events_view.edit_field, 0, true
 	case .Browser_URL:
 		if bt := app_browser_for_agent(app, app.active_agent); bt != nil do return &bt.url_field, 0, false
@@ -387,7 +413,13 @@ edit_surface_field :: proc(app: ^App_State, surface: Edit_Surface) -> (f: ^Text_
 	case .Note:
 		if ed := app_note_for_agent(app, app.active_agent); ed != nil {
 			if ed.editing_title do return &ed.title_field, -2, false
-			if ed.active_block_idx >= 0 do return &ed.active_field, i64(ed.active_block_idx), true
+			if ed.active_block_idx >= 0 && ed.active_block_idx < len(ed.doc.blocks) {
+				id := ed.doc.blocks[ed.active_block_idx].id
+				h := u64(0xcbf29ce484222325)
+				for i in 0 ..< len(id) do h = (h ~ u64(id[i])) * 0x100000001b3
+				if ed.editing_detail do h = (h ~ 1) * 0x100000001b3
+				return &ed.active_field, i64(h & 0x7fff_ffff_ffff_ffff), true
+			}
 		}
 	}
 	return nil, 0, false
@@ -405,12 +437,15 @@ edit_register_text_hit :: proc(f: ^Text_Field, r: Rect) {
 composer_index_at_point :: proc(f: ^Text_Field, r: Rect, x, y: f32) -> int {
 	txt := field_str(f)
 	if len(txt) == 0 do return 0
-	lines := make([dynamic]Composer_Wrapped_Line, 0, 16, context.temp_allocator)
-	composer_wrap_lines_for_field(f, txt, composer_wrap_w(r.w), COMPOSER_FONT_PT, &lines)
-	li := clamp(int((y - r.y + f.scroll_y) / COMPOSER_LINE_H), 0, len(lines) - 1)
+	scratch: [dynamic]Composer_Wrapped_Line
+	scratch.allocator = context.temp_allocator
+	lines := composer_wrap_slice_for_field(f, txt, composer_wrap_w(r.w), COMPOSER_FONT_PT, &scratch)
+	rows := composer_rows(f, txt, lines, composer_wrap_w(r.w)) // composer_blocks.odin
+	li := composer_rows_at(&rows, y - r.y + f.scroll_y)
 	ln := lines[li]
 	if y < r.y - f.scroll_y do return 0
 	lx := x - r.x
+	if composer_rows_block(&rows, li) != nil do return lx < composer_wrap_w(r.w) * 0.5 ? ln.start : ln.end // beside the quote
 	if lx <= 0 do return ln.start
 	prev_w: f32 = 0
 	i := ln.start
@@ -435,22 +470,24 @@ text_unit_range :: proc(s: string, i: int, clicks: int) -> (lo, hi: int) {
 	p := clamp(i, 0, len(s))
 	if clicks >= 3 {
 		lo, hi = p, p
-		for lo > 0 && s[lo - 1] != '\n' do lo -= 1
-		for hi < len(s) && s[hi] != '\n' do hi += 1
+		for lo > 0 && s[lo - 1] != '\n' && !quote_tok_at(s, lo - 4) do lo -= 1
+		for hi < len(s) && s[hi] != '\n' && !quote_tok_at(s, hi) do hi += 1
 		return
 	}
-	if p == len(s) && p > 0 do p -= 1
 	if len(s) == 0 do return 0, 0
+	if quote_tok_at(s, p) || p == len(s) || s[p] == '\n' { // past the end of the line's words
+		if p == 0 || s[p - 1] == '\n' || quote_tok_at(s, p - 4) do return p, p
+		p -= 1
+	}
 	word := is_word_byte(s[p])
 	lo, hi = p, p
-	for lo > 0 && is_word_byte(s[lo - 1]) == word && s[lo - 1] != '\n' do lo -= 1
-	for hi < len(s) && is_word_byte(s[hi]) == word && s[hi] != '\n' do hi += 1
+	for lo > 0 && is_word_byte(s[lo - 1]) == word && s[lo - 1] != '\n' && !quote_tok_at(s, lo - 4) do lo -= 1
+	for hi < len(s) && is_word_byte(s[hi]) == word && s[hi] != '\n' && !quote_tok_at(s, hi) do hi += 1
 	return
 }
 
 pointer_select :: proc(f: ^Text_Field, anchor, head: int) {
 	field_sync_cursor(f)
-	f.select_all = false
 	f.sel_anchor = clamp(anchor, 0, f.len)
 	f.cursor = clamp(head, 0, f.len)
 	if f.sel_anchor == f.cursor do f.sel_anchor = -1
@@ -460,8 +497,11 @@ pointer_select :: proc(f: ^Text_Field, anchor, head: int) {
 @(private = "file")
 composer_pointer_event :: proc(app: ^App_State, ev: Event, surface: Edit_Surface) {
 	f := g_edit.hit_field
-	if f == nil || f != &app.composer_field || (surface != .Composer && surface != .Ask_Other) || f.marked_len > 0 {
+	if f == nil || f != &app.composer_field || surface != .Composer || f.marked_len > 0 {
 		g_edit.drag_field = nil
+		return
+	}
+	if ev.kind == .Mouse_Move && (g_edit.drag_field != f || !app.mouse_down) {
 		return
 	}
 	mt_prev := field_cursor(f)
@@ -472,9 +512,16 @@ composer_pointer_event :: proc(app: ^App_State, ev: Event, surface: Edit_Surface
 			g_edit.drag_field = nil
 			return
 		}
+		if composer_quotes_button_hovered(ev.x, ev.y) { // a quote's ✕ or chevron: the caret stays where it is
+			g_edit.drag_field = nil
+			return
+		}
 		idx := composer_index_at_point(f, g_edit.hit_r, ev.x, ev.y)
 		clicks := int(ev.key)
-		if clicks >= 2 {
+		if at := clicks >= 2 ? composer_block_at_point(f, g_edit.hit_r, ev.y) : -1; at >= 0 {
+			pointer_select(f, at, at + 4)
+			g_edit.drag_field = nil
+		} else if clicks >= 2 {
 			lo, hi := text_unit_range(field_str(f), idx, clicks)
 			pointer_select(f, lo, hi)
 			g_edit.drag_field = nil
@@ -514,8 +561,21 @@ edit_observe_event :: proc(app: ^App_State, ev: Event, env: Edit_Env) {
 		}
 	}
 	surface := edit_route_surface(edit_facts(app, env))
+	is_passive := ev.kind == .Mouse_Move || ev.kind == .Scroll
 	if f, key, _ := edit_surface_field(app, surface); f != nil {
-		field_history_sync(field_history_for(f, key), app.elapsed_sec)
+		if !(is_passive && g_edit.passive_ok && g_edit.passive_field == f && g_edit.passive_len == f.len && g_edit.passive_t == app.elapsed_sec) {
+			field_history_sync(field_history_for(f, key), app.elapsed_sec)
+		}
+		if is_passive {
+			g_edit.passive_ok = true
+			g_edit.passive_field = f
+			g_edit.passive_len = f.len
+			g_edit.passive_t = app.elapsed_sec
+		} else {
+			g_edit.passive_ok = false
+		}
+	} else {
+		g_edit.passive_ok = false
 	}
 	if ev.kind == .Mouse_Down || ev.kind == .Mouse_Move || ev.kind == .Mouse_Up {
 		composer_pointer_event(app, ev, surface)
@@ -524,7 +584,7 @@ edit_observe_event :: proc(app: ^App_State, ev: Event, env: Edit_Env) {
 
 @(private = "file")
 chat_selection_text :: proc(app: ^App_State) -> string {
-	return inline_runes_to_text(words_extract_selected_text(&app.words_wi, &app.words_sel, context.temp_allocator)) // "[Image N]" (inline_images.odin)
+	return chat_selected_text(app) // words_keep.odin
 }
 
 @(private = "file")
@@ -557,8 +617,8 @@ term_select_all :: proc(ts: ^Term_Session) {
 }
 
 @(private = "file")
-note_forward_key :: proc(app: ^App_State, ed: ^Note_Editor_State, key: Key_Code, vp: Rect) {
-	_, tchg := note_editor_handle_event(ed, Event{kind = .Key_Down, key = key, mods = MOD_CMD}, vp, app.elapsed_sec)
+note_forward_key :: proc(app: ^App_State, ed: ^Note_Editor_State, key: Key_Code, vp: Rect, mods: u32 = MOD_CMD) {
+	_, tchg := note_editor_handle_event(ed, Event{kind = .Key_Down, key = key, mods = mods}, vp, app.elapsed_sec)
 	if tchg do edit_sync_note_title(app, ed)
 }
 
@@ -594,10 +654,11 @@ edit_dispatch :: proc(app: ^App_State, cmd: Edit_Cmd, env: Edit_Env) -> (res: Ed
 		ed := app_note_for_agent(app, app.active_agent)
 		if ed == nil do return
 		#partial switch cmd {
-		case .Copy:       note_forward_key(app, ed, .C, env.note_vp)
-		case .Cut:        note_forward_key(app, ed, .X, env.note_vp)
-		case .Paste, .Paste_Inline: note_forward_key(app, ed, .V, env.note_vp)
-		case .Select_All: note_forward_key(app, ed, .A, env.note_vp)
+		case .Copy:         note_forward_key(app, ed, .C, env.note_vp)
+		case .Cut:          note_forward_key(app, ed, .X, env.note_vp)
+		case .Paste:        note_forward_key(app, ed, .V, env.note_vp)
+		case .Paste_Inline: note_forward_key(app, ed, .V, env.note_vp, MOD_CMD | MOD_SHIFT)
+		case .Select_All:   note_forward_key(app, ed, .A, env.note_vp)
 		case .Undo, .Redo:
 			// Block edits (delete, duplicate, move, indent, table changes) undo as one step each;
 			// text being typed undoes first and falls back to them (notes_blocks.odin).
@@ -666,9 +727,7 @@ edit_dispatch :: proc(app: ^App_State, cmd: Edit_Cmd, env: Edit_Env) -> (res: Ed
 		case .Paste:
 			// Finder files and screenshots on the pasteboard become attachments, large text becomes a chip.
 			save_dir := fmt.tprintf("%s/pasted-images", diri_data_dir(context.temp_allocator))
-			fbuf: [4096]u8
-			fn := diri_os_clipboard_extract_files(strings.clone_to_cstring(save_dir, context.temp_allocator), raw_data(fbuf[:]), i32(len(fbuf)))
-			if fn > 0 && composer_attach_files_from_blob(app, string(fbuf[:fn])) > 0 {
+			if composer_attach_paths(app, clip_files(strings.clone_to_cstring(save_dir, context.temp_allocator))) {
 				app.beh.focused_id = ID_COMPOSER_INPUT
 				res.handled = true
 				return
@@ -679,7 +738,12 @@ edit_dispatch :: proc(app: ^App_State, cmd: Edit_Cmd, env: Edit_Env) -> (res: Ed
 				return
 			}
 		case .Paste_Inline:
-			// ⌘⇧V / Ctrl+Shift+V: bypasses large-paste auto-chipping and inserts raw text inline.
+			// ⌘⇧V / Ctrl+Shift+V: the text goes in as it is, unless the box can't hold it.
+			if f == &app.composer_field && composer_paste_as_file(app, true) {
+				app.beh.focused_id = ID_COMPOSER_INPUT
+				res.handled = true
+				return
+			}
 		case .Undo, .Redo:
 			ok, _ := edit_field_apply(f, cmd, allow_nl, h, now)
 			if ok {
@@ -740,7 +804,11 @@ edit_context_menu_flags :: proc(app: ^App_State, env: Edit_Env) -> (flags: i32, 
 	flags = EDIT_MENU_EDITABLE | EDIT_MENU_SELECT_ALL
 	if f != nil && len(field_selected_text(f)) > 0 do flags |= EDIT_MENU_HAS_SELECTION
 	if surface == .Composer && len(chat_selection_text(app)) > 0 do flags |= EDIT_MENU_HAS_SELECTION
-	if surface == .Note && f == nil do flags = EDIT_MENU_SELECT_ALL
+	if surface == .Note {
+		if ed := app_note_for_agent(app, app.active_agent); ed != nil && ed.blk.sel_active {
+			flags |= EDIT_MENU_HAS_SELECTION
+		}
+	}
 	return flags, true
 }
 

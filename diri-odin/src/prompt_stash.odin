@@ -25,6 +25,7 @@ Stash_Quote :: struct {
 	who:       string,
 	prefix:    string, // the line it leads with when sent (a diff comment's file:line)
 	selection: bool,
+	n:         int, // its "[Quote N]" in the text; 0: the text has none, it goes first
 }
 
 Stash_Context :: struct {
@@ -37,7 +38,7 @@ Stash_Context :: struct {
 	pr_title:    string,
 	pr_branch:   string,
 	pr_url:      string,
-	pr_state:    string,
+	pr_state:    Pr_State,
 }
 
 Prompt_Stash_Entry :: struct {
@@ -91,7 +92,6 @@ stash_entry_free :: proc(e: ^Prompt_Stash_Entry) {
 		delete(c.pr_title, h)
 		delete(c.pr_branch, h)
 		delete(c.pr_url, h)
-		delete(c.pr_state, h)
 	}
 	delete(e.contexts)
 	e^ = {}
@@ -136,7 +136,8 @@ prompt_stash_count :: proc() -> int {
 
 composer_has_stashable_draft :: proc(app: ^App_State) -> bool {
 	if app == nil do return false
-	if len(strings.trim_space(field_str(&app.composer_field))) > 0 do return true
+	// trim_left_space stops at the first non-whitespace rune (O(1) on non-blank drafts vs O(N) trim_right_space).
+	if len(strings.trim_left_space(field_str(&app.composer_field))) > 0 do return true
 	if g_cq.n > 0 || g_paste_chips.n > 0 || g_ctx_chips.n > 0 do return true
 	return false
 }
@@ -158,6 +159,7 @@ stash_parts_write :: proc(sb: ^strings.Builder, e: ^Prompt_Stash_Entry, pastes :
 				strings.write_string(sb, `,"prefix":`)
 				json_write_str(sb, q.prefix)
 			}
+			if q.n > 0 do fmt.sbprintf(sb, `,"n":%d`, q.n)
 			strings.write_string(sb, q.selection ? `,"selection":true}` : `,"selection":false}`)
 		}
 		strings.write_byte(sb, ']')
@@ -209,9 +211,9 @@ stash_parts_write :: proc(sb: ^strings.Builder, e: ^Prompt_Stash_Entry, pastes :
 				strings.write_string(sb, `,"pr_url":`)
 				json_write_str(sb, c.pr_url)
 			}
-			if len(c.pr_state) > 0 {
+			if c.pr_state != .Unknown {
 				strings.write_string(sb, `,"pr_state":`)
-				json_write_str(sb, c.pr_state)
+				json_write_str(sb, pr_state_wire(c.pr_state))
 			}
 			strings.write_byte(sb, '}')
 		}
@@ -249,6 +251,7 @@ stash_parts_read :: proc(o: json.Object, e: ^Prompt_Stash_Entry) {
 				prefix    = strings.clone(json_obj_str(qo, "prefix", ""), h),
 				who       = strings.clone(json_obj_str(qo, "who", ""), h),
 				selection = json_obj_bool(qo, "selection", false),
+				n         = json_obj_int(qo, "n", 0),
 			})
 		}
 	}
@@ -279,7 +282,7 @@ stash_parts_read :: proc(o: json.Object, e: ^Prompt_Stash_Entry) {
 				pr_title    = strings.clone(json_obj_str(co, "pr_title", ""), h),
 				pr_branch   = strings.clone(json_obj_str(co, "pr_branch", ""), h),
 				pr_url      = strings.clone(json_obj_str(co, "pr_url", ""), h),
-				pr_state    = strings.clone(json_obj_str(co, "pr_state", ""), h),
+				pr_state    = pr_state_parse(json_obj_str(co, "pr_state", "")),
 			})
 		}
 	}
@@ -341,6 +344,7 @@ stash_parts_capture :: proc(e: ^Prompt_Stash_Entry, txt: string, quotes := true,
 			who       = strings.clone(q.who, h),
 			prefix    = strings.clone(q.prefix, h),
 			selection = q.selection,
+			n         = composer_inline_num(q.key),
 		})
 	}
 	if pastes do for i in 0 ..< g_paste_chips.n {
@@ -359,7 +363,7 @@ stash_parts_capture :: proc(e: ^Prompt_Stash_Entry, txt: string, quotes := true,
 			pr_title    = strings.clone(c.pr_title, h),
 			pr_branch   = strings.clone(c.pr_branch, h),
 			pr_url      = strings.clone(c.pr_url, h),
-			pr_state    = strings.clone(c.pr_state, h),
+			pr_state    = c.pr_state,
 		})
 	}
 }
@@ -368,7 +372,8 @@ stash_parts_capture :: proc(e: ^Prompt_Stash_Entry, txt: string, quotes := true,
 stash_capture_composer :: proc(app: ^App_State) -> (entry: Prompt_Stash_Entry, ok: bool) {
 	if !composer_has_stashable_draft(app) do return {}, false
 	h := runtime.heap_allocator()
-	txt := field_str(&app.composer_field)
+	composer_inline_sync(app)
+	txt := composer_inline_mark_quotes(field_str(&app.composer_field))
 	g_stash.seq += 1
 	now := diri_now_unix()
 	entry = Prompt_Stash_Entry{
@@ -408,8 +413,10 @@ prompt_stash_save :: proc(app: ^App_State) -> bool {
 	return true
 }
 
-// Puts `e`'s quotes, pasted text and context chips into the composer.
-stash_parts_apply :: proc(e: ^Prompt_Stash_Entry) {
+// Puts `e`'s quotes, pasted text and context chips into the composer, which has its text already.
+// `from`: byte offset where `e`'s text begins (non-zero when joining an existing draft).
+stash_parts_apply :: proc(app: ^App_State, e: ^Prompt_Stash_Entry, from := 0) {
+	if app == nil do return
 	for &c in e.contexts {
 		composer_context_add(Context_Chip{
 			kind        = c.kind,
@@ -424,8 +431,22 @@ stash_parts_apply :: proc(e: ^Prompt_Stash_Entry) {
 			pr_state    = c.pr_state,
 		})
 	}
-	for &q in e.quotes {
-		_ = composer_quote_add(q.text, q.who, q.selection, q.prefix)
+	if len(e.quotes) > 0 {
+		full := field_str(&app.composer_field)
+		off := clamp(from, 0, len(full))
+		head, tail := full[:off], full[off:]
+		#reverse for &q in e.quotes { // those with no place end up first in `tail`, in order
+			mark := inline_ref_text(.Quote, q.n)
+			at := q.n > 0 ? strings.index(tail, mark) : -1
+			key := composer_quote_new(q.text, q.who, q.selection, q.prefix)
+			if key == 0 do continue
+			b := inline_tok_bytes(key)
+			if at >= 0 do tail = strings.concatenate({tail[:at], string(b[:]), tail[at + len(mark):]}, context.temp_allocator)
+			else do tail = strings.concatenate({string(b[:]), tail}, context.temp_allocator)
+		}
+		txt := off > 0 ? strings.concatenate({head, tail}, context.temp_allocator) : tail
+		composer_inline_set_text(app, txt)
+		composer_inline_sync(app)
 	}
 	for p in e.pastes {
 		_ = composer_paste_chip_add(p)
@@ -453,10 +474,10 @@ prompt_stash_restore :: proc(app: ^App_State, idx: int) -> bool {
 	composer_context_clear()
 	mention_popup_close(&app.mention_popup)
 
-	stash_parts_apply(&target)
 	if len(target.text) > 0 {
 		_ = field_append_text(&app.composer_field, target.text, true)
 	}
+	stash_parts_apply(app, &target)
 	stash_entry_free(&target)
 
 	g_stash.open = false
@@ -491,7 +512,7 @@ prompt_stash_close :: proc() {
 // ── Preview labels (plain sentence-case, anti-slop) ──────────────────────────
 
 prompt_stash_entry_preview :: proc(e: ^Prompt_Stash_Entry, allocator := context.temp_allocator) -> string {
-	s := strings.trim_space(e.text)
+	s := strings.trim_space(inline_drop_quote_marks(e.text, e.quotes[:]))
 	if len(s) > 0 {
 		if nl := strings.index_byte(s, '\n'); nl >= 0 do s = strings.trim_space(s[:nl])
 		if len(s) > 0 do return strings.clone(s, allocator)
@@ -602,11 +623,18 @@ prompt_stash_draw_popover :: proc(dl: ^Draw_List, app: ^App_State, comp_r: Rect,
 	sr := rect_scale_center(Rect{anchor_x, anchor_y, pop_w, pop_h}, 0.96 + 0.04 * alpha)
 	g_stash.popover_r = sr
 
-	sh_a := (th.dark ? f32(0.46) : f32(0.12)) * alpha
-	draw_shadow(dl, sr, 12.0, 22.0, 8.0, Color{0, 0, 0, sh_a})
-	bg := surface_color(th, 4); bg[3] *= alpha
-	bdr := th.border_strong; bdr[3] *= alpha
-	draw_rect(dl, sr, bg, 12.0, bdr, 1.0)
+	ps_glass := glass_enabled() && !glass_workspace_covered()
+	ps_tok: Glass_Token
+	if ps_glass {
+		ps_tok = glass_surface_begin(dl, GLASS_ID_STASH, sr, 12.0, alpha = alpha)
+	} else {
+		sh_a := (th.dark ? f32(0.46) : f32(0.12)) * alpha
+		draw_shadow(dl, sr, 12.0, 22.0, 8.0, Color{0, 0, 0, sh_a})
+		bg := surface_color(th, 4); bg[3] *= alpha
+		bdr := th.border_strong; bdr[3] *= alpha
+		draw_rect(dl, sr, bg, 12.0, bdr, 1.0)
+	}
+	defer if ps_glass do glass_surface_end(dl, ps_tok)
 	old := clip_push(dl, sr)
 	defer dl.clip = old
 
@@ -680,33 +708,32 @@ prompt_stash_draw_popover :: proc(dl: ^Draw_List, app: ^App_State, comp_r: Rect,
 	return anim
 }
 
-// Handles clicks on the stash footer button or open stash popover.
-prompt_stash_mouse_down :: proc(app: ^App_State, x, y: f32) -> bool {
-	if g_stash.open {
-		if rect_contains(g_stash.popover_r, x, y) {
-			if g_stash.stash_now_r.w > 0 && rect_contains(g_stash.stash_now_r, x, y) {
-				_ = prompt_stash_save(app)
-				return true
-			}
-			for i in 0 ..< g_stash.row_count {
-				if rect_contains(g_stash.del_rects[i], x, y) {
-					_ = prompt_stash_delete(g_stash.row_entry_idx[i])
-					return true
-				}
-				if rect_contains(g_stash.row_rects[i], x, y) {
-					_ = prompt_stash_restore(app, g_stash.row_entry_idx[i])
-					return true
-				}
-			}
-			return true
-		}
-		if g_stash.btn_r.w > 0 && rect_contains(g_stash.btn_r, x, y) {
-			prompt_stash_close()
-			return true
-		}
+// A press while the popover is open (layers.odin). Outside it closes; false lets the press go on.
+prompt_stash_popover_press :: proc(app: ^App_State, x, y: f32) -> bool {
+	if !rect_contains(g_stash.popover_r, x, y) {
+		on_btn := g_stash.btn_r.w > 0 && rect_contains(g_stash.btn_r, x, y)
 		prompt_stash_close()
-		return false
+		return on_btn
 	}
+	if g_stash.stash_now_r.w > 0 && rect_contains(g_stash.stash_now_r, x, y) {
+		_ = prompt_stash_save(app)
+		return true
+	}
+	for i in 0 ..< g_stash.row_count {
+		if rect_contains(g_stash.del_rects[i], x, y) {
+			_ = prompt_stash_delete(g_stash.row_entry_idx[i])
+			return true
+		}
+		if rect_contains(g_stash.row_rects[i], x, y) {
+			_ = prompt_stash_restore(app, g_stash.row_entry_idx[i])
+			return true
+		}
+	}
+	return true
+}
+
+// The footer button.
+prompt_stash_mouse_down :: proc(app: ^App_State, x, y: f32) -> bool {
 	if g_stash.btn_r.w > 0 && rect_contains(g_stash.btn_r, x, y) {
 		cnt := prompt_stash_count()
 		if cnt == 0 {
@@ -721,29 +748,31 @@ prompt_stash_mouse_down :: proc(app: ^App_State, x, y: f32) -> bool {
 	return false
 }
 
-// Handles keyboard navigation when the stash popover is open, plus ⌘⇧S / Ctrl+Shift+S shortcut.
-prompt_stash_handle_key :: proc(app: ^App_State, ev: Event, composer_active: bool) -> bool {
-	if ev.kind != .Key_Down do return false
-	if g_stash.open {
-		#partial switch ev.key {
-		case .Escape:
-			prompt_stash_close()
-			return true
-		case .Up:
-			if g_stash.row_count > 0 do g_stash.selected = (g_stash.selected + g_stash.row_count - 1) % g_stash.row_count
-			return true
-		case .Down:
-			if g_stash.row_count > 0 do g_stash.selected = (g_stash.selected + 1) % g_stash.row_count
-			return true
-		case .Enter, .Tab:
-			if g_stash.selected >= 0 && g_stash.selected < g_stash.row_count {
-				return prompt_stash_restore(app, g_stash.row_entry_idx[g_stash.selected])
-			}
-			prompt_stash_close()
-			return true
+// Keys while the popover is open (layers.odin).
+prompt_stash_popover_key :: proc(app: ^App_State, ev: Event) -> bool {
+	#partial switch ev.key {
+	case .Escape:
+		prompt_stash_close()
+		return true
+	case .Up:
+		if g_stash.row_count > 0 do g_stash.selected = (g_stash.selected + g_stash.row_count - 1) % g_stash.row_count
+		return true
+	case .Down:
+		if g_stash.row_count > 0 do g_stash.selected = (g_stash.selected + 1) % g_stash.row_count
+		return true
+	case .Enter, .Tab:
+		if g_stash.selected >= 0 && g_stash.selected < g_stash.row_count {
+			return prompt_stash_restore(app, g_stash.row_entry_idx[g_stash.selected])
 		}
-		return false
+		prompt_stash_close()
+		return true
 	}
+	return false
+}
+
+// ⌘⇧S / Ctrl+Shift+S.
+prompt_stash_handle_key :: proc(app: ^App_State, ev: Event, composer_active: bool) -> bool {
+	if ev.kind != .Key_Down || g_stash.open do return false
 	if composer_active && ev.key == .S && (ev.mods & MOD_CMD) != 0 && (ev.mods & MOD_SHIFT) != 0 && (ev.mods & (MOD_CTRL | MOD_ALT)) == 0 {
 		if composer_has_stashable_draft(app) {
 			return prompt_stash_save(app)

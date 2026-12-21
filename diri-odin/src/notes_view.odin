@@ -1,5 +1,6 @@
 package diri
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:strings"
@@ -158,6 +159,7 @@ Note_Editor_State :: struct {
 	loaded:               bool,
 	doc:                  Note_Doc,
 	scroll:               Scroll_Area,
+	anchor:               Scroll_Anchor, // notes_anchor.odin; id: the block's, hashed
 	editing_title:        bool,
 	title_field:          Text_Field,
 	active_block_idx:     int, // -1 when editing title or none
@@ -170,8 +172,8 @@ Note_Editor_State :: struct {
 	drag_start_y:         f32,
 	slash:                Note_Slash_Menu_State,
 	dirty:                bool,
-	last_edit_sec:        f32,
-	last_disk_check_sec:  f32,
+	last_edit_sec:        f64,
+	last_disk_check_sec:  f64,
 	saved_flash_sec:      f32,
 	agent_sync_flash_sec: f32,
 
@@ -214,7 +216,6 @@ note_set_field_text :: proc(f: ^Text_Field, text: string, cursor_at_end: bool = 
 	}
 	f.sel_anchor = -1
 	f.cursor_active = true
-	f.select_all = false
 }
 
 note_commit_active_field :: proc(ed: ^Note_Editor_State) {
@@ -265,6 +266,7 @@ note_focus_block :: proc(ed: ^Note_Editor_State, idx: int, edit_detail: bool = f
 	ed.active_block_idx = idx
 	ed.editing_detail = edit_detail && (b.kind == .Toggle)
 	src := ed.editing_detail ? b.detail : b.text
+	ed.active_field.grow = true // a block cut to the field would be saved cut
 	note_set_field_text(&ed.active_field, src, cursor_pos < 0)
 	if cursor_pos >= 0 {
 		ed.active_field.cursor = clamp(cursor_pos, 0, ed.active_field.len)
@@ -273,7 +275,7 @@ note_focus_block :: proc(ed: ^Note_Editor_State, idx: int, edit_detail: bool = f
 	}
 }
 
-note_mark_dirty :: proc(ed: ^Note_Editor_State, elapsed_sec: f32) {
+note_mark_dirty :: proc(ed: ^Note_Editor_State, elapsed_sec: f64) {
 	if ed == nil do return
 	ed.dirty = true
 	ed.last_edit_sec = elapsed_sec
@@ -308,10 +310,11 @@ note_save_now :: proc(ed: ^Note_Editor_State) -> bool {
 note_editor_open :: proc(ed: ^Note_Editor_State, note_id: string, title_fallback := "Untitled note", project_path := "") {
 	if ed == nil do return
 	if ed.loaded {
-		if ed.dirty do _ = note_save_now(ed)
+		if ed.dirty && !note_save_now(ed) do note_doc_keep(&ed.doc, &ed.base, ed.disk_stamp)
 		note_doc_destroy(&ed.doc)
 	}
 	note_editor_free_ui(ed)
+	if ed.active_field.grow do delete(ed.active_field.ext, runtime.heap_allocator())
 	ed^ = Note_Editor_State{
 		active_block_idx  = -1,
 		hovered_block_idx = -1,
@@ -360,10 +363,11 @@ note_editor_free_ui :: proc(ed: ^Note_Editor_State) {
 note_editor_destroy :: proc(ed: ^Note_Editor_State) {
 	if ed == nil do return
 	if ed.loaded {
-		if ed.dirty do _ = note_save_now(ed)
+		if ed.dirty && !note_save_now(ed) do note_doc_keep(&ed.doc, &ed.base, ed.disk_stamp)
 		note_doc_destroy(&ed.doc)
 	}
 	note_editor_free_ui(ed)
+	if ed.active_field.grow do delete(ed.active_field.ext, runtime.heap_allocator())
 	ed^ = Note_Editor_State{
 		active_block_idx  = -1,
 		hovered_block_idx = -1,
@@ -373,7 +377,7 @@ note_editor_destroy :: proc(ed: ^Note_Editor_State) {
 	}
 }
 
-note_editor_sync_disk :: proc(ed: ^Note_Editor_State, elapsed_sec: f32) {
+note_editor_sync_disk :: proc(ed: ^Note_Editor_State, elapsed_sec: f64) {
 	if ed == nil || !ed.loaded do return
 	// Blocks stay put under a drag.
 	if ed.drag_active || ed.blk.press != .None || ed.blk.tbl_op.kind != .None do return
@@ -440,7 +444,7 @@ note_slash_open :: proc(ed: ^Note_Editor_State, block_idx, slash_byte_pos: int, 
 }
 
 @(private = "file")
-note_slash_apply_selected :: proc(ed: ^Note_Editor_State, elapsed_sec: f32) -> bool {
+note_slash_apply_selected :: proc(ed: ^Note_Editor_State, elapsed_sec: f64) -> bool {
 	if ed == nil || !ed.slash.open || ed.slash.filtered_count <= 0 do return false
 	sel := clamp(ed.slash.selected, 0, ed.slash.filtered_count - 1)
 	item := NOTE_SLASH_ITEMS[ed.slash.filtered[sel]]
@@ -657,7 +661,6 @@ note_block_typography :: proc(kind: Note_Block_Kind, sm: Size_Metrics) -> (size_
 	return ts.body_pt, ts.body_lh, .Regular
 }
 
-@(private = "file")
 note_block_is_multiline_enter :: proc(b: ^Note_Block, editing_detail: bool) -> bool {
 	if b == nil do return false
 	if editing_detail && b.kind == .Toggle do return true
@@ -678,7 +681,7 @@ note_editor_handle_event :: proc(
 	ed: ^Note_Editor_State,
 	ev: Event,
 	vp: Rect,
-	elapsed_sec: f32,
+	elapsed_sec: f64,
 ) -> (consumed: bool, title_changed: bool) {
 	if ed == nil || !ed.loaded do return false, false
 
@@ -696,7 +699,7 @@ note_editor_handle_event :: proc(
 		}
 		if rect_contains(vp, ev.x, ev.y) {
 			if note_table_scroll(ed, ev) do return true, false
-			scroll_area_wheel(&ed.scroll, ev.dy, body_vp.h)
+			scroll_area_wheel(&ed.scroll, ev.dy, body_vp.h, ev.phase)
 			return true, false
 		}
 		return false, false
@@ -869,10 +872,8 @@ note_editor_handle_event :: proc(
 			if ed.geom[i].copy_code.w > 0 && rect_contains(ed.geom[i].copy_code, ev.x, ev.y) {
 				if ed.active_block_idx == i do note_commit_active_field(ed)
 				txt := ed.doc.blocks[i].text
-				when ODIN_OS == .Darwin {
-					if len(txt) > 0 {
-						diri_os_clipboard_set(raw_data(txt), i32(len(txt)))
-					}
+				if len(txt) > 0 {
+					diri_os_clipboard_set(raw_data(txt), i32(len(txt)))
 				}
 				ed.copied_code_idx = i
 				ed.copied_code_flash = 1.6
@@ -975,10 +976,10 @@ note_editor_handle_event :: proc(
 				note_commit_active_field(ed)
 				note_mark_dirty(ed, elapsed_sec)
 				c := field_cursor(&ed.active_field)
-				if c <= ed.slash.slash_byte_pos || ed.slash.slash_byte_pos >= ed.active_field.len || ed.active_field.buf[ed.slash.slash_byte_pos] != '/' {
+				if c <= ed.slash.slash_byte_pos || ed.slash.slash_byte_pos >= ed.active_field.len || field_bytes(&ed.active_field)[ed.slash.slash_byte_pos] != '/' {
 					ed.slash.open = false
 				} else {
-					q := string(ed.active_field.buf[ed.slash.slash_byte_pos + 1:c])
+					q := string(field_bytes(&ed.active_field)[ed.slash.slash_byte_pos + 1:c])
 					qn := min(len(q), len(ed.slash.query))
 					copy(ed.slash.query[:qn], q[:qn])
 					ed.slash.query_len = qn
@@ -1008,7 +1009,7 @@ note_editor_handle_event :: proc(
 				note_mark_dirty(ed, elapsed_sec)
 				c := field_cursor(&ed.active_field)
 				if c > ed.slash.slash_byte_pos {
-					q := string(ed.active_field.buf[ed.slash.slash_byte_pos + 1:c])
+					q := string(field_bytes(&ed.active_field)[ed.slash.slash_byte_pos + 1:c])
 					// Allow `/callout ` shortcut to pass through seamlessly
 					if txt == " " {
 						if k, rest, chk, lang, matched := note_try_markdown_shortcut(field_str(&ed.active_field)); matched {
@@ -1098,50 +1099,55 @@ note_editor_handle_event :: proc(
 			}
 		}
 
-		// Native macOS Clipboard Copy / Cut / Paste on active Text_Field
-		when ODIN_OS == .Darwin {
-			if has_cmd && !has_alt {
-				target_f: ^Text_Field = nil
-				if ed.editing_title {
-					target_f = &ed.title_field
-				} else if ed.active_block_idx >= 0 {
-					target_f = &ed.active_field
-				}
-				if target_f != nil {
-					if ev.key == .C {
-						sel_txt := field_selected_text(target_f)
-						payload := len(sel_txt) > 0 ? sel_txt : field_str(target_f)
-						if len(payload) > 0 {
-							diri_os_clipboard_set(raw_data(payload), i32(len(payload)))
-						}
-						return true, false
+		// Clipboard Copy / Cut / Paste (macOS, Linux, Windows)
+		if has_cmd && !has_alt {
+			target_f: ^Text_Field = nil
+			if ed.editing_title {
+				target_f = &ed.title_field
+			} else if ed.active_block_idx >= 0 && ed.active_block_idx < len(ed.doc.blocks) {
+				target_f = &ed.active_field
+			}
+			if target_f != nil {
+				if ev.key == .C && !has_shift {
+					sel_txt := field_selected_text(target_f)
+					payload := len(sel_txt) > 0 ? sel_txt : field_str(target_f)
+					if len(payload) > 0 {
+						diri_os_clipboard_set(raw_data(payload), i32(len(payload)))
 					}
-					if ev.key == .X {
-						sel_txt := field_selected_text(target_f)
-						if len(sel_txt) > 0 {
-							diri_os_clipboard_set(raw_data(sel_txt), i32(len(sel_txt)))
-							_ = field_delete_selection(target_f)
+					return true, false
+				}
+				if ev.key == .X && !has_shift {
+					sel_txt := field_selected_text(target_f)
+					if len(sel_txt) > 0 {
+						diri_os_clipboard_set(raw_data(sel_txt), i32(len(sel_txt)))
+						_ = field_delete_selection(target_f)
+						note_commit_active_field(ed)
+						note_mark_dirty(ed, elapsed_sec)
+						return true, ed.editing_title
+					}
+					return true, false
+				}
+				if ev.key == .V {
+					clip := note_clipboard_text(context.temp_allocator)
+					if len(clip) > 0 {
+						allow_nl := !ed.editing_title && ed.active_block_idx >= 0 && ed.active_block_idx < len(ed.doc.blocks) &&
+							note_block_is_multiline_enter(&ed.doc.blocks[ed.active_block_idx], ed.editing_detail)
+						if !ed.editing_title && !allow_nl && !has_shift && strings.contains_any(clip, "\r\n") {
+							_ = note_paste_multiline_into_block(ed, clip, elapsed_sec)
+							return true, false
+						}
+						if field_append_text(target_f, clip, allow_newlines = allow_nl) {
 							note_commit_active_field(ed)
 							note_mark_dirty(ed, elapsed_sec)
 							return true, ed.editing_title
 						}
-						return true, false
 					}
-					if ev.key == .V {
-						pbuf: [4096]u8
-						pn := int(diri_os_clipboard_get(raw_data(pbuf[:]), i32(len(pbuf))))
-						if pn > 0 {
-							allow_nl := !ed.editing_title && ed.active_block_idx >= 0 && ed.active_block_idx < len(ed.doc.blocks) &&
-								note_block_is_multiline_enter(&ed.doc.blocks[ed.active_block_idx], ed.editing_detail)
-							if field_append_text(target_f, string(pbuf[:pn]), allow_newlines = allow_nl) {
-								note_commit_active_field(ed)
-								note_mark_dirty(ed, elapsed_sec)
-								return true, ed.editing_title
-							}
-						}
-						return true, false
-					}
+					return true, false
 				}
+			} else if ev.key == .V {
+				clip := note_clipboard_text(context.temp_allocator)
+				if len(clip) > 0 do _ = note_paste_unfocused(ed, clip, has_shift, elapsed_sec)
+				return true, false
 			}
 		}
 	}
@@ -1390,7 +1396,7 @@ note_editor_handle_event :: proc(
 			if typed == "/" && cur_b.kind != .Code_Block && cur_b.kind != .Table && cur_b.kind != .Math_Equation {
 				c := field_cursor(&ed.active_field)
 				slash_pos := c - 1
-				at_word_start := (slash_pos == 0) || (slash_pos > 0 && (ed.active_field.buf[slash_pos - 1] == ' ' || ed.active_field.buf[slash_pos - 1] == '\n'))
+				at_word_start := (slash_pos == 0) || (slash_pos > 0 && (field_bytes(&ed.active_field)[slash_pos - 1] == ' ' || field_bytes(&ed.active_field)[slash_pos - 1] == '\n'))
 				if at_word_start {
 					br := (ed.active_block_idx < ed.block_rect_count) ? ed.geom[ed.active_block_idx].block : Rect{vp.x + 80, vp.y + 120, 300, 28}
 					note_slash_open(ed, ed.active_block_idx, slash_pos, br.x + 12.0, br.y + br.h + 4.0)
@@ -1443,8 +1449,12 @@ draw_note_editable_field :: proc(
 ) -> f32 {
 	txt := field_str(f)
 	marked := field_marked(f)
-	lines: [64]Wrapped_Line
-	n := note_wrap_lines_with_trailing(txt, max_w, size_pt, style, lines[:])
+	lines := make([]Wrapped_Line, 64, context.temp_allocator)
+	n := note_wrap_lines_with_trailing(txt, max_w, size_pt, style, lines)
+	for n == len(lines) { // every line of a long block, not the first ones
+		lines = make([]Wrapped_Line, len(lines) * 4, context.temp_allocator)
+		n = note_wrap_lines_with_trailing(txt, max_w, size_pt, style, lines)
+	}
 	total_h := f32(max(1, n)) * line_h
 
 	if dl == nil do return total_h
@@ -1473,6 +1483,7 @@ draw_note_editable_field :: proc(
 	for i in 0 ..< n {
 		ln := lines[i]
 		ly := y + f32(i) * line_h
+		if i != caret_line && (ly + line_h < dl.clip.y || ly > dl.clip.y + dl.clip.h) do continue
 		line_s := txt[ln.start:ln.end]
 
 		// Selection highlight behind glyphs
@@ -1600,7 +1611,6 @@ note_block_gap_before :: proc(
 }
 
 // Measures or draws a single block at `(col_x, y)` with width `col_w`, returning rendered height.
-@(private = "file")
 draw_or_measure_note_block :: proc(
 	dl: ^Draw_List,
 	ed: ^Note_Editor_State,
@@ -2001,7 +2011,14 @@ draw_note_slash_menu :: proc(
 	pr := Rect{px, py, pop_w, pop_h}
 	ed.slash_popup_r = pr
 
-	draw_surface(dl, pr, 4, 12.0, th, 2)
+	ns_glass := glass_enabled() && !glass_workspace_covered()
+	ns_tok: Glass_Token
+	if ns_glass {
+		ns_tok = glass_surface_begin(dl, GLASS_ID_POPOVER, pr, 12.0)
+	} else {
+		draw_surface(dl, pr, 4, 12.0, th, 2)
+	}
+	defer if ns_glass do glass_surface_end(dl, ns_tok)
 	old := clip_push(dl, pr)
 	defer dl.clip = old
 
@@ -2156,7 +2173,15 @@ draw_note_editor :: proc(
 
 	body_clip_old := clip_push(dl, body_vp)
 
-	start_y := body_vp.y + 44.0 - ed.scroll.offset
+	compact_bit: u64 = ed.last_compact ? 1 : 0
+	width_bits := u64(transmute(u32)col_w) | (u64(transmute(u32)ts.body_pt) << 32) ~ (compact_bit << 63)
+	anim |= scroll_area_step(&ed.scroll, body_vp.h, dt)
+	if !ed.editing_title {
+		untitled := note_title_is_default(ed.doc.title)
+		_, t_h := measure_text_wrapped(untitled ? NOTE_UNTITLED : ed.doc.title, max(80.0, col_w), ts.display_pt, ts.display_lh, .Bold)
+		note_anchor_frame(ed, 44.0 + max(ts.display_lh, t_h), col_x, col_w, width_bits, body_vp, th, sm, focused)
+	}
+	start_y := body_vp.y + 44.0 - scroll_shown(&ed.scroll)
 	y := start_y
 
 	// ── 2. Display Page Title (28/34 Bold, compact 24/30 Bold) ──────────────
@@ -2183,8 +2208,6 @@ draw_note_editor :: proc(
 	num_counters: [5]int
 	max_draw_blocks := len(ed.doc.blocks)
 	ed.block_rect_count = max_draw_blocks
-	compact_bit: u64 = ed.last_compact ? 1 : 0
-	width_bits := u64(transmute(u32)col_w) | (u64(transmute(u32)ts.body_pt) << 32) ~ (compact_bit << 63)
 	// Blocks outside this band are laid out from their cached height and never drawn, so a long
 	// note costs the same per frame as a short one (the active block is always measured live).
 	vis_top := body_vp.y - 40.0
@@ -2192,6 +2215,7 @@ draw_note_editor :: proc(
 
 	prev_kind: Note_Block_Kind
 	prev_indent := 0
+	anchored := false
 	for i in 0 ..< max_draw_blocks {
 		b := &ed.doc.blocks[i]
 		y += note_block_gap_before(prev_kind, i > 0, b.kind, ts, prev_indent, b.indent)
@@ -2226,6 +2250,7 @@ draw_note_editor :: proc(
 		}
 		br := Rect{col_x, y, col_w, b.kind == .Divider ? 1.0 : max(ts.body_lh, blk_h)}
 		ed.geom[i].block = br
+		note_anchor_note(ed, i, br.y, br.h, body_vp, &anchored)
 
 		// Hover row band includes left-margin handle gutter so moving mouse onto grip never flickers.
 		band_pad: f32 = b.kind == .Divider ? 8.0 : 2.0
@@ -2308,6 +2333,10 @@ draw_note_editor :: proc(
 
 	// Update scroll content height
 	ed.scroll.content_h = max(0.0, (y - start_y) + 48.0)
+	if to := scroll_anchor_clamp(&ed.anchor, ed.scroll.offset, ed.scroll.content_h - body_vp.h); to != ed.scroll.offset {
+		ed.scroll.offset = to
+		anim = true
+	}
 
 	dl.clip = body_clip_old
 
@@ -2336,7 +2365,7 @@ note_block_at_y :: proc(ed: ^Note_Editor_State, y: f32) -> int {
 
 // A click (no drag) in open space: beside a block focuses that block; below the last block focuses
 // a trailing empty paragraph, adding one when needed.
-note_click_empty :: proc(ed: ^Note_Editor_State, x, y: f32, elapsed_sec: f32) {
+note_click_empty :: proc(ed: ^Note_Editor_State, x, y: f32, elapsed_sec: f64) {
 	if hit := note_block_at_y(ed, y); hit >= 0 {
 		if ed.doc.blocks[hit].kind != .Divider do note_focus_block(ed, hit, false, -1)
 		return
@@ -2355,7 +2384,7 @@ note_click_empty :: proc(ed: ^Note_Editor_State, x, y: f32, elapsed_sec: f32) {
 }
 
 // Commits the active field after an edit made outside the editor (undo/redo from edit_commands.odin).
-note_editor_after_external_edit :: proc(ed: ^Note_Editor_State, elapsed_sec: f32) {
+note_editor_after_external_edit :: proc(ed: ^Note_Editor_State, elapsed_sec: f64) {
 	note_commit_active_field(ed)
 	note_mark_dirty(ed, elapsed_sec)
 }

@@ -24,7 +24,7 @@ import "core:strings"
 CHAT_ERROR_LINES  :: 3         // shown before "Show more"
 CHAT_ERROR_GAP    :: f32(10.0) // under the card
 CHAT_ERROR_BTN_PT :: f32(12.5)
-CHAT_ERROR_COPIED :: f32(1.4)  // seconds "Copied" stays
+CHAT_ERROR_COPIED :: 1.4  // seconds "Copied" stays
 
 // The turn before it went fine: trying that one again would not bring the files back.
 CHAT_ERROR_NOT_RESTORED :: "Files not restored: no checkpoint for that turn (not a git work tree, or the turn predates checkpoints)."
@@ -81,19 +81,27 @@ CEC_STRINGS := [Locale][Cec_Str]string{
 // The agent's program is missing or its sign-in is gone: what Settings › Agents helps with. Read line
 // by line, because a CLI's stderr also carries its MCP servers' and git's own sign-in trouble.
 chat_error_needs_setup :: proc(text: string, p: Agent_Provider) -> bool {
+	return chat_error_setup(text, p) != .None
+}
+
+Chat_Error_Setup :: enum u8 {None, Sign_In, Missing}
+
+chat_error_setup :: proc(text: string, p: Agent_Provider) -> Chat_Error_Setup {
 	names: []string
 	switch p {
 	case .Claude: names = {"claude"}
 	case .Codex:  names = {"codex"}
 	case .Gemini: names = {"agy", "gemini", "antigravity"}
-	case .Acp:    return false // Agents has nothing to set for these
+	case .Grok:   names = {"grok", "cursor-agent"}
+	case .Acp:    return .None // Agents has nothing to set for these
 	}
 	low := strings.to_lower(text, context.temp_allocator)
 	for line in strings.split_lines_iterator(&low) {
 		if strings.contains(line, "mcp") || strings.contains(line, "fatal:") || strings.contains(line, "github") do continue
-		if cec_auth(line) || cec_missing(line, names) do return true
+		if cec_auth(line) do return .Sign_In
+		if cec_missing(line, names) do return .Missing
 	}
-	return false
+	return .None
 }
 
 @(private = "file")
@@ -158,7 +166,7 @@ g_cec: struct {
 	open:         [8]u64, // errors shown in full
 	open_next:    int,
 	copied:       u64,
-	copied_until: f32, // app.elapsed_sec
+	copied_until: f64, // app.elapsed_sec
 	hits:         [MAX_SPLIT_PANES * 5]Cec_Hit,
 	hit_n:        int,
 }
@@ -420,7 +428,7 @@ chat_error_run :: proc(app: ^App_State, live: ^Store_Thread, act: Chat_Error_Act
 	case .Agents:
 		app.sidebar_peeking = false
 		app.peek_sp.target = 0
-		settings_open_tab(app, 0, dlg_r, from)
+		settings_open_tab(app, .General, dlg_r, from)
 		settings_open_sub(app, .Agents)
 	case .Retry:
 		if p := cec_unsent(app, live.id); p != nil {
@@ -464,6 +472,7 @@ daemon_handle_dismiss_error :: proc(d: ^Daemon, obj: json.Object) {
 	if len(th.last_error) == 0 || th.last_error != json_obj_str(obj, "error", "") do return
 	delete(th.last_error)
 	th.last_error = ""
+	_ = auto_resume_let_go(th)
 	daemon_save_state(d)
 	daemon_broadcast_state(d)
 }

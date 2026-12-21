@@ -2,9 +2,10 @@ package diri
 
 // Two-finger trackpad swipes on sidebar session rows (macOS; other platforms send no scroll phase,
 // so this never starts there). Swipe right marks the row unread, or read if it is unread; swipe left
-// settles it (moves a settled row back to the list, wakes a snoozed one). The row follows the
+// closes it (opens a closed one again). The row follows the
 // fingers up to a stop just wide enough for the action's name, which shows in the gap it leaves and
-// brightens at the stop: letting go there runs it, and the trackpad taps when it gets there (a
+// brightens at the stop: letting go there runs it, as does a flick past halfway that would have got
+// there, and the trackpad taps when it gets there (a
 // softer tap when pulled back off it). A direction with nothing to do rubber-bands and shows nothing.
 
 // Scroll phase carried on .Scroll events (platform.h DIRI_SCROLL_PHASE_*). 0 = the platform does
@@ -16,6 +17,7 @@ Scroll_Phase :: enum i32 {
 	Ended     = 3,
 	Cancelled = 4,
 	Momentum  = 5,
+	Notch     = 6, // a mouse wheel's click on macOS, eased by scroll_physics.odin
 }
 
 SB_SWIPE_DECIDE  :: f32(8)    // movement before the gesture picks an axis
@@ -23,6 +25,7 @@ SB_SWIPE_RATIO   :: f32(1.5)  // horizontal must beat vertical by this much to b
 SB_SWIPE_MIN     :: f32(56)   // shortest stop: a short name still takes a deliberate swipe
 SB_SWIPE_PAD     :: f32(14)   // the name's inset from the row edge, and its gap to the row
 SB_SWIPE_SLACK   :: f32(12)   // travel past the stop that is remembered: a lift's jitter keeps it
+SB_SWIPE_FLICK_S :: f32(0.1)  // a release carries on this long at the speed it left with
 SB_SWIPE_RUBBER  :: f32(0.18) // resistance in a direction with no action
 
 Sb_Swipe_Mode :: enum u8 {
@@ -36,9 +39,8 @@ Sb_Swipe_Act :: enum u8 {
 	None,
 	Mark_Unread,
 	Mark_Read,
-	Settle,
-	Unsettle,
-	Wake,
+	Close,
+	Reopen,
 }
 
 Sb_Swipe :: struct {
@@ -49,6 +51,8 @@ Sb_Swipe :: struct {
 	acc_x:     f32,          // movement while deciding
 	acc_y:     f32,
 	raw:       f32,          // finger travel since the swipe locked
+	travel:    f32,          // all of it, past a stop too: what `vel` samples
+	vel:       Pointer_Velocity,
 	stop_l:    f32,          // the row's furthest travel and commit point each way (0 = no action)
 	stop_r:    f32,
 	armed:     bool,         // at a stop: letting go runs the action
@@ -96,18 +100,26 @@ sb_swipe_commit :: proc(off, stop_l, stop_r: f32, left, right: Sb_Swipe_Act) -> 
 	return .None
 }
 
+// The action a release at finger travel `raw`, moving at `vel` points a second, runs. At a stop it is
+// that stop's. Short of one, a flick that would have reached it counts, from halfway there on.
+sb_swipe_release :: proc(raw, vel, stop_l, stop_r: f32, left, right: Sb_Swipe_Act) -> Sb_Swipe_Act {
+	if act := sb_swipe_commit(raw, stop_l, stop_r, left, right); act != .None do return act
+	to := raw + vel * SB_SWIPE_FLICK_S
+	if stop_r > 0 && raw >= stop_r * 0.5 && to >= stop_r do return right
+	if stop_l > 0 && raw <= -stop_l * 0.5 && to <= -stop_l do return left
+	return .None
+}
+
 // ── App side ────────────────────────────────────────────────────────────────
 
 sb_swipe_acts :: proc(app: ^App_State, idx: int, sec: Sbg_Section) -> (left, right: Sb_Swipe_Act) {
 	#partial switch sec {
 	case .Settled, .Archived:
-		left = .Unsettle
-	case .Snoozed:
-		left = .Wake
+		left = .Reopen
 	case:
-		left = .Settle
+		left = .Close
 	}
-	if app.agents[idx].has_reply do right = .Mark_Read
+	if app.agents[idx].unread != .No do right = .Mark_Read
 	else if status_can_mark_unread(app, idx) do right = .Mark_Unread
 	return
 }
@@ -127,12 +139,10 @@ sb_swipe_label :: proc(app: ^App_State, act: Sb_Swipe_Act) -> string {
 		return tr(app.locale, .Ctx_Mark_Unread)
 	case .Mark_Read:
 		return tr(app.locale, .Ctx_Mark_Read)
-	case .Settle:
-		return tr(app.locale, .Sbg_Ctx_Settle)
-	case .Unsettle:
+	case .Close:
+		return tr(app.locale, .Sbg_Close)
+	case .Reopen:
 		return tr(app.locale, .Sbg_Ctx_Unsettle)
-	case .Wake:
-		return tr(app.locale, .Sbg_Ctx_Wake)
 	case .None:
 	}
 	return ""
@@ -146,12 +156,10 @@ sb_swipe_run :: proc(app: ^App_State, idx: int, act: Sb_Swipe_Act) {
 		status_mark_unread(app, idx)
 	case .Mark_Read:
 		mark_agent_seen(app, idx)
-	case .Settle:
-		sbg_settle(app, idx, true)
-	case .Unsettle:
-		sbg_unsettle(app, idx, true)
-	case .Wake:
-		sbg_wake(app, idx, true)
+	case .Close:
+		sbc_close_one(app, idx)
+	case .Reopen:
+		sbg_reopen(app, idx)
 	case .None:
 	}
 }
@@ -161,13 +169,15 @@ sb_swipe_run :: proc(app: ^App_State, idx: int, act: Sb_Swipe_Act) {
 sb_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok: bool) -> bool {
 	s := &app.sb_swipe
 	switch Scroll_Phase(ev.phase) {
-	case .None:
+	case .None, .Notch:
 		return false
 	case .Momentum:
 		return s.ate
 	case .Began:
 		s.mode, s.idx, s.acc_x, s.acc_y, s.raw, s.ate, s.armed, s.preview_hold = .Scrolling, -1, 0, 0, 0, false, false, 0
-		if !list_ok || !rect_contains(sg.list_vp_r, ev.x, ev.y) || app.sb_drag.active do return false
+		s.travel = 0
+		vel_reset(&s.vel)
+		if !list_ok || !sbg_list_hit(sg, ev.x, ev.y) || sb_drag_active(&app.sb_drag) do return false
 		for ri in 0 ..< sg.row_count {
 			row := sg.rows[ri]
 			if row.kind != .Agent || !rect_contains(row.r, ev.x, ev.y) do continue
@@ -179,6 +189,8 @@ sb_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok: b
 		}
 		fallthrough
 	case .Changed:
+		s.travel += ev.dx
+		vel_push(&s.vel, s.travel, 0, event_time(ev))
 		switch s.mode {
 		case .Idle, .Scrolling:
 			return false
@@ -207,7 +219,12 @@ sb_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok: b
 		was := s.mode
 		s.mode = .Idle
 		if was != .Swiping do return false
-		act := Scroll_Phase(ev.phase) == .Ended ? sb_swipe_commit(s.off.value, s.stop_l, s.stop_r, s.left, s.right) : .None
+		act := Sb_Swipe_Act.None
+		if Scroll_Phase(ev.phase) == .Ended {
+			v, _ := vel_at(&s.vel, event_time(ev))
+			act = sb_swipe_release(s.raw, v, s.stop_l, s.stop_r, s.left, s.right)
+			if act != .None && !s.armed do haptic(.Generic) // a flick never felt the stop
+		}
 		s.armed = false
 		s.off.target = 0
 		if sb_swipe_reduce_motion() do s.off = spring_init(0)
@@ -226,7 +243,7 @@ sb_swipe_reduce_motion :: proc() -> bool {
 }
 
 // Demonstrates the swipe on the active (or first) sidebar row without changing session state:
-// slides left to reveal "Settle", holds briefly, then springs home.
+// slides left to reveal "Close", holds briefly, then springs home.
 sb_swipe_preview :: proc(app: ^App_State) {
 	idx := (app.active_agent >= 0 && app.active_agent < app.agent_count) ? app.active_agent : (app.agent_count > 0 ? 0 : -1)
 	if idx < 0 do return
@@ -240,7 +257,7 @@ sb_swipe_preview :: proc(app: ^App_State) {
 	s.mode = .Idle
 	s.idx = idx
 	s.shown_idx = idx
-	s.left, s.right = .Settle, .Mark_Unread
+	s.left, s.right = .Close, .Mark_Unread
 	s.stop_l = sb_swipe_stop_for(app, s.left, row_w)
 	s.stop_r = sb_swipe_stop_for(app, s.right, row_w)
 	s.off = spring_init(0)
@@ -255,14 +272,14 @@ sb_swipe_tick :: proc(app: ^App_State, dt: f32) -> bool {
 	if s.shown_idx < 0 do return false
 	if s.preview_hold > 0 {
 		s.preview_hold -= clamp(dt, 0, 0.05)
-		_ = spring_step(&s.off, dt, 0.20)
+		_ = spring_step(&s.off, dt, 0.20, eps = SPRING_EPS_PX)
 		if s.preview_hold <= 0 {
 			s.preview_hold = 0
 			s.off.target = 0
 		}
 		return true
 	}
-	if !spring_step(&s.off, dt, 0.18) {
+	if !spring_step(&s.off, dt, 0.18, eps = SPRING_EPS_PX) {
 		s.shown_idx = -1
 		return false
 	}

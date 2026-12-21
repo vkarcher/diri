@@ -26,7 +26,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 
-ASK_UI_ADVANCE_DELAY :: f32(0.2) // auto-advance after a single-select pick
+ASK_UI_ADVANCE_DELAY :: 0.2 // auto-advance after a single-select pick
 
 Ask_UI :: struct {
 	key_buf:    [160]u8, // thread id + request id the state belongs to
@@ -39,14 +39,16 @@ Ask_UI :: struct {
 	mine:       bool, // the composer's text is the card's: it was empty since the card came or other text was put in it
 	restore:    bool, // the question's text is not in the composer: put it back once that is empty
 	anim:       FF_Ask_Anim, // Fluid_Hover + submit arrow springs + keyboard highlight
-	advance_at: f32, // elapsed_sec deadline of a pending auto-advance; 0 = none
+	advance_at: f64, // elapsed_sec deadline of a pending auto-advance; 0 = none
 	sent:       bool,
 	hit:        FF_Ask_Hit, // last frame's hit rects
+	room:       f32, // from the top of the chat to what the cards sit on, this frame (0 = not known)
 }
+
+ASK_UI_MAX_SHARE :: f32(0.6) // of the room above the composer: the rest shows what the question is about
 
 g_ask_ui: Ask_UI
 
-@(private = "file")
 ask_ui_reset :: proc(u: ^Ask_UI) {
 	for &c in u.custom {
 		delete(c)
@@ -126,7 +128,6 @@ ask_ui_take :: proc(app: ^App_State, u: ^Ask_UI, qi: int) {
 
 // What is in the composer for the question on screen. "" when the text there is not the card's, or
 // a tool approval is up: then it is a note for that.
-@(private = "file")
 ask_ui_words :: proc(app: ^App_State, live: ^Store_Thread) -> string {
 	if !g_ask_ui.mine || !ask_ui_composer_is(app, live.id) do return ""
 	if _, a := approval_ui_pending(app); a != nil do return ""
@@ -296,14 +297,14 @@ ask_ui_submit :: proc(app: ^App_State, live: ^Store_Thread, p: ^Pending_Ask) {
 	for &q, qi in p.questions do answers[qi] = ask_ui_answer_for(u, &q, qi)
 	u.advance_at = 0
 	// Hidden only once the answer is on its way: offline, the card stays to be answered again.
-	if app.client.connected && daemon_client_ask_answer(&app.client, live.id, p.id, answers) {
+	if daemon_client_connected(&app.client) && daemon_client_ask_answer(&app.client, live.id, p.id, answers) {
 		ask_ui_release(app, live.id)
 		u.sent = true
 		// Words typed for a question that was answered with a pick were not sent: they are not lost.
 		f := &app.composer_field
 		for w, qi in u.typed {
 			if len(w) == 0 || len(u.custom[qi]) > 0 do continue
-			f.cursor, f.sel_anchor, f.select_all = f.len, -1, false
+			f.cursor, f.sel_anchor = f.len, -1
 			if f.len > 0 do _ = field_append_text(f, "\n", true)
 			_ = field_append_text(f, w, true)
 		}
@@ -352,7 +353,7 @@ ask_ui_pick :: proc(app: ^App_State, live: ^Store_Thread, p: ^Pending_Ask, oi: i
 }
 
 ask_ui_dismiss :: proc(app: ^App_State, live: ^Store_Thread, p: ^Pending_Ask) {
-	if !app.client.connected || !daemon_client_ask_dismiss(&app.client, live.id, p.id) do return
+	if !daemon_client_connected(&app.client) || !daemon_client_ask_dismiss(&app.client, live.id, p.id) do return
 	ask_ui_release(app, live.id)
 	g_ask_ui.sent = true
 	ff_ask_anim_reset(&g_ask_ui.anim)
@@ -373,6 +374,7 @@ ask_ui_tick :: proc(app: ^App_State) -> bool {
 
 // Composer submit while a question is open: the text answers the current question.
 ask_ui_intercept_submit :: proc(app: ^App_State, text: string) -> bool {
+	if cgo_sending() do return false // composer_go.odin
 	if approval_ui_intercept_submit(app, text) do return true // approvals_ui.odin
 	live, p := ask_ui_pending(app)
 	if p == nil do return false
@@ -406,7 +408,7 @@ ask_ui_placeholder :: proc(app: ^App_State) -> (string, bool) {
 // ⌘↵ commits multi-select.
 ask_ui_handle_key :: proc(app: ^App_State, ev: Event) -> bool {
 	// The "/" and "@" menu owns arrows, Tab, Enter and Esc while it is open (mention_popup_handle_key).
-	if app.mention_popup.open do return perm_menu_handle_key(app, ev)
+	if app.mention_popup.open do return false
 	if approval_ui_handle_key(app, ev) do return true // approvals_ui.odin: the card nearest the composer answers first
 	if app.beh.overlay_count > 0 do return false
 	live, p := ask_ui_pending(app)
@@ -430,6 +432,7 @@ ask_ui_handle_key :: proc(app: ^App_State, ev: Event) -> bool {
 		return true
 	case .Up, .Down:
 		if !empty || len(q.options) == 0 do return false
+		if ff_ask_scroll_in_row(&u.anim, &u.hit, ev.key == .Down) do return true
 		ff_ask_move_highlight(&u.anim, min(len(q.options), FF_ASK_MAX_OPTS), ev.key == .Down)
 		return true
 	case .Left:
@@ -502,8 +505,14 @@ ask_ui_handle_text :: proc(app: ^App_State, ev: Event) -> bool {
 	}
 	oi, ok := ff_ask_digit_from_text(ev)
 	if !ok || oi >= len(q.options) do return false // no number shown, so it is text
+	if oi != u.anim.highlight do u.anim.reveal = 1 // the one being read stays where it is
 	ask_ui_pick(app, live, p, oi)
 	return true
+}
+
+// The wheel over the question card, when its options do not all fit.
+ask_ui_wheel :: proc(x, y, dy: f32, phase: i32) -> bool {
+	return ff_ask_wheel(&g_ask_ui.anim, &g_ask_ui.hit, x, y, dy, phase) || fam_ask_wheel(x, y, dy, phase) // ff_ask_card.odin
 }
 
 ask_ui_click :: proc(app: ^App_State, mx, my: f32) -> bool {
@@ -524,6 +533,7 @@ ask_ui_click :: proc(app: ^App_State, mx, my: f32) -> bool {
 		_ = ask_ui_advance(app, live, p)
 		return true
 	}
+	if !rect_contains(u.hit.list_r, mx, my) do return true
 	for i in 0 ..< u.hit.opt_n {
 		if rect_contains(u.hit.opt_r[i], mx, my) {
 			ask_ui_pick(app, live, p, i)
@@ -535,7 +545,6 @@ ask_ui_click :: proc(app: ^App_State, mx, my: f32) -> bool {
 
 // ── Layout + drawing ─────────────────────────────────────────────────────────
 
-@(private = "file")
 ask_ui_build_spec :: proc(u: ^Ask_UI, p: ^Pending_Ask, loc: Locale, compact: bool, opts_buf: ^[FF_ASK_MAX_OPTS]FF_Ask_Option) -> FF_Ask_Spec {
 	qi := clamp(u.q_index, 0, len(p.questions) - 1)
 	q := &p.questions[qi]
@@ -581,14 +590,21 @@ ask_ui_build_spec :: proc(u: ^Ask_UI, p: ^Pending_Ask, loc: Locale, compact: boo
 		submit_ready = len(ask_ui_answer_for(u, q, qi)) > 0,
 		submit_key   = "⌘↵",
 		compact      = compact,
+		wrap_titles  = true,
 	}
 }
 
-ask_card_height :: proc(p: ^Pending_Ask, w: f32, loc: Locale = .EN, compact: bool = false) -> f32 {
+// The tallest the card may be above what is docked under it.
+ask_ui_max_h :: proc(u: ^Ask_UI, approval_h: f32) -> f32 {
+	return u.room > 0 ? max(1.0, (u.room - approval_h) * ASK_UI_MAX_SHARE) : 0
+}
+
+ask_card_height :: proc(p: ^Pending_Ask, w: f32, loc: Locale = .EN, compact: bool = false, max_h: f32 = 0) -> f32 {
 	u := &g_ask_ui
 	if p == nil || len(p.questions) == 0 do return 0
 	opts: [FF_ASK_MAX_OPTS]FF_Ask_Option
 	spec := ask_ui_build_spec(u, p, loc, compact, &opts)
+	spec.max_h = max_h
 	return ff_ask_card_height(&spec, w)
 }
 
@@ -596,8 +612,8 @@ ask_card_height :: proc(p: ^Pending_Ask, w: f32, loc: Locale = .EN, compact: boo
 ask_dock_pad :: proc(app: ^App_State, comp_w: f32) -> f32 {
 	ap := approval_dock_pad(app, comp_w) // approvals_ui.odin: tool approvals dock under the question
 	_, p := ask_ui_pending(app)
-	if p == nil do return ap
-	return ap + ask_card_height(p, max(160.0, comp_w), app.locale, app.size_tier == .Compact) + 8.0
+	if p == nil do return ap > 0 ? ap : fam_ask_pad(app, comp_w) // family_ask.odin: a question of an agent it sent
+	return ap + ask_card_height(p, max(160.0, comp_w), app.locale, app.size_tier == .Compact, ask_ui_max_h(&g_ask_ui, ap)) + 8.0
 }
 
 // Draws the card above the composer stack. `below_in` is what already sits between the card and
@@ -610,13 +626,14 @@ draw_ask_card :: proc(dl: ^Draw_List, app: ^App_State, comp_r: Rect, below_in: f
 	u.hit = {}
 	animating := appr_anim || ask_ui_tick(app)
 	live, p := ask_ui_pending(app)
-	if p == nil do return animating
+	if p == nil do return animating || fam_ask_draw(dl, app, comp_r, below_h, th, mx, my, blocked || appr_h > 0, dt)
 
 	compact := app.size_tier == .Compact
 	opts: [FF_ASK_MAX_OPTS]FF_Ask_Option
 	spec := ask_ui_build_spec(u, p, app.locale, compact, &opts)
 	spec.submit_ready |= spec.multi && len(ask_ui_words(app, live)) > 0 // Next sends them too
 	spec.hide_keys = ask_keys_owner(app) != .Question
+	spec.max_h = ask_ui_max_h(u, appr_h)
 	w := max(160.0, comp_r.w)
 	h := ff_ask_card_height(&spec, w)
 	r := Rect{comp_r.x, comp_r.y - below_h - 8.0 - h, w, h}
@@ -625,28 +642,92 @@ draw_ask_card :: proc(dl: ^Draw_List, app: ^App_State, comp_r: Rect, below_in: f
 	return animating || card_anim || u.advance_at > 0
 }
 
-// ── History: answered questions under the reply that asked them ──────────────
+// ── History: what the person answered ────────────────────────────────────────
+// An answer is a step of the turn: its page (turn_pages.odin) and its line in the work log say it. Only
+// what no step tells is drawn under the reply.
 
-ASK_ROW_H :: f32(20.0)
+ASK_ROW_H :: f32(22.0)
 
-// Height of the answered rows (and draws them when dl != nil).
-ask_answered_rows :: proc(dl: ^Draw_List, m: ^Store_Message, x, y, w: f32, th: ^Theme, locale: Locale) -> f32 {
-	if len(m.asked) == 0 do return 0
-	if dl == nil do return f32(len(m.asked)) * ASK_ROW_H + 8.0
+ask_words_answered :: proc(loc: Locale) -> string {return tp_say(loc, "You answered", "Respondiste", "你回答了")}
+
+// What the person answered to step `key`, "" when they didn't.
+ask_step_answer :: proc(m: ^Store_Message, key: int, allocator := context.temp_allocator) -> string {
+	sb := strings.builder_make(allocator)
+	for &a in m.asked do if ask_answers_step(m, &a, key) && len(a.answer) > 0 {
+		if strings.builder_len(sb) > 0 do strings.write_string(&sb, ", ")
+		strings.write_string(&sb, a.answer)
+	}
+	return strings.to_string(sb)
+}
+
+// The steps as the work log names them: a question's says what was answered, a refused one that it wasn't done.
+ask_label_steps :: proc(m: ^Store_Message, steps: []string, src: []int, loc: Locale) -> []string {
+	out := steps
+	for s, i in steps {
+		key := i < len(src) ? src[i] : i
+		denied := key < len(m.step_meta) && m.step_meta[key].status == .Denied
+		if !denied && !ask_step_is(s) do continue
+		if raw_data(out) == raw_data(steps) {
+			out = make([]string, len(steps), context.temp_allocator)
+			copy(out, steps)
+		}
+		if denied {
+			out[i] = fmt.tprintf("%s %s", ask_words_denied(loc), ask_denied_what(s))
+		} else if ans := ask_step_answer(m, key); len(ans) > 0 {
+			out[i] = fmt.tprintf("%s %s", ask_words_answered(loc), ans)
+		} else {
+			out[i] = ask_words_unanswered(loc)
+		}
+	}
+	return out
+}
+
+ask_words_denied :: proc(loc: Locale) -> string {return tp_say(loc, "Didn't", "No:", "未")}
+
+// "Push the branch" → "push the branch", to go after "Didn't".
+ask_denied_what :: proc(label: string, allocator := context.temp_allocator) -> string {
+	l := strings.trim_prefix(label, "Denied: ")
+	if len(l) == 0 do return ""
+	return strings.concatenate({strings.to_lower(l[:1], context.temp_allocator), l[1:]}, allocator)
+}
+
+ask_label_stands :: proc(label: string) -> bool {
+	for loc in Locale do if strings.has_prefix(label, ask_words_answered(loc)) || label == ask_words_unanswered(loc) do return true
+	return false
+}
+
+ask_words_unanswered :: proc(loc: Locale) -> string {return tp_say(loc, "Asked you, no answer", "Te preguntó, sin respuesta", "向你提问，未回答")}
+
+@(private = "file")
+ask_row_left :: proc(m: ^Store_Message, a: ^Message_Ask_Answer, steps_shown: bool) -> bool {
+	if ask_is_approval(a) {
+		if !a.denied do return false // it ran
+		if steps_shown do for s in m.step_meta do if s.status == .Denied do return false
+		return true
+	}
+	if steps_shown do for _, i in m.steps do if ask_answers_step(m, a, i) do return false
+	return true
+}
+
+// Height of the rows (and draws them when dl != nil).
+ask_answered_rows :: proc(dl: ^Draw_List, m: ^Store_Message, x, y, w: f32, th: ^Theme, locale: Locale, steps_shown := false) -> f32 {
 	cy := y
 	for &a in m.asked {
-		row := Rect{x, cy, w, ASK_ROW_H}
-		_, red := wl_counts_colors(th)
-		draw_ui_icon(dl, a.denied ? .X_Close : .Check, x + 6.0, cy + ASK_ROW_H * 0.5, 11.0, a.denied ? red : th.text_muted)
-		label := len(a.header) > 0 ? a.header : a.question
-		lw := min(measure_text(label, 12.0, .Regular), w * 0.45)
-		draw_text_ellipsized(dl, label, x + 18.0, row, lw, 12.0, th.text_muted, .Regular)
-		ax := x + 18.0 + lw + 8.0
-		ans := len(a.answer) > 0 ? a.answer : tr(locale, .Ask_No_Answer)
-		draw_text_ellipsized(dl, ans, ax, row, max(0, x + w - ax), 12.0, th.text_secondary, .Regular)
+		if !ask_row_left(m, &a, steps_shown) do continue
+		if dl != nil {
+			row := Rect{x, cy, w, ASK_ROW_H}
+			lead, what := ask_words_answered(locale), len(a.answer) > 0 ? a.answer : tr(locale, .Ask_No_Answer)
+			if a.denied {
+				label := len(a.header) > 0 ? a.header : a.question
+				lead, what = a.answer, label
+			}
+			lw := min(measure_text(lead, 13.0), w * 0.6)
+			draw_text_ellipsized(dl, lead, x, row, lw + 1, 13.0, th.text_muted)
+			draw_text_ellipsized(dl, what, x + lw + 5, row, max(0, w - lw - 5), 13.0, th.text_secondary)
+		}
 		cy += ASK_ROW_H
 	}
-	return cy - y + 8.0
+	return cy > y ? cy - y + 8.0 : 0
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -716,7 +797,7 @@ ask_ui_multi_select_and_layout :: proc(t: ^testing.T, app: ^App_State) {
 	p := &th.pending_ask
 	ask_ui_pick(app, &th, p, 0)
 	ask_ui_pick(app, &th, p, 2)
-	testing.expect_value(t, u.advance_at, f32(0))
+	testing.expect_value(t, u.advance_at, 0)
 	testing.expect_value(t, ask_ui_answer_for(u, &p.questions[0], 0), "Red, Green")
 	ask_ui_pick(app, &th, p, 0)
 	testing.expect_value(t, ask_ui_answer_for(u, &p.questions[0], 0), "Green")

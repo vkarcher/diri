@@ -91,6 +91,8 @@ snapshot_compute_hash :: proc(snap: ^Ui_Snapshot) -> u64 {
 		h = fnv1a_u64(h, u64(transmute(u16)n.flags))
 		h = fnv1a_str(h, n.label)
 		h = fnv1a_str(h, n.value)
+		if len(n.automation_id) > 0 do h = fnv1a_str(h, n.automation_id)
+		if len(n.url) > 0 do h = fnv1a_str(h, n.url)
 	}
 	return h
 }
@@ -231,24 +233,63 @@ string_has_any_digit :: proc(s: string) -> bool {
 	return false
 }
 
+parse_query_terms :: proc(query: string, allocator := context.temp_allocator) -> []string {
+	if len(query) == 0 do return nil
+	terms := make([dynamic]string, 0, 4, allocator)
+	for t in strings.split(query, "|", context.temp_allocator) {
+		tt := strings.to_lower(strings.trim_space(t), allocator)
+		if len(tt) > 0 do append(&terms, tt)
+	}
+	return terms[:]
+}
+
+node_matches_query_terms :: proc(n: Ui_Node, terms: []string) -> bool {
+	if len(terms) == 0 do return true
+	ll := strings.to_lower(n.label, context.temp_allocator)
+	lv := strings.to_lower(n.value, context.temp_allocator)
+	la := len(n.automation_id) > 0 ? strings.to_lower(n.automation_id, context.temp_allocator) : ""
+	lu := len(n.url) > 0 ? strings.to_lower(n.url, context.temp_allocator) : ""
+	lr := node_role_short(n.role)
+	for tt in terms {
+		if strings.contains(ll, tt) || strings.contains(lv, tt) || strings.contains(lr, tt) {
+			return true
+		}
+		if len(la) > 0 && strings.contains(la, tt) {
+			return true
+		}
+		if len(lu) > 0 && strings.contains(lu, tt) {
+			return true
+		}
+		if want_role, ok_r := parse_role_filter(tt); ok_r && n.role == want_role {
+			return true
+		}
+	}
+	return false
+}
+
 compact_nodes_into_snapshot :: proc(
 	raw: []Ui_Node,
 	out: ^Ui_Snapshot,
 	max_nodes: int,
 	arena_alloc: mem.Allocator,
+	find := "",
 ) {
 	cap_n := min(max_nodes > 0 ? max_nodes : MAX_NODES, MAX_NODES)
 	kept := make([dynamic]Ui_Node, 0, min(len(raw), MAX_NODES), context.temp_allocator)
+	terms := parse_query_terms(find, context.temp_allocator)
 
-	// Collect up to MAX_NODES interesting nodes FIRST, sort into top-to-bottom reading
-	// order, and THEN truncate to `cap_n` so top toolbar/search fields are never dropped
-	// when a macOS AX tree visits a long sidebar before the toolbar.
+	// Collect up to MAX_NODES interesting (and query-matching when `find` is active) nodes FIRST,
+	// sort into top-to-bottom reading order, and THEN truncate to `cap_n` so top toolbar/search
+	// fields or deep footer controls past dense tables are never dropped prematurely.
 	for n in raw {
 		if !node_is_interesting(n) do continue
+		if len(terms) > 0 && !node_matches_query_terms(n, terms) do continue
 		if len(kept) >= MAX_NODES do break
 		c := n
 		c.label = utf8_truncate_bytes(strings.trim_space(c.label), 120)
 		c.value = utf8_truncate_bytes(strings.trim_space(c.value), 120)
+		c.automation_id = utf8_truncate_bytes(strings.trim_space(c.automation_id), 63)
+		c.url = utf8_truncate_bytes(strings.trim_space(c.url), 127)
 		append(&kept, c)
 	}
 
@@ -267,6 +308,8 @@ compact_nodes_into_snapshot :: proc(
 		n.ref = u16(i + 1)
 		n.label = len(n.label) > 0 ? strings.clone(n.label, arena_alloc) : ""
 		n.value = len(n.value) > 0 ? strings.clone(n.value, arena_alloc) : ""
+		n.automation_id = len(n.automation_id) > 0 ? strings.clone(n.automation_id, arena_alloc) : ""
+		n.url = len(n.url) > 0 ? strings.clone(n.url, arena_alloc) : ""
 		final_nodes[i] = n
 	}
 
@@ -391,7 +434,13 @@ snapshot_find_semantic_single :: proc(snap: ^Ui_Snapshot, role_str, name_str: st
 			if len(want_name) > 0 {
 				nl := strings.to_lower(n.label, context.temp_allocator)
 				nv := strings.to_lower(n.value, context.temp_allocator)
-				matched := exact ? (nl == want_name || nv == want_name) : (strings.contains(nl, want_name) || strings.contains(nv, want_name))
+				na := len(n.automation_id) > 0 ? strings.to_lower(n.automation_id, context.temp_allocator) : ""
+				matched := false
+				if exact {
+					matched = nl == want_name || nv == want_name || (len(na) > 0 && na == want_name)
+				} else {
+					matched = strings.contains(nl, want_name) || strings.contains(nv, want_name) || (len(na) > 0 && strings.contains(na, want_name))
+				}
 				if !matched do continue
 			}
 			if seen == nth do return &n, true
@@ -461,6 +510,14 @@ format_node_line :: proc(sb: ^strings.Builder, prefix: string, n: Ui_Node) {
 		strings.write_string(sb, n.value)
 		strings.write_byte(sb, '"')
 	}
+	if len(n.automation_id) > 0 {
+		strings.write_string(sb, " id=")
+		strings.write_string(sb, n.automation_id)
+	}
+	if len(n.url) > 0 {
+		strings.write_string(sb, " -> ")
+		strings.write_string(sb, n.url)
+	}
 	if .Focused in n.flags do strings.write_string(sb, " focused")
 	if .Checked in n.flags do strings.write_string(sb, " checked")
 	if .Selected in n.flags do strings.write_string(sb, " selected")
@@ -473,42 +530,67 @@ format_node_line :: proc(sb: ^strings.Builder, prefix: string, n: Ui_Node) {
 	strings.write_byte(sb, '\n')
 }
 
-format_snapshot_tree :: proc(snap: ^Ui_Snapshot, allocator := context.allocator, find := "", interactive_only := false) -> string {
+format_snapshot_tree :: proc(snap: ^Ui_Snapshot, allocator := context.allocator, find := "", interactive_only := false, role_filter := "") -> string {
 	sb: strings.Builder
 	strings.builder_init(&sb, allocator)
-	fmt.sbprintf(&sb, "[%s] %s | %s | seq=%d nodes=%d\n",
-		snap.surface_id,
-		len(snap.title) > 0 ? snap.title : "(untitled)",
-		snap.url_or_app,
-		snap.seq,
-		len(snap.nodes),
-	)
-	terms := make([dynamic]string, 0, 4, context.temp_allocator)
-	for t in strings.split(find, "|", context.temp_allocator) {
-		tt := strings.to_lower(strings.trim_space(t), context.temp_allocator)
-		if len(tt) > 0 do append(&terms, tt)
+	if snap.revision > 0 {
+		fmt.sbprintf(&sb, "[%s] %s | %s | seq=%d rev=%d nodes=%d\n",
+			snap.surface_id,
+			len(snap.title) > 0 ? snap.title : "(untitled)",
+			snap.url_or_app,
+			snap.seq,
+			snap.revision,
+			len(snap.nodes),
+		)
+	} else {
+		fmt.sbprintf(&sb, "[%s] %s | %s | seq=%d nodes=%d\n",
+			snap.surface_id,
+			len(snap.title) > 0 ? snap.title : "(untitled)",
+			snap.url_or_app,
+			snap.seq,
+			len(snap.nodes),
+		)
 	}
+	terms := parse_query_terms(find, context.temp_allocator)
+	want_role, has_role_filter := parse_role_filter(role_filter)
 	matched := 0
+	collapsed_menus := 0
+	collapsed_names := make([dynamic]string, 0, 8, context.temp_allocator)
 	for n in snap.nodes {
 		if interactive_only && !node_is_interactive(n) do continue
-		if len(terms) > 0 {
-			hit := false
-			ll := strings.to_lower(n.label, context.temp_allocator)
-			lv := strings.to_lower(n.value, context.temp_allocator)
-			lr := node_role_short(n.role)
-			for tt in terms {
-				if strings.contains(ll, tt) || strings.contains(lv, tt) || strings.contains(lr, tt) {
-					hit = true
-					break
+		if has_role_filter && n.role != want_role do continue
+		if len(terms) > 0 && !node_matches_query_terms(n, terms) do continue
+		if .Menu_Collapsed in n.flags {
+			collapsed_menus += 1
+			if len(n.label) > 0 && len(collapsed_names) < 8 {
+				dup := false
+				for existing in collapsed_names {
+					if existing == n.label {
+						dup = true
+						break
+					}
 				}
+				if !dup do append(&collapsed_names, n.label)
 			}
-			if !hit do continue
 		}
 		format_node_line(&sb, "", n)
 		matched += 1
 	}
-	if len(terms) > 0 && matched == 0 {
-		fmt.sbprintf(&sb, "(no nodes match %q; %d total nodes)\n", find, len(snap.nodes))
+	if len(terms) == 0 && collapsed_menus > 0 {
+		noun := collapsed_menus == 1 ? "closed menu" : "closed menus"
+		if len(collapsed_names) > 0 {
+			joined := strings.join(collapsed_names[:], ", ", context.temp_allocator)
+			suffix := collapsed_menus > len(collapsed_names) ? ", ..." : ""
+			fmt.sbprintf(&sb, "note: %d %s collapsed (%s%s); pass find or use op:\"menu\" to inspect\n",
+				collapsed_menus, noun, joined, suffix)
+		} else {
+			fmt.sbprintf(&sb, "note: %d %s collapsed; pass find or use op:\"menu\" to inspect\n",
+				collapsed_menus, noun)
+		}
+	}
+	if (len(terms) > 0 || has_role_filter) && matched == 0 {
+		q_disp := len(find) > 0 ? find : role_filter
+		fmt.sbprintf(&sb, "(no nodes match %q; %d total nodes)\n", q_disp, len(snap.nodes))
 	}
 	return strings.to_string(sb)
 }
@@ -532,6 +614,10 @@ format_snapshot_diff :: proc(
 
 	if prev.hash == curr.hash && prev.title == curr.title && prev.url_or_app == curr.url_or_app {
 		stats.same = true
+		if curr.revision > 0 {
+			return fmt.aprintf("[%s] no changes | seq=%d rev=%d nodes=%d\n",
+				curr.surface_id, curr.seq, curr.revision, len(curr.nodes), allocator = allocator), stats
+		}
 		return fmt.aprintf("[%s] no changes | seq=%d nodes=%d\n",
 			curr.surface_id, curr.seq, len(curr.nodes), allocator = allocator), stats
 	}
@@ -544,17 +630,25 @@ format_snapshot_diff :: proc(
 
 	sb: strings.Builder
 	strings.builder_init(&sb, context.temp_allocator)
-	fmt.sbprintf(&sb, "[%s] diff %d->%d | %s\n",
-		curr.surface_id, prev.seq, curr.seq,
-		len(curr.title) > 0 ? curr.title : curr.url_or_app,
-	)
+	if curr.revision > 0 {
+		fmt.sbprintf(&sb, "[%s] diff %d->%d rev=%d | %s\n",
+			curr.surface_id, prev.seq, curr.seq, curr.revision,
+			len(curr.title) > 0 ? curr.title : curr.url_or_app,
+		)
+	} else {
+		fmt.sbprintf(&sb, "[%s] diff %d->%d | %s\n",
+			curr.surface_id, prev.seq, curr.seq,
+			len(curr.title) > 0 ? curr.title : curr.url_or_app,
+		)
+	}
 
 	for n in curr.nodes {
 		k := node_identity_key(n)
 		if old_idx, ok := prev_map[k]; ok {
 			curr_seen[old_idx] = true
 			old := prev.nodes[old_idx]
-			if old.label != n.label || old.value != n.value || old.flags != n.flags || old.ref != n.ref {
+			if old.label != n.label || old.value != n.value || old.flags != n.flags || old.ref != n.ref ||
+			   old.automation_id != n.automation_id || old.url != n.url {
 				format_node_line(&sb, "~ ", n)
 				stats.changed += 1
 			}

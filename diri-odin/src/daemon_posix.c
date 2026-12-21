@@ -10,8 +10,14 @@
 #include <pty.h>
 #include <sys/syscall.h>
 #endif
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -20,13 +26,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <netinet/in.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -152,6 +161,9 @@ int32_t diri_uds_accept(int32_t listen_fd) {
 void diri_fd_close(int32_t fd) {
     if (fd >= 0) close(fd);
 }
+
+// The process's stdin (0), stdout (1) or stderr (2) as a descriptor the fd calls take. daemon_win32.c differs.
+int32_t diri_stdio_fd(int32_t which) { return which >= 0 && which <= 2 ? which : -1; }
 
 // Returns >0 bytes read, 0 if EAGAIN/would-block, -1 on EOF or fatal error.
 int32_t diri_fd_read_nonblock(int32_t fd, uint8_t *buf, int32_t cap) {
@@ -505,6 +517,13 @@ static int32_t proc_spawn_impl(
             for (int ai = 1; argv[ai]; ai++) {
                 if (strchr(argv[ai], '=') == NULL) {
                     bin_arg = argv[ai];
+                    // /bin/sh -c <script> diri-wait-path <file> <dir> <agent>: waits for the
+                    // login-shell PATH (cli_argv_wait_login_path in shell_env.odin).
+                    if (strcmp(argv[ai], "/bin/sh") == 0) {
+                        int k = 1;
+                        while (k <= 6 && argv[ai + k]) k++;
+                        if (k == 7 && strcmp(argv[ai + 3], "diri-wait-path") == 0) bin_arg = argv[ai + 6];
+                    }
                     break;
                 }
             }
@@ -574,6 +593,15 @@ int32_t diri_proc_spawn_argv_stdin(
     return proc_spawn_impl(argv, cwd, out_pid, out_stdin_fd, out_stdout_fd, out_stderr_fd);
 }
 
+// Whether any child has exited and waits to be reaped (none is reaped here). macOS looks through all
+// of a process's children for each waitpid, so asking about N agents one by one costs N squared.
+int32_t diri_proc_any_exited(void) {
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) != 0) return errno == ECHILD ? 0 : 1;
+    return si.si_pid != 0;
+}
+
 // Returns 0 if still running, 1 if exited (out_exit_code populated), -1 on error.
 int32_t diri_proc_wait_nonblock(int32_t pid, int32_t *out_exit_code) {
     if (pid <= 0) return -1;
@@ -619,6 +647,11 @@ int32_t diri_proc_stop_owned(int32_t pid) {
 }
 
 // Atomic write (0600 + fsync + rename) so state.json is NEVER half-written even on power loss!
+// 0, or why not: -2 when the disk has no room, -1 for anything else. `path` is untouched then.
+static int32_t write_failed(int err) {
+    return err == ENOSPC || err == EDQUOT ? -2 : -1;
+}
+
 int32_t diri_atomic_write_file(const char *path, const uint8_t *data, int32_t len) {
     if (!path || !path[0]) return -1;
     char tmp[4096];
@@ -626,31 +659,208 @@ int32_t diri_atomic_write_file(const char *path, const uint8_t *data, int32_t le
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%u", path, (int)getpid(), nonce);
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) return write_failed(errno);
 
-    int32_t written = 0;
-    while (written < len) {
+    int err = 0;
+    for (int32_t written = 0; !err && written < len;) {
         ssize_t n = write(fd, data + written, (size_t)(len - written));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            unlink(tmp);
-            return -1;
-        }
-        written += (int32_t)n;
+        if (n > 0) written += (int32_t)n;
+        else if (n == 0) err = ENOSPC;
+        else if (errno != EINTR) err = errno;
     }
-    fsync(fd);
-    close(fd);
+    // Some disks only find out here that the data has nowhere to go. Other errors: a filesystem
+    // that can't fsync at all.
+    if (!err && fsync(fd) != 0 && (errno == ENOSPC || errno == EDQUOT || errno == EIO)) err = errno;
+    if (close(fd) != 0 && !err && errno != EINTR) err = errno;
+    if (!err && rename(tmp, path) != 0) err = errno;
+    if (!err) return 0;
+    unlink(tmp);
+    return write_failed(err);
+}
 
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
+// Bytes free next to `path`, or -1 when that can't be known.
+int64_t diri_file_room(const char *path) {
+    char dir[4096];
+    if (!path || snprintf(dir, sizeof(dir), "%s", path) >= (int)sizeof(dir)) return -1;
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    struct statvfs v;
+    if (statvfs(slash ? (dir[0] ? dir : "/") : ".", &v) != 0) return -1;
+    return (int64_t)v.f_bavail * (int64_t)v.f_frsize;
+}
+
+// ── Records at the end of a file (thread_journal.odin) ───────────────────────
+//
+// A write the disk cut short leaves a piece of a record. Left there, the next record would continue
+// its line and both would be lost: the piece is taken back, or ended before the next record.
+
+static _Atomic uint64_t g_torn[16]; // by fd; past 1024 the piece is only taken back
+
+void diri_append_torn(int32_t fd, int32_t on) {
+    if (fd < 0 || fd >= 1024) return;
+    uint64_t bit = 1ULL << (fd % 64);
+    if (on) g_torn[fd / 64] |= bit; else g_torn[fd / 64] &= ~bit;
+}
+
+// `data` ends with its newline. 0, -2 when the disk has no room, -1 for anything else.
+static int32_t append_record(int32_t fd, const uint8_t *data, int32_t len);
+
+// The app and the daemon both append. The lock keeps one from taking back a cut piece while the
+// other writes after it. Given up after a few ms: a frozen process must not freeze the other.
+int32_t diri_append_record(int32_t fd, const uint8_t *data, int32_t len) {
+    if (fd < 0) return -1;
+    int locked = 0;
+    for (int i = 0; i < 50 && !(locked = flock(fd, LOCK_EX | LOCK_NB) == 0) && errno == EWOULDBLOCK; i++) usleep(100);
+    int32_t rc = append_record(fd, data, len);
+    if (locked) flock(fd, LOCK_UN);
+    return rc;
+}
+
+static int32_t append_record(int32_t fd, const uint8_t *data, int32_t len) {
+    if (fd < 1024 && (g_torn[fd / 64] >> (fd % 64) & 1)) {
+        ssize_t n;
+        do n = write(fd, "\n", 1); while (n < 0 && errno == EINTR);
+        if (n != 1) return n < 0 ? write_failed(errno) : -2;
+        diri_append_torn(fd, 0);
+    }
+    int32_t at = 0;
+    while (at < len) {
+        ssize_t n = write(fd, data + at, (size_t)(len - at));
+        if (n > 0) { at += (int32_t)n; continue; }
+        int err = n == 0 ? ENOSPC : errno;
+        if (err == EINTR) continue;
+        if (at > 0) {
+            // Only when the piece is still the end of the file: the app and the daemon both append.
+            struct stat st;
+            off_t end = lseek(fd, 0, SEEK_CUR);
+            if (end < at || fstat(fd, &st) != 0 || st.st_size != end || ftruncate(fd, end - at) != 0) diri_append_torn(fd, 1);
+        }
+        return write_failed(err);
     }
     return 0;
 }
 
 void diri_unlink_file(const char *path) {
     if (path && path[0]) unlink(path);
+}
+
+// diri_atomic_write_file, and the file it replaces stays as <path>.prev (a hard link: no copy).
+// A power cut can leave the newest save empty or zeroed even after fsync (the drive's cache);
+// the previous one was flushed long before, so store_open can fall back to it.
+void diri_file_keep_prev(const char *path) {
+    if (!path || !path[0]) return;
+    char prev[4096];
+    if (snprintf(prev, sizeof(prev), "%s.prev", path) >= (int)sizeof(prev)) return;
+    struct stat st;
+    // Only a file worth keeping: one that a crash already emptied would replace a good .prev.
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) return;
+    // Linked first and moved into place: a full disk must not cost the one that is there.
+    char next[4096];
+    if (snprintf(next, sizeof(next), "%s.next", prev) >= (int)sizeof(next)) return;
+    unlink(next);
+    if (link(path, next) != 0) return;
+    (void)rename(next, prev);
+    unlink(next); // still there when both were the same file already
+}
+
+int32_t diri_atomic_write_file_keep_prev(const char *path, const uint8_t *data, int32_t len) {
+    diri_file_keep_prev(path);
+    return diri_atomic_write_file(path, data, len);
+}
+
+// One daemon per socket (daemon.odin: daemon_run). Takes an exclusive flock on `path`, waiting
+// up to wait_ms. The kernel drops it however the holder ends (SIGKILL, crash, power cut), so a
+// stale lock can't exist. Close-on-exec: agents must never inherit it. Returns the fd holding it,
+// -1 when another process holds it, -2 when locking isn't possible here (start without it).
+int32_t diri_lock_file_wait(const char *path, int32_t wait_ms) {
+    if (!path || !path[0]) return -2;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -2;
+    for (int32_t waited = 0;; waited += 50) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            close(fd);
+            return -2;
+        }
+        if (waited >= wait_ms) break;
+        usleep(50 * 1000);
+    }
+    close(fd);
+    return -1;
+}
+
+// Whether this machine has a way out to the internet. Asks the routing table, over IPv4 and IPv6,
+// and sends nothing: connecting a UDP socket only picks a route.
+int32_t diri_net_route(void) {
+    struct sockaddr_in a4 = {.sin_family = AF_INET, .sin_port = htons(443)};
+    struct sockaddr_in6 a6 = {.sin6_family = AF_INET6, .sin6_port = htons(443)};
+    inet_pton(AF_INET, "1.1.1.1", &a4.sin_addr);
+    inet_pton(AF_INET6, "2606:4700:4700::1111", &a6.sin6_addr);
+    const struct { const struct sockaddr *to; socklen_t len; } ways[] = {{(struct sockaddr *)&a4, sizeof a4}, {(struct sockaddr *)&a6, sizeof a6}};
+    for (int i = 0; i < 2; i++) {
+        int fd = socket(ways[i].to->sa_family, SOCK_DGRAM, 0);
+        if (fd < 0) continue;
+        int ok = connect(fd, ways[i].to, ways[i].len) == 0;
+        close(fd);
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+// Milliseconds the machine has been awake: stops while it sleeps (daemon_watchdog.odin).
+int64_t diri_awake_ms(void) {
+#ifdef __APPLE__
+    return (int64_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts); // Linux: excludes suspend
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+// When `pid` started, in microseconds since the epoch, or 0 when it isn't running (or isn't ours).
+// With the pid it names one process: a pid can be reused, its start time can't.
+int64_t diri_proc_start_us(int32_t pid) {
+    if (pid <= 1) return 0;
+#ifdef __APPLE__
+    struct proc_bsdinfo info;
+    memset(&info, 0, sizeof(info));
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) != (int)sizeof(info)) return 0;
+    if (info.pbi_uid != getuid()) return 0;
+    return (int64_t)info.pbi_start_tvsec * 1000000 + (int64_t)info.pbi_start_tvusec;
+#else
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_uid != getuid()) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *p = strrchr(buf, ')'); // comm may hold spaces and parens
+    if (!p) return 0;
+    // Field 22 (starttime, clock ticks since boot); p is at the end of field 2.
+    unsigned long long start = 0;
+    int field = 2;
+    for (char *q = p + 1; *q && field < 22; q++) {
+        if (*q == ' ') {
+            field++;
+            if (field == 22) start = strtoull(q + 1, NULL, 10);
+        }
+    }
+    long hz = sysconf(_SC_CLK_TCK);
+    if (start == 0 || hz <= 0) return 0;
+    return (int64_t)(start * 1000000ULL / (unsigned long long)hz) + 1; // since boot: same pid + start = same process
+#endif
+}
+
+// SIGKILL to a process group, then the process itself.
+void diri_proc_kill_group_hard(int32_t pid) {
+    if (pid <= 1) return;
+    kill(-(pid_t)pid, SIGKILL);
+    kill((pid_t)pid, SIGKILL);
 }
 
 int64_t diri_now_unix(void) {
@@ -1058,4 +1268,107 @@ void diri_daemon_life_arm(const char *marker_path, int32_t pid) {
         sa.sa_flags = SA_RESETHAND | SA_ONSTACK; // a stack overflow leaves no room on the thread's own
         sigaction(sigs[i], &sa, NULL);
     }
+}
+
+// ── Waking a host (remote_wake.odin) ─────────────────────────────────────────
+
+static int udp_socket(int family) {
+    int fd = socket(family, SOCK_DGRAM, 0);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+int32_t diri_udp_broadcast(const uint8_t *data, int32_t n, int32_t port) {
+    if (!data || n <= 0 || port <= 0 || port > 65535) return 0;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return 0;
+    int32_t sent = 0;
+    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_broadaddr || i->ifa_broadaddr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_BROADCAST) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        struct sockaddr_in from, to;
+        memcpy(&from, i->ifa_addr, sizeof from);
+        memcpy(&to, i->ifa_broadaddr, sizeof to);
+        if (to.sin_addr.s_addr == 0) continue;
+        int fd = udp_socket(AF_INET);
+        if (fd < 0) break;
+        int on = 1;
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+        from.sin_port = 0;
+        to.sin_port = htons((uint16_t)port);
+        // From this network's own address, so it leaves by this network whatever the default route is.
+        if (bind(fd, (struct sockaddr *)&from, sizeof from) == 0 &&
+            sendto(fd, data, (size_t)n, 0, (struct sockaddr *)&to, sizeof to) == n) sent++;
+        close(fd);
+    }
+    freeifaddrs(list);
+    return sent;
+}
+
+int32_t diri_host_ip4(const char *host, char *out, int32_t cap) {
+    if (!host || !host[0] || !out || cap <= 1) return 0;
+    struct in_addr direct;
+    if (inet_pton(AF_INET, host, &direct) == 1) {
+        const char *s = inet_ntop(AF_INET, &direct, out, (socklen_t)cap);
+        return s ? (int32_t)strlen(s) : 0;
+    }
+    struct addrinfo want = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *found = NULL;
+    if (getaddrinfo(host, NULL, &want, &found) != 0) return 0;
+    const char *s = inet_ntop(AF_INET, &((struct sockaddr_in *)(void *)found->ai_addr)->sin_addr, out, (socklen_t)cap);
+    freeaddrinfo(found);
+    return s ? (int32_t)strlen(s) : 0;
+}
+
+int32_t diri_udp_send(const char *host, int32_t port, const uint8_t *data, int32_t n) {
+    if (!host || !host[0] || !data || n <= 0 || port <= 0 || port > 65535) return -2;
+    // Fast path for numeric IPv4 / IPv6 literals: avoids getaddrinfo/mDNS resolver overhead.
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        int s = udp_socket(AF_INET);
+        if (s == -1) return -2;
+        int on = 1;
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const void *)&on, sizeof on);
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr = v4};
+        int32_t r = sendto(s, (const void *)data, (size_t)n, 0, (struct sockaddr *)&to, sizeof to) == n ? 0 : -2;
+        close(s);
+        return r;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        int s = udp_socket(AF_INET6);
+        if (s == -1) return -2;
+        struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_addr = v6};
+        int32_t r = sendto(s, (const void *)data, (size_t)n, 0, (struct sockaddr *)&to, sizeof to) == n ? 0 : -2;
+        close(s);
+        return r;
+    }
+    char service[8];
+    snprintf(service, sizeof service, "%d", port);
+    struct addrinfo want = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM}, *found = NULL;
+    if (getaddrinfo(host, service, &want, &found) != 0) return -1;
+    int32_t r = -2;
+    int s4 = -1, s6 = -1;
+    for (struct addrinfo *a = found; a; a = a->ai_next) { // every address: which one answers can't be known
+        int s = -1;
+        if (a->ai_family == AF_INET) {
+            if (s4 < 0) {
+                s4 = udp_socket(AF_INET);
+                int on = 1; // the address may be a network's broadcast address
+                if (s4 >= 0) setsockopt(s4, SOL_SOCKET, SO_BROADCAST, (const void *)&on, sizeof on);
+            }
+            s = s4;
+        } else if (a->ai_family == AF_INET6) {
+            if (s6 < 0) s6 = udp_socket(AF_INET6);
+            s = s6;
+        } else {
+            s = udp_socket(a->ai_family);
+        }
+        if (s == -1) continue;
+        if (sendto(s, (const void *)data, (size_t)n, 0, a->ai_addr, a->ai_addrlen) == n) r = 0;
+        if (s != s4 && s != s6) close(s);
+    }
+    if (s4 >= 0) close(s4);
+    if (s6 >= 0) close(s6);
+    freeaddrinfo(found);
+    return r;
 }

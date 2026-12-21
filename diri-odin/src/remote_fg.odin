@@ -20,6 +20,7 @@ Remote_Fg :: struct {
 	exe:  string,
 	argv: []string,
 	cwd:  string,
+	jobs: int,
 }
 
 Remote_Repo_State :: enum u8 {
@@ -62,6 +63,7 @@ remote_on_fg :: proc(cn: ^Remote_Conn, payload: []u8) {
 	e.pid = f.pid
 	e.exe = strings.clone(f.exe)
 	e.cwd = strings.clone(f.cwd)
+	e.jobs = int(f.jobs)
 	e.argv = make([]string, len(f.argv))
 	for a, i in f.argv do e.argv[i] = strings.clone(a)
 	sync.mutex_unlock(&cn.mu)
@@ -87,7 +89,7 @@ remote_fgs_destroy :: proc(cn: ^Remote_Conn) {
 }
 
 // term_fg_tick for a remote terminal: applies the host's latest report. True when it changed.
-remote_fg_tick :: proc(ts: ^Term_Session, now_sec: f32) -> bool {
+remote_fg_tick :: proc(ts: ^Term_Session, now_sec: f64) -> bool {
 	gen := sync.atomic_load(&g_remote_fg_gen)
 	li := -1
 	for l, i in g_remote.links do if l.app_fd == ts.master_fd { li = i; break }
@@ -103,14 +105,15 @@ remote_fg_tick :: proc(ts: ^Term_Session, now_sec: f32) -> bool {
 		if e.sid != link.sid do continue
 		if e.gen == link.fg_gen do return false
 		link.fg_gen = e.gen
-		return remote_fg_apply(ts, e.pid, e.exe, e.argv, e.cwd, now_sec)
+		return remote_fg_apply(ts, e.pid, e.exe, e.argv, e.cwd, now_sec, e.jobs)
 	}
 	return false
 }
 
 // Same bookkeeping as term_fg_tick after a local inspection.
-remote_fg_apply :: proc(ts: ^Term_Session, pid: i32, exe: string, argv: []string, cwd: string, now_sec: f32) -> (changed: bool) {
+remote_fg_apply :: proc(ts: ^Term_Session, pid: i32, exe: string, argv: []string, cwd: string, now_sec: f64, jobs := 0) -> (changed: bool) {
 	fg := &ts.tn
+	fg.jobs = jobs
 	p := term_prog_classify(exe, argv)
 	prev_checked := fg.checked_sec
 	fg.checked_sec = now_sec

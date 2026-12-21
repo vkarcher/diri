@@ -24,8 +24,8 @@ Ccp_State :: struct {
 	count:      int,
 	active:     [CCP_NAME_CAP]u8,
 	active_len: int,
-	read_at:    f32, // app.elapsed_sec of the last read; 0 = read again
-	busy_at:    f32, // app.elapsed_sec when `ccp use` started; 0 = not running
+	read_at:    f64, // app.elapsed_sec of the last read; 0 = read again
+	busy_at:    f64, // app.elapsed_sec when `ccp use` started; 0 = not running
 	err:        [160]u8, // why the last switch failed, "" = it did not
 	err_len:    int,
 	resume_id:  [36]u8, // ⌘K: the conversation id the query holds

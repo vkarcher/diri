@@ -5,11 +5,13 @@ package diri
 // Sources:
 //   Claude  `claude -p --input-format stream-json` + an `initialize` control request; the
 //           control_response lists the models the signed-in account can use.
-//   Codex   `~/.codex/models_cache.json`, which Codex refreshes itself.
+//   Codex   `codex app-server` (`model/list`), else `~/.codex/models_cache.json`, which Codex
+//           refreshes itself.
 //   Gemini  `agy models` (tab-separated `id<TAB>name` lines).
 //
 // The results are cached in `~/.diri-odin/model-cache.json`. Startup reads only that cache; the
-// CLIs are probed on a background thread, and the new catalog is swapped in on the main thread.
+// CLIs are probed on background threads (model_refresh.odin), each published on the main thread as
+// it answers.
 // A provider with no models shows as loading, empty or unavailable, never as invented entries.
 // An ID that no source knows displays as its raw ID.
 
@@ -17,13 +19,11 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
-import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
 
-MODEL_KNOWN_CAP           :: 96
-MODEL_LISTED_PER_PROVIDER :: 8 // providers * 8 == MAX_MODELS (mention autocomplete buffer)
 MODEL_CACHE_TTL_SECS      :: 60 * 60
 MODEL_RETRY_SECS          :: 5 * 60
 MODEL_PROBE_TIMEOUT       :: 20 * time.Second
@@ -32,8 +32,10 @@ MODEL_INTERN_CAP          :: 256
 Model_Provider_Status :: enum u8 {
 	Unknown,     // never fetched yet (loading)
 	Ok,          // the source listed at least one model
-	Empty,       // the CLI is installed but reported no models (or the probe failed)
+	Empty,       // the CLI answered without any models
 	Unavailable, // the CLI is not installed
+	Signed_Out,  // the CLI answered that nobody is signed in
+	Failed,      // the CLI timed out or broke, and there is no earlier list to show
 }
 
 Model_Entry :: struct {
@@ -44,25 +46,36 @@ Model_Entry :: struct {
 	default_effort:   Effort_Level,
 }
 
+// Whose list it is and when it was read. The hashes name an account and a CLI build without
+// storing either (model_refresh.odin); 0 = not known, as in a cache from an older Diri.
+Model_Source :: struct {
+	fetched_at:   i64, // unix seconds, 0 = never
+	account, cli: u64,
+}
+
 Model_Bank :: struct {
-	specs:      [MODEL_KNOWN_CAP]Model_Spec,
-	storage:    [MODEL_KNOWN_CAP]Model_Str_Storage,
+	specs:      []Model_Spec,
 	count:      int, // all known entries
 	listed:     int, // specs[:listed] are the pickable models
 	status:     [Agent_Provider]Model_Provider_Status,
-	fetched_at: i64, // unix seconds of the probe that produced it, 0 = never
+	src:        [Agent_Provider]Model_Source,
+	fetched_at: i64, // the oldest of the providers' lists, 0 = never
 }
 
-// Banks are never freed or rewritten once published: Model_Spec strings point into them and
-// runners/mentions keep specs for their lifetime. A refresh publishes a new bank (about 17 KB);
-// refreshes are at most one per MODEL_RETRY_SECS.
-@(private = "file") g_model_bank:      ^Model_Bank
+// A bank, its specs and their strings are one allocation. Banks are never freed or rewritten once
+// published: runners and mentions keep specs for their lifetime. Each refresh of a provider
+// publishes a new bank (a few KB), at most one per MODEL_RETRY_SECS.
+when ODIN_TEST { // a test that puts in a catalog of its own doesn't change the one under the tests beside it
+	@(private = "file", thread_local) g_model_bank: ^Model_Bank
+} else {
+	@(private = "file") g_model_bank: ^Model_Bank
+}
+g_model_bank_threads: ^Model_Bank // tests only: what a thread without a bank reads, for a test whose server has its own thread
 @(private = "file") g_model_bank_mu:   sync.Mutex
 @(private = "file") g_model_intern:    [dynamic]string
 @(private = "file") g_model_intern_mu: sync.Mutex
 
-// Selected model for the composer (main thread). The ID is the source of truth; the index in
-// `App_State.assistant_mode` is derived and is -1 when the ID is not in the picker list.
+// Selected model for the composer (main thread): its ID, which may not be in the picker list.
 // The composer's model: main-thread state in the app. Tests run many apps at once, one per test
 // thread, and a choice made by one must not show up in another's.
 when ODIN_TEST {
@@ -73,85 +86,101 @@ when ODIN_TEST {
 	@(private = "file") g_model_sel_len: int
 }
 
-// Background refresh bookkeeping (main thread only, except g_model_refresh_result).
-@(private = "file") g_model_refresh_in_flight:    bool
-@(private = "file") g_model_refresh_last_attempt: i64
-@(private = "file") g_model_refresh_again:        bool // a forced refresh asked while one ran
-@(private = "file") g_model_refresh_result:       ^Model_Bank
 @(private = "file") g_model_probe_seq:            int
 
 // ── Bank construction ───────────────────────────────────────────────────────
 
-model_logo_for_provider :: proc(p: Agent_Provider) -> i32 {
+model_logo_for_provider :: proc(p: Agent_Provider) -> Logo_Kind {
 	switch p {
-	case .Claude: return 0
-	case .Codex:  return 1
-	case .Gemini: return 3
-	case .Acp:    return -1 // each ACP agent has its own logo (acp_catalog.odin)
+	case .Claude: return .Claude
+	case .Codex:  return .Codex
+	case .Gemini: return .Gemini
+	case .Grok:   return .Grok
+	case .Acp:    return .None // each ACP agent has its own logo (acp_catalog.odin)
 	}
-	return 0
+	return .Claude
 }
 
-@(private = "file")
-model_bank_push :: proc(b: ^Model_Bank, e: Model_Entry) -> bool {
-	if len(e.id) == 0 || b.count >= MODEL_KNOWN_CAP do return false
-	for i in 0 ..< b.count {
-		if b.specs[i].id == e.id do return false
-	}
-	idx := b.count
-	st := &b.storage[idx]
-	in_n := min(len(e.id), len(st.id))
-	copy(st.id[:in_n], e.id[:in_n])
-	lbl := len(e.label) > 0 ? e.label : e.id
-	ln := min(len(lbl), len(st.label))
-	copy(st.label[:ln], lbl[:ln])
-	sh := len(e.short) > 0 ? e.short : lbl
-	sn := min(len(sh), len(st.short))
-	copy(st.short[:sn], sh[:sn])
-	b.specs[idx] = Model_Spec{
-		id       = string(st.id[:in_n]),
-		label    = string(st.label[:ln]),
-		short    = string(st.short[:sn]),
-		provider = e.provider,
-		logo_id  = e.provider == .Acp ? acp_logo_for_model(e.id) : model_logo_for_provider(e.provider),
-		efforts  = e.efforts,
-		default_effort = e.default_effort,
-	}
-	b.count += 1
-	return true
-}
-
-// Builds a bank: listed entries first (Claude, Codex, Gemini; at most
-// MODEL_LISTED_PER_PROVIDER each), then every other entry for name lookups.
+// Builds a bank: listed entries first (in provider order), then every other entry for name
+// lookups. An ID is kept once.
 model_bank_build :: proc(per: ^[Agent_Provider][dynamic]Model_Entry, status: [Agent_Provider]Model_Provider_Status, fetched_at: i64, allocator := context.allocator) -> ^Model_Bank {
-	b := new(Model_Bank, allocator)
+	total := 0
+	for p in Agent_Provider do total += len(per[p])
+	keep := make([dynamic]Model_Entry, 0, total, context.temp_allocator)
+	seen := make(map[string]bool, total * 2, context.temp_allocator)
+	listed, text := 0, 0
+	for pass in 0 ..< 2 {
+		for p in Agent_Provider {
+			for e_in in per[p] {
+				e := e_in
+				if e.listed != (pass == 0) || len(e.id) == 0 || e.id in seen do continue
+				seen[e.id] = true
+				if len(e.label) == 0 do e.label = e.id
+				if len(e.short) == 0 do e.short = e.label
+				append(&keep, e)
+				text += len(e.id) + len(e.label) + len(e.short)
+			}
+		}
+		if pass == 0 do listed = len(keep)
+	}
+	specs_at := (size_of(Model_Bank) + align_of(Model_Spec) - 1) & ~int(align_of(Model_Spec) - 1)
+	text_at := specs_at + len(keep) * size_of(Model_Spec)
+	mem, _ := runtime.mem_alloc(text_at + text, max(align_of(Model_Bank), align_of(Model_Spec)), allocator)
+	if len(mem) == 0 do return new(Model_Bank, allocator)
+	b := (^Model_Bank)(raw_data(mem))
+	b.specs = ([^]Model_Spec)(raw_data(mem[specs_at:]))[:len(keep)]
+	b.count, b.listed = len(keep), listed
 	b.status = status
 	b.fetched_at = fetched_at
-	for p in Agent_Provider {
-		n := 0
-		for e in per[p] {
-			if !e.listed || n >= MODEL_LISTED_PER_PROVIDER do continue
-			if model_bank_push(b, e) do n += 1
-		}
+	for p in Agent_Provider do b.src[p].fetched_at = fetched_at
+	put :: proc(to: ^[]u8, s: string) -> string {
+		n := copy(to^, s)
+		out := string(to[:n])
+		to^ = to[n:]
+		return out
 	}
-	b.listed = b.count
-	for p in Agent_Provider {
-		n := 0
-		for e in per[p] {
-			if e.listed && n < MODEL_LISTED_PER_PROVIDER {
-				n += 1
-				continue
-			}
-			ue := e
-			ue.listed = false
-			model_bank_push(b, ue)
+	rest := mem[text_at:]
+	for e, i in keep {
+		b.specs[i] = Model_Spec{
+			id       = put(&rest, e.id),
+			label    = put(&rest, e.label),
+			short    = put(&rest, e.short),
+			provider = e.provider,
+			logo_id  = e.provider == .Acp ? acp_logo_for_model(e.id) : model_logo_for_provider(e.provider),
+			efforts  = e.efforts,
+			default_effort = e.default_effort,
 		}
 	}
 	return b
 }
 
-// Entries of one provider from an existing bank (used to keep stale-but-real data when a probe fails).
+// A new bank: `old` with this provider's models, status and source replaced.
+model_bank_with :: proc(old: ^Model_Bank, p: Agent_Provider, entries: []Model_Entry, status: Model_Provider_Status, src: Model_Source, allocator := context.allocator) -> ^Model_Bank {
+	per: [Agent_Provider][dynamic]Model_Entry
+	for q in Agent_Provider {
+		per[q] = make([dynamic]Model_Entry, 0, 16, context.temp_allocator)
+		if q != p do model_bank_entries(old, q, &per[q])
+	}
+	append(&per[p], ..entries)
+	st := old.status
+	st[p] = status
+	b := model_bank_build(&per, st, 0, allocator)
+	b.src = old.src
+	b.src[p] = src
+	model_bank_date(b)
+	return b
+}
+
 @(private = "file")
+model_bank_date :: proc(b: ^Model_Bank) {
+	b.fetched_at = 0
+	for p in Agent_Provider {
+		at := b.src[p].fetched_at
+		if p != .Acp && at > 0 && (b.fetched_at == 0 || at < b.fetched_at) do b.fetched_at = at
+	}
+}
+
+// Entries of one provider from an existing bank (used to keep stale-but-real data when a probe fails).
 model_bank_entries :: proc(b: ^Model_Bank, p: Agent_Provider, out: ^[dynamic]Model_Entry) {
 	if b == nil do return
 	for i in 0 ..< b.count {
@@ -163,10 +192,9 @@ model_bank_entries :: proc(b: ^Model_Bank, p: Agent_Provider, out: ^[dynamic]Mod
 
 // ── Source parsers (pure; strings are allocated with `allocator`) ───────────
 
-// Claude: NDJSON output of `claude -p --input-format stream-json --output-format stream-json`
-// after an `initialize` control request. Models without `overflow` are the picker list; the
-// `default` pseudo-entry is skipped. Short aliases (`opus`) name their resolved model.
-models_parse_claude_init :: proc(text: string, out: ^[dynamic]Model_Entry, allocator := context.allocator) -> bool {
+// The body of Claude's answer to the `initialize` request. Temp memory.
+@(private = "file")
+models_claude_init_response :: proc(text: string) -> (body: json.Object, ok: bool) {
 	rest := text
 	for line in strings.split_lines_iterator(&rest) {
 		if !strings.contains(line, `"control_response"`) do continue
@@ -174,18 +202,33 @@ models_parse_claude_init :: proc(text: string, out: ^[dynamic]Model_Entry, alloc
 		if jerr != .None do continue
 		root, is_obj := val.(json.Object)
 		if !is_obj || json_obj_str(root, "type", "") != "control_response" do continue
-		resp_v, has_r := root["response"]
-		if !has_r do continue
-		resp, is_ro := resp_v.(json.Object)
+		resp, is_ro := root["response"].(json.Object)
 		if !is_ro do continue
-		inner_v, has_i := resp["response"]
-		if !has_i do continue
-		inner, is_io := inner_v.(json.Object)
-		if !is_io do continue
-		mv, has_m := inner["models"]
-		if !has_m do continue
-		marr, is_arr := mv.(json.Array)
-		if !is_arr do continue
+		body, ok = resp["response"].(json.Object)
+		if ok && "models" in body do return body, true
+	}
+	return nil, false
+}
+
+// True only when Claude says so: no token, no email, and its own API rather than a cloud's. It
+// still lists a generic set of models then.
+models_claude_signed_out :: proc(text: string) -> bool {
+	body, ok := models_claude_init_response(text)
+	if !ok do return false
+	acct, is_o := body["account"].(json.Object)
+	if !is_o do return false
+	return json_obj_str(acct, "tokenSource", "") == "none" && json_obj_str(acct, "apiProvider", "") == "firstParty" &&
+		len(json_obj_str(acct, "email", "")) == 0 && json_obj_str(acct, "apiKeySource", "none") == "none"
+}
+
+// Claude: NDJSON output of `claude -p --input-format stream-json --output-format stream-json`
+// after an `initialize` control request. Models without `overflow` are the picker list; the
+// `default` pseudo-entry is skipped. Short aliases (`opus`) name their resolved model.
+models_parse_claude_init :: proc(text: string, out: ^[dynamic]Model_Entry, allocator := context.allocator) -> bool {
+	inner, answered := models_claude_init_response(text)
+	if answered {
+		marr, is_arr := inner["models"].(json.Array)
+		if !is_arr do return false
 		start := len(out)
 		for item in marr {
 			m, is_mo := item.(json.Object)
@@ -252,6 +295,50 @@ models_parse_codex_cache :: proc(text: string, out: ^[dynamic]Model_Entry, alloc
 		})
 	}
 	return len(out) > start
+}
+
+// Codex: the lines `codex app-server` writes for account/read (id 2) and model/list (id 3), in
+// either order.
+models_parse_codex_appserver :: proc(text: string, out: ^[dynamic]Model_Entry, allocator := context.allocator) -> (listed, signed_out: bool) {
+	start := len(out)
+	rest := text
+	for line in strings.split_lines_iterator(&rest) {
+		if !strings.contains(line, `"result"`) do continue
+		val, jerr := json.parse_string(line, allocator = context.temp_allocator)
+		if jerr != .None do continue
+		root, is_obj := val.(json.Object)
+		if !is_obj do continue
+		res, is_r := root["result"].(json.Object)
+		if !is_r do continue
+		switch json_obj_int(root, "id", 0) {
+		case 2:
+			_, has_account := res["account"].(json.Object)
+			signed_out = !has_account && json_obj_bool(res, "requiresOpenaiAuth", false)
+		case 3:
+			data, is_a := res["data"].(json.Array)
+			if !is_a do continue
+			for item in data {
+				m, is_o := item.(json.Object)
+				if !is_o do continue
+				slug := json_obj_str(m, "model", json_obj_str(m, "id", ""))
+				if len(slug) == 0 do continue
+				name := json_obj_str(m, "displayName", slug)
+				efforts: Effort_Set
+				if levels, is_la := m["supportedReasoningEfforts"].(json.Array); is_la {
+					for l in levels {
+						lo, is_lo := l.(json.Object)
+						if !is_lo do continue
+						if e, ok_e := effort_parse(json_obj_str(lo, "reasoningEffort", "")); ok_e do efforts += {e}
+					}
+				}
+				append(out, Model_Entry{
+					id = strings.clone(slug, allocator), label = strings.clone(name, allocator), short = strings.clone(name, allocator),
+					provider = .Codex, listed = !json_obj_bool(m, "hidden", false), efforts = efforts,
+				})
+			}
+		}
+	}
+	return len(out) > start, signed_out
 }
 
 // Strips a trailing effort suffix: "gemini-4-neon-high" -> "gemini-4-neon". Other suffixes
@@ -359,6 +446,8 @@ model_status_name :: proc(s: Model_Provider_Status) -> string {
 	case .Ok:          return "ok"
 	case .Empty:       return "empty"
 	case .Unavailable: return "unavailable"
+	case .Signed_Out:  return "signed_out"
+	case .Failed:      return "failed"
 	}
 	return "unknown"
 }
@@ -369,18 +458,22 @@ model_status_parse :: proc(s: string) -> Model_Provider_Status {
 	case "ok":          return .Ok
 	case "empty":       return .Empty
 	case "unavailable": return .Unavailable
+	case "signed_out":  return .Signed_Out
+	case "failed":      return .Failed
 	}
 	return .Unknown
 }
 
 models_cache_encode :: proc(b: ^Model_Bank, allocator := context.allocator) -> string {
 	sb := strings.builder_make(allocator)
-	fmt.sbprintf(&sb, `{{"version":2,"fetched_at":%d,"providers":{{`, b.fetched_at)
+	fmt.sbprintf(&sb, `{{"version":%d,"fetched_at":%d,"providers":{{`, STORE_VERSION[.Model_Cache], b.fetched_at)
 	for p, pi in Agent_Provider {
 		if pi > 0 do strings.write_byte(&sb, ',')
 		json_write_str(&sb, provider_name(p))
 		strings.write_string(&sb, `:{"status":`)
 		json_write_str(&sb, model_status_name(b.status[p]))
+		// Added to version 2: an older Diri skips them and goes by the date at the top.
+		if src := b.src[p]; p != .Acp && src != {} do fmt.sbprintf(&sb, `,"fetched_at":%d,"account":"%x","cli":"%x"`, src.fetched_at, src.account, src.cli)
 		strings.write_string(&sb, `,"models":[`)
 		first := true
 		for i in 0 ..< b.count {
@@ -419,24 +512,24 @@ models_cache_encode :: proc(b: ^Model_Bank, allocator := context.allocator) -> s
 }
 
 models_cache_decode :: proc(text: string, allocator := context.allocator) -> (b: ^Model_Bank, ok: bool) {
-	val, jerr := json.parse_string(text, allocator = context.temp_allocator)
-	if jerr != .None do return nil, false
-	root, is_obj := val.(json.Object)
-	version := is_obj ? json_obj_int(root, "version", 0) : 0
-	if version != 1 && version != 2 do return nil, false
-	pv, has_p := root["providers"]
-	if !has_p do return nil, false
-	provs, is_po := pv.(json.Object)
+	root, _ := store_parse(.Model_Cache, transmute([]u8)text)
+	provs, is_po := root["providers"].(json.Object)
 	if !is_po do return nil, false
 	per: [Agent_Provider][dynamic]Model_Entry
 	status: [Agent_Provider]Model_Provider_Status
+	src: [Agent_Provider]Model_Source
+	dated := json_obj_i64(root, "fetched_at", 0)
 	for p in Agent_Provider {
+		src[p].fetched_at = dated
 		per[p] = make([dynamic]Model_Entry, 0, 16, context.temp_allocator)
 		v, has := provs[provider_name(p)]
 		if !has do continue
 		obj, is_o := v.(json.Object)
 		if !is_o do continue
 		status[p] = model_status_parse(json_obj_str(obj, "status", ""))
+		src[p].fetched_at = json_obj_i64(obj, "fetched_at", dated)
+		src[p].account, _ = strconv.parse_u64_of_base(json_obj_str(obj, "account", ""), 16)
+		src[p].cli, _ = strconv.parse_u64_of_base(json_obj_str(obj, "cli", ""), 16)
 		mv, has_m := obj["models"]
 		if !has_m do continue
 		marr, is_a := mv.(json.Array)
@@ -461,18 +554,17 @@ models_cache_decode :: proc(text: string, allocator := context.allocator) -> (b:
 			append(&per[p], e)
 		}
 	}
-	// A version 1 cache has no effort levels: keep its models but refresh on first use.
-	return model_bank_build(&per, status, version == 1 ? 0 : json_obj_i64(root, "fetched_at", 0), allocator), true
+	b = model_bank_build(&per, status, dated, allocator)
+	b.src = src
+	return b, true
 }
 
-@(private = "file")
 models_cache_path :: proc() -> string {
 	return fmt.tprintf("%s/model-cache.json", diri_ensure_data_dir())
 }
 
 // ── Catalog access ──────────────────────────────────────────────────────────
 
-@(private = "file")
 models_bank :: proc() -> ^Model_Bank {
 	if b := sync.atomic_load(&g_model_bank); b != nil do return b
 	sync.mutex_lock(&g_model_bank_mu)
@@ -480,6 +572,7 @@ models_bank :: proc() -> ^Model_Bank {
 	if g_model_bank != nil do return g_model_bank
 	b: ^Model_Bank
 	when ODIN_TEST {
+		if shared := sync.atomic_load(&g_model_bank_threads); shared != nil do return shared
 		// Tests run against fixed fixtures of the real source formats, never this machine's CLIs.
 		b = models_fixture_bank(runtime.heap_allocator())
 	} else {
@@ -525,8 +618,16 @@ g_model_acp_later: bool
 @(private = "file") g_model_acp_found:  [dynamic]Model_Entry // heap, from models_acp_work to models_acp_done
 @(private = "file") g_model_acp_status: Model_Provider_Status
 
+@(private = "file") g_model_acp_looking: bool // main thread: one look at a time
+
 models_check_acp :: proc() {
-	when !ODIN_TEST do diri_os_dispatch_async_bg(models_acp_work, models_acp_done, nil)
+	when ODIN_TEST {
+		_ = models_reload_acp()
+	} else {
+		if g_model_acp_looking do return
+		g_model_acp_looking = true
+		diri_os_dispatch_async_bg(models_acp_work, models_acp_done, nil)
+	}
 }
 
 @(private = "file")
@@ -546,8 +647,9 @@ models_acp_work :: proc "c" (_: rawptr) {
 models_acp_done :: proc "c" (_: rawptr) {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
+	g_model_acp_looking = false
 	if models_apply_acp(g_model_acp_found[:], g_model_acp_status) {
-		g_app.assistant_mode = model_index_by_id(model_selected_id())
+		models_cache_save()
 		diri_os_request_render()
 	}
 	for e in g_model_acp_found {
@@ -559,8 +661,8 @@ models_acp_done :: proc "c" (_: rawptr) {
 	g_model_acp_found = nil
 }
 
-// Picker open: re-detect ACP agents (stats only), so an agent installed a minute ago is pickable
-// now. Main thread.
+// Re-detects ACP agents here and now (stats only). Opening a picker uses models_check_acp instead,
+// which never holds up the frame. Main thread.
 models_reload_acp :: proc() -> bool {
 	found := make([dynamic]Model_Entry, 0, 8, context.temp_allocator)
 	status := acp_catalog_probe(&found)
@@ -591,15 +693,7 @@ models_apply_acp :: proc(found: []Model_Entry, status: Model_Provider_Status) ->
 // A new bank: `old` with these ACP agents. The old one stays alive: specs handed out point into it.
 @(private = "file")
 models_bank_with_acp :: proc(old: ^Model_Bank, acp: []Model_Entry, acp_status: Model_Provider_Status) -> ^Model_Bank {
-	per: [Agent_Provider][dynamic]Model_Entry
-	for p in Agent_Provider {
-		per[p] = make([dynamic]Model_Entry, 0, 16, context.temp_allocator)
-		if p != .Acp do model_bank_entries(old, p, &per[p])
-	}
-	status := old.status
-	status[.Acp] = acp_status
-	append(&per[.Acp], ..acp)
-	return model_bank_build(&per, status, old.fetched_at, runtime.heap_allocator())
+	return model_bank_with(old, .Acp, acp, acp_status, old.src[.Acp], runtime.heap_allocator())
 }
 
 // Tests that run whole app frames swap the bank (the picker re-detects ACP agents) and put it back.
@@ -618,10 +712,6 @@ model_catalog_slice :: proc() -> []Model_Spec {
 
 model_provider_status :: proc(p: Agent_Provider) -> Model_Provider_Status {
 	return models_bank().status[p]
-}
-
-models_refresh_in_flight :: proc() -> bool {
-	return g_model_refresh_in_flight
 }
 
 // Index of `id` in the picker list, or -1 when it is not a pickable model.
@@ -647,7 +737,11 @@ model_infer_provider :: proc(id: string) -> Agent_Provider {
 		return .Codex
 	}
 	if strings.has_prefix(low, "gemini") do return .Gemini
-	if strings.has_prefix(low, ACP_MODEL_PREFIX) do return .Acp // acp_catalog.odin
+	if strings.has_prefix(low, "grok") || strings.has_prefix(low, "composer-") do return .Grok
+	if strings.has_prefix(low, ACP_MODEL_PREFIX) {
+		if grok_is_legacy_model_id(id) do return .Grok
+		return .Acp // acp_catalog.odin
+	}
 	return .Claude
 }
 
@@ -679,6 +773,11 @@ model_intern :: proc(id: string) -> string {
 // label is the raw ID (never another model's name). Empty means DEFAULT_MODEL_ID.
 model_spec_by_id :: proc(id_in: string) -> Model_Spec {
 	id := len(id_in) > 0 ? id_in : DEFAULT_MODEL_ID
+	// Existing Cursor / Grok Build ACP threads ("acp:cursor", "acp:cursor/<m>", "acp:grok-build/<m>")
+	// route seamlessly through the native Grok Build provider.
+	if grok_is_legacy_model_id(id) {
+		id = grok_normalize_legacy_model_id(id)
+	}
 	if p, is_def := model_cli_default_provider(id); is_def do return model_cli_default_spec(p)
 	b := models_bank()
 	for i in 0 ..< b.count {
@@ -718,22 +817,14 @@ model_select_id :: proc(app: ^App_State, id_in: string) {
 	n := min(len(id), len(g_model_sel_buf))
 	copy(g_model_sel_buf[:n], id[:n])
 	g_model_sel_len = n
-	app.assistant_mode = model_index_by_id(model_selected_id())
 }
 
 // The model the composer will send with: the picked entry, or the raw selected ID.
 model_current :: proc(app: ^App_State) -> Model_Spec {
-	cat := model_catalog_slice()
-	sel := model_selected_id()
-	if app.assistant_mode >= 0 && app.assistant_mode < len(cat) && cat[app.assistant_mode].id == sel {
-		s := cat[app.assistant_mode]
-		if s.provider == .Acp do s.efforts = acp_model_efforts(s.id)
-		return s
-	}
-	return model_spec_by_id(sel)
+	return model_spec_by_id(model_selected_id())
 }
 
-// ── Background refresh ──────────────────────────────────────────────────────
+// ── Running the CLIs ─────────────────────────────────────────────────────────
 
 // Runs `cmd` with `stdin_text` on stdin and composed child PATH; returns stdout. Kills it after `timeout`.
 models_run_capture :: proc(cmd: []string, stdin_text: string, cwd: string, bin_dir: string, timeout: time.Duration) -> (string, bool) {
@@ -742,9 +833,10 @@ models_run_capture :: proc(cmd: []string, stdin_text: string, cwd: string, bin_d
 	return out, ok
 }
 
-// Runs `cmd` (with `env`, or Diri's own when nil) and returns its stdout and exit code; ok=false
-// when it couldn't start or ran past `timeout` and was killed. Background threads.
-run_capture_timed :: proc(cmd: []string, stdin_text: string, cwd: string, env: []string, timeout: time.Duration) -> (out: string, code: int, ok: bool) {
+// Runs `cmd` (with `env`, or Diri's own when nil) and returns its stdout (and, with `with_err`, its
+// stderr) and exit code; ok=false when it couldn't start or ran past `timeout` and was killed.
+// Background threads.
+run_capture_timed :: proc(cmd: []string, stdin_text: string, cwd: string, env: []string, timeout: time.Duration, with_err := false) -> (out: string, code: int, ok: bool) {
 	seq := sync.atomic_add(&g_model_probe_seq, 1)
 	out_path := fmt.tprintf("%s/model-probe-%d-%d.out", diri_ensure_data_dir(), time.to_unix_nanoseconds(time.now()), seq)
 	out_f, cerr := os.create(out_path)
@@ -755,7 +847,7 @@ run_capture_timed :: proc(cmd: []string, stdin_text: string, cwd: string, env: [
 		os.close(out_f)
 		return
 	}
-	h, serr := proc_start(os.Process_Desc{command = cmd, working_dir = cwd, env = env, stdin = in_r, stdout = out_f})
+	h, serr := proc_start(os.Process_Desc{command = cmd, working_dir = cwd, env = env, stdin = in_r, stdout = out_f, stderr = with_err ? out_f : nil})
 	os.close(in_r)
 	os.close(out_f)
 	if serr != nil {
@@ -775,152 +867,61 @@ run_capture_timed :: proc(cmd: []string, stdin_text: string, cwd: string, env: [
 	return string(data), st.exit_code, true
 }
 
-CLAUDE_INIT_REQUEST :: `{"type":"control_request","request_id":"diri-models","request":{"subtype":"initialize"}}` + "\n"
-
-models_probe_claude :: proc(out: ^[dynamic]Model_Entry) -> Model_Provider_Status {
-	bin := cli_find_bin("claude", wait_shell = true)
-	if len(bin) == 0 do return .Unavailable
-	// No hooks, MCP servers or session file: this only asks the CLI which models it offers.
-	text, ok := models_run_capture(
-		{bin, "-p", "--no-session-persistence", "--strict-mcp-config", "--settings", `{"disableAllHooks":true}`,
-		 "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"},
-		CLAUDE_INIT_REQUEST, diri_ensure_data_dir(), filepath.dir(bin), MODEL_PROBE_TIMEOUT,
-	)
-	if !ok do return .Empty
-	return models_parse_claude_init(text, out, context.temp_allocator) ? .Ok : .Empty
-}
-
-@(private = "file")
-models_probe_codex :: proc(out: ^[dynamic]Model_Entry) -> Model_Provider_Status {
-	home := os.get_env("HOME", context.temp_allocator)
-	data, err := os.read_entire_file_from_path(fmt.tprintf("%s/.codex/models_cache.json", home), context.temp_allocator)
-	if err != nil do return len(cli_find_bin("codex", wait_shell = true)) > 0 ? .Empty : .Unavailable
-	return models_parse_codex_cache(string(data), out, context.temp_allocator) ? .Ok : .Empty
-}
-
-@(private = "file")
-models_probe_agy :: proc(out: ^[dynamic]Model_Entry) -> Model_Provider_Status {
-	bin := cli_find_bin("agy", wait_shell = true)
-	if len(bin) == 0 do return .Unavailable
-	text, ok := models_run_capture({bin, "models"}, "", diri_ensure_data_dir(), filepath.dir(bin), MODEL_PROBE_TIMEOUT)
-	if !ok do return .Empty
-	return models_parse_agy_list(text, out, context.temp_allocator) ? .Ok : .Empty
-}
-
-@(private = "file")
-models_refresh_work :: proc "c" (_: rawptr) {
-	context = runtime.default_context()
-	defer free_all(context.temp_allocator)
-	prev := models_bank()
-	per: [Agent_Provider][dynamic]Model_Entry
-	status: [Agent_Provider]Model_Provider_Status
-	for p in Agent_Provider do per[p] = make([dynamic]Model_Entry, 0, 32, context.temp_allocator)
-	status[.Claude] = models_probe_claude(&per[.Claude])
-	status[.Codex] = models_probe_codex(&per[.Codex])
-	status[.Gemini] = models_probe_agy(&per[.Gemini])
-	status[.Acp] = acp_catalog_probe(&per[.Acp]) // acp_catalog.odin: stats only
-	if m, has := acp_manifest_by_id("opencode"); has {
-		if bin := acp_find_agent_bin(m, acp_search_dirs()); len(bin) > 0 {
-			def_model := opencode_config_default_model(os.get_env("HOME", context.temp_allocator))
-			if text, ok := models_run_capture({bin, "models", "--verbose"}, "", diri_ensure_data_dir(), filepath.dir(bin), MODEL_PROBE_TIMEOUT); ok && len(text) > 0 {
-				acp_models_keep_opencode_verbose(m.id, text, def_model)
-			} else if text2, ok2 := models_run_capture({bin, "models"}, "", diri_ensure_data_dir(), filepath.dir(bin), MODEL_PROBE_TIMEOUT); ok2 {
-				acp_models_keep_lines(m.id, text2)
-			}
-		}
-	}
-	if m, has := acp_manifest_by_id("pi"); has {
-		if bin := acp_find_agent_bin(m, acp_search_dirs()); len(bin) > 0 {
-			pi_models_probe(bin)
-		}
-	}
-	for p in Agent_Provider {
-		// A failed probe keeps the last real list rather than blanking the picker.
-		if status[p] == .Empty && prev.status[p] == .Ok {
-			model_bank_entries(prev, p, &per[p])
-			status[p] = .Ok
-		}
-	}
-	b := model_bank_build(&per, status, time.to_unix_seconds(time.now()), runtime.heap_allocator())
-	path := models_cache_path()
-	tmp := fmt.tprintf("%s.tmp", path)
-	if os.write_entire_file(tmp, models_cache_encode(b, context.temp_allocator)) == nil {
-		_ = os.rename(tmp, path)
-	}
-	g_model_refresh_result = b
-}
-
-@(private = "file")
-models_refresh_done :: proc "c" (_: rawptr) {
-	context = runtime.default_context()
-	g_model_refresh_in_flight = false
-	if b := g_model_refresh_result; b != nil {
-		g_model_refresh_result = nil
-		sync.atomic_store(&g_model_bank, b)
-		g_app.assistant_mode = model_index_by_id(model_selected_id())
-	}
-	if g_model_refresh_again {
-		g_model_refresh_again = false
-		models_refresh_maybe(force = true)
-	}
-	diri_os_request_render()
-}
-
-models_bank_has_missing_primary :: proc(b: ^Model_Bank) -> bool {
-	if b == nil do return true
-	for p in ([3]Agent_Provider{.Claude, .Codex, .Gemini}) {
-		if b.status[p] != .Ok do return true
-	}
-	return false
-}
-
-// Starts a background refresh when the cache is older than its TTL (or a primary provider was
-// missing on the last cached probe), at most one at a time and not more often than
-// MODEL_RETRY_SECS. `force` (a CLI just changed) skips both waits, running right after a refresh
-// already under way. Main thread only; never blocks.
-models_refresh_maybe :: proc(force := false) {
-	when ODIN_TEST {
-		return
-	}
-	codex_update_check_maybe() // codex_update.odin
-	if g_model_refresh_in_flight {
-		if force do g_model_refresh_again = true
-		return
-	}
-	now := time.to_unix_seconds(time.now())
-	if !force && now - g_model_refresh_last_attempt < MODEL_RETRY_SECS do return
-	b := models_bank()
-	opencode_stale := model_index_by_id("acp:opencode") >= 0 && acp_models_needs_refresh("opencode")
-	pi_stale := model_index_by_id("acp:pi") >= 0 && acp_models_needs_refresh("pi")
-	if !force && !opencode_stale && !pi_stale && !models_bank_has_missing_primary(b) && b.fetched_at > 0 && now >= b.fetched_at && now - b.fetched_at < MODEL_CACHE_TTL_SECS do return
-	g_model_refresh_last_attempt = now
-	g_model_refresh_in_flight = true
-	diri_os_dispatch_async_bg(models_refresh_work, models_refresh_done, nil)
-}
-
 // ── Picker notes for providers without models ───────────────────────────────
 
-@(private = "file")
 model_provider_title :: proc(p: Agent_Provider) -> string {
 	switch p {
 	case .Claude: return "Claude"
 	case .Codex:  return "Codex"
 	case .Gemini: return "Gemini"
+	case .Grok:   return "Grok Build"
 	case .Acp:    return "Other agents"
 	}
 	return ""
 }
 
+// The note as a row in a picker. Signed out, it is the way to sign in.
+model_row_note :: proc(p: Agent_Provider) -> string {
+	if model_can_sign_in(p) do return fmt.tprintf("Sign in to %s", model_provider_title(p))
+	return model_provider_note(p, model_provider_status(p))
+}
+
+model_can_sign_in :: proc(p: Agent_Provider) -> bool {return model_provider_status(p) == .Signed_Out}
+
+// Runs the CLI's own sign-in in a terminal tab. Its models are there the next time a picker opens.
+model_sign_in :: proc(app: ^App_State, p: Agent_Provider) {
+	cmd := ""
+	#partial switch p {
+	case .Claude:
+		if a := accounts_find(&g_accounts_view.store, accounts_view_active(p)); a != nil && !a.builtin {
+			// A login Diri keeps: Settings > Accounts signs in to that one.
+			for app.beh.overlay_count > 0 do behavior_dismiss_top(&app.beh)
+			app.settings_tab = .Accounts
+			_ = behavior_open_overlay(&app.beh, Overlay_Layer{id = ID_SETTINGS_DIALOG, kind = .Modal})
+			return
+		}
+		cmd = "claude auth login"
+	case .Codex:  cmd = "codex login"
+	case .Gemini: cmd = "agy login"
+	case: return
+	}
+	replace_str(&g_accounts_view.pending_signin, cmd)
+	accounts_open_signin(app)
+}
+
 model_provider_note :: proc(p: Agent_Provider, s: Model_Provider_Status) -> string {
 	switch s {
 	case .Ok:          return ""
-	case .Unknown:     return g_model_refresh_in_flight ? "Loading models" : "Models not loaded"
+	case .Unknown:     return models_loading(p) ? "Loading models" : "Models not loaded"
 	case .Empty:       return "No models found"
+	case .Signed_Out:  return "Not signed in"
+	case .Failed:      return "Couldn’t load models"
 	case .Unavailable:
 		switch p {
 		case .Claude: return "claude not installed"
 		case .Codex:  return "codex not installed"
 		case .Gemini: return "agy not installed"
+		case .Grok:   return "grok not installed"
 		case .Acp:    return "No other agents installed"
 		}
 	}
@@ -931,7 +932,7 @@ model_provider_note :: proc(p: Agent_Provider, s: Model_Provider_Status) -> stri
 models_picker_note_count :: proc() -> int {
 	b := models_bank()
 	n := 0
-	for p in Agent_Provider do if b.status[p] != .Ok && p != .Acp do n += 1
+	for p in Agent_Provider do if b.status[p] != .Ok && p != .Acp && !(p == .Grok && b.status[p] == .Unavailable) do n += 1
 	return n
 }
 
@@ -939,7 +940,7 @@ draw_model_picker_notes :: proc(dl: ^Draw_List, popup_r: Rect, first_row: int, t
 	b := models_bank()
 	row := first_row
 	for p in Agent_Provider {
-		if b.status[p] == .Ok || p == .Acp do continue // no installed ACP agent: nothing to say
+		if b.status[p] == .Ok || p == .Acp || (p == .Grok && b.status[p] == .Unavailable) do continue // no installed ACP/Grok agent: nothing to say
 		ir := Rect{popup_r.x + 6, popup_r.y + 6 + f32(row) * 32, popup_r.w - 12, 30}
 		logo := model_logo_for_provider(p)
 		draw_agent_logo(dl, logo, ir.x + 15.0, ir.y + 15.0, 13.5, th.text_muted)

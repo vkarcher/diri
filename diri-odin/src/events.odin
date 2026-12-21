@@ -22,6 +22,7 @@ import "core:time"
 // ═════════════════════════════════════════════════════════════════════════════
 
 EVENTS_DEFAULT_WEBHOOK_PORT :: 7463
+EVENTS_WEBHOOK_RETRY_MS :: i64(5000) // while another app has the port
 EVENTS_RATE_LIMIT_MAX       :: 120
 EVENTS_RATE_LIMIT_WINDOW_MS :: i64(60_000)
 EVENTS_LOG_MEM_CAP          :: 256
@@ -202,6 +203,7 @@ Event_Engine :: struct {
 	cua_events_last_ms:    i64,
 	webhook_running:       bool,
 	webhook_bound_port:    int,
+	webhook_try_ms:        i64, // when the loop asks for the port again if another app has it
 	slack_active:          bool,
 	slack_source_name:     string,
 	next_seq:              i64,
@@ -2416,7 +2418,7 @@ events_poll_command_source :: proc(d: ^Daemon, src: ^Event_Source, now_ms: i64) 
 
 // ── Lazy Lifecycle & Periodic Daemon Tick ────────────────────────────────────
 
-events_sync_lazy_transports :: proc(eng: ^Event_Engine) {
+events_sync_lazy_transports :: proc(eng: ^Event_Engine, tick := false) {
 	if eng.disable_spawn_in_tests do return
 	need_webhook := false
 	need_slack := false
@@ -2444,7 +2446,9 @@ events_sync_lazy_transports :: proc(eng: ^Event_Engine) {
 
 	want_port := eng.config.webhook_port > 0 ? eng.config.webhook_port : EVENTS_DEFAULT_WEBHOOK_PORT
 	if need_webhook {
-		if !eng.webhook_running || eng.webhook_bound_port != want_port {
+		now := diri_awake_ms()
+		if (!eng.webhook_running || eng.webhook_bound_port != want_port) && (!tick || now >= eng.webhook_try_ms) {
+			eng.webhook_try_ms = now + EVENTS_WEBHOOK_RETRY_MS
 			fd := diri_webhook_server_start(i32(want_port))
 			if fd >= 0 {
 				eng.webhook_running = true
@@ -2484,7 +2488,7 @@ events_sync_lazy_transports :: proc(eng: ^Event_Engine) {
 
 events_tick :: proc(d: ^Daemon) {
 	eng := &d.events
-	events_sync_lazy_transports(eng)
+	events_sync_lazy_transports(eng, tick = true)
 
 	// 1. Poll non-blocking loopback webhook listener
 	if eng.webhook_running {
@@ -2595,25 +2599,22 @@ events_poll_cua_watch_file :: proc(d: ^Daemon, now_ms: i64) -> int {
 	return dispatched
 }
 
-events_execute_outbound_reply :: proc(
+// The request a reply is sent with, on the temp allocator. No url: nowhere to send it.
+events_build_outbound :: proc(
 	d: ^Daemon,
-	source_name, action_kind, channel_or_url, thread_ts_or_ref, text: string,
-	allocator := context.temp_allocator,
-) -> (ok: bool, http_status: i32, resp_msg: string) {
+	source_name: string, action_kind: Outbound_Action, channel_or_url, thread_ts_or_ref, text: string,
+) -> (url, auth, extra, body: string) {
 	eng := &d.events
 	src: ^Event_Source = nil
 	if sidx := events_find_source_by_name(&eng.config, source_name); sidx >= 0 {
 		src = &eng.config.sources[sidx]
 	}
 
-	url := ""
-	auth := ""
-	extra := ""
 	body_sb: strings.Builder
 	strings.builder_init(&body_sb, context.temp_allocator)
 
 	switch action_kind {
-	case "slack_reply":
+	case .Slack_Reply:
 		url = "https://slack.com/api/chat.postMessage"
 		if src != nil {
 			bt := events_expand_env(src.bot_token, context.temp_allocator)
@@ -2629,7 +2630,7 @@ events_execute_outbound_reply :: proc(
 		json_write_str(&body_sb, text)
 		strings.write_byte(&body_sb, '}')
 
-	case "github_comment":
+	case .Github_Comment:
 		url = channel_or_url
 		if !strings.has_prefix(url, "http") && strings.contains(thread_ts_or_ref, "#") {
 			if hash := strings.index_byte(thread_ts_or_ref, '#'); hash > 0 {
@@ -2645,7 +2646,7 @@ events_execute_outbound_reply :: proc(
 		json_write_str(&body_sb, text)
 		strings.write_byte(&body_sb, '}')
 
-	case "linear_comment":
+	case .Linear_Comment:
 		url = len(channel_or_url) > 0 && strings.has_prefix(channel_or_url, "http") ? channel_or_url : "https://api.linear.app/graphql"
 		if src != nil {
 			tok := events_expand_env(src.api_token, context.temp_allocator)
@@ -2657,7 +2658,7 @@ events_execute_outbound_reply :: proc(
 		json_write_str(&body_sb, text)
 		strings.write_string(&body_sb, "}}")
 
-	case: // "webhook_post"
+	case .Webhook_Post:
 		url = channel_or_url
 		if len(url) == 0 && src != nil {
 			url = src.api_url
@@ -2675,36 +2676,32 @@ events_execute_outbound_reply :: proc(
 		strings.write_byte(&body_sb, '}')
 	}
 
-	if len(url) == 0 {
-		return false, -1, strings.clone("Missing target URL for outbound reply", allocator)
-	}
+	return url, auth, extra, strings.to_string(body_sb)
+}
 
-	body_str := strings.to_string(body_sb)
-	if eng.mock_http_post != nil {
-		st, r := eng.mock_http_post(url, auth, extra, body_str)
-		return (st >= 200 && st < 300), st, strings.clone(r, allocator)
+// Sends and waits for the answer, up to 15 s (tests; the service's loop uses events_outbound.odin).
+events_execute_outbound_reply :: proc(
+	d: ^Daemon,
+	source_name: string, action_kind: Outbound_Action, channel_or_url, thread_ts_or_ref, text: string,
+	allocator := context.temp_allocator,
+) -> (ok: bool, http_status: i32, resp_msg: string) {
+	url, auth, extra, body := events_build_outbound(d, source_name, action_kind, channel_or_url, thread_ts_or_ref, text)
+	if len(url) == 0 do return false, -1, strings.clone(OUTBOUND_NO_URL, allocator)
+	if d.events.mock_http_post != nil {
+		st, r := d.events.mock_http_post(url, auth, extra, body)
+		taken, why := outbound_taken(action_kind, st, r)
+		return taken, st, strings.clone(why, allocator)
 	}
-
-	resp_buf: [4096]u8
-	c_url := strings.clone_to_cstring(url, context.temp_allocator)
-	c_auth := strings.clone_to_cstring(auth, context.temp_allocator)
-	c_extra := strings.clone_to_cstring(extra, context.temp_allocator)
-	b_bytes := transmute([]u8)body_str
-	status := diri_http_post_json(c_url, c_auth, c_extra, raw_data(b_bytes), i32(len(b_bytes)), raw_data(resp_buf[:]), i32(len(resp_buf)))
-	r_str := ""
-	for i in 0 ..< len(resp_buf) {
-		if resp_buf[i] == 0 {
-			r_str = string(resp_buf[:i])
-			break
-		}
-	}
-	return (status >= 200 && status < 300), status, strings.clone(r_str, allocator)
+	st, r := outbound_post(url, auth, extra, body)
+	taken, why := outbound_taken(action_kind, st, r)
+	return taken, st, strings.clone(why, allocator)
 }
 
 events_request_reply :: proc(
 	d: ^Daemon,
-	thread_id, source_name, action_kind, target_label, channel_or_url, thread_ts_or_ref, draft_text: string,
+	thread_id, source_name: string, action_kind: Outbound_Action, target_label, channel_or_url, thread_ts_or_ref, draft_text: string,
 	allocator := context.temp_allocator,
+	client_fd: i32 = -1, // who is told when it is sent; result_json is then empty
 ) -> (result_json: string, ok: bool) {
 	eng := &d.events
 	now_ms := events_now_ms(eng)
@@ -2725,14 +2722,13 @@ events_request_reply :: proc(
 		}
 	}
 
-	eff_kind := len(action_kind) > 0 ? action_kind : "webhook_post"
 	eff_label := target_label
 	if len(eff_label) == 0 {
-		switch eff_kind {
-		case "slack_reply":    eff_label = fmt.tprintf("Reply to Slack %s", channel_or_url)
-		case "github_comment": eff_label = fmt.tprintf("Comment on GitHub %s", len(thread_ts_or_ref) > 0 ? thread_ts_or_ref : channel_or_url)
-		case "linear_comment": eff_label = fmt.tprintf("Comment on Linear %s", thread_ts_or_ref)
-		case:                  eff_label = fmt.tprintf("POST to %s", len(eff_source) > 0 ? eff_source : channel_or_url)
+		switch action_kind {
+		case .Slack_Reply:    eff_label = fmt.tprintf("Reply to Slack %s", channel_or_url)
+		case .Github_Comment: eff_label = fmt.tprintf("Comment on GitHub %s", len(thread_ts_or_ref) > 0 ? thread_ts_or_ref : channel_or_url)
+		case .Linear_Comment: eff_label = fmt.tprintf("Comment on Linear %s", thread_ts_or_ref)
+		case .Webhook_Post:   eff_label = fmt.tprintf("POST to %s", len(eff_source) > 0 ? eff_source : channel_or_url)
 		}
 	}
 
@@ -2744,7 +2740,7 @@ events_request_reply :: proc(
 			id               = aid,
 			thread_id        = strings.clone(thread_id),
 			source_name      = strings.clone(eff_source),
-			action_kind      = strings.clone(eff_kind),
+			action_kind      = action_kind,
 			target_label     = strings.clone(eff_label),
 			channel_or_url   = strings.clone(channel_or_url),
 			thread_ts_or_ref = strings.clone(thread_ts_or_ref),
@@ -2768,7 +2764,15 @@ events_request_reply :: proc(
 	}
 
 	// Untainted + Auto_Send: execute immediately
-	sent_ok, http_st, resp_msg := events_execute_outbound_reply(d, eff_source, eff_kind, channel_or_url, thread_ts_or_ref, draft_text, context.temp_allocator)
+	if client_fd >= 0 && eng.mock_http_post == nil {
+		events_outbound_start(d, client_fd, "", eff_source, action_kind, channel_or_url, thread_ts_or_ref, draft_text)
+		return "", true
+	}
+	sent_ok, http_st, resp_msg := events_execute_outbound_reply(d, eff_source, action_kind, channel_or_url, thread_ts_or_ref, draft_text, context.temp_allocator)
+	return events_reply_result_json(sent_ok, http_st, resp_msg, allocator), sent_ok
+}
+
+events_reply_result_json :: proc(sent_ok: bool, http_st: i32, resp_msg: string, allocator := context.temp_allocator) -> string {
 	sb: strings.Builder
 	strings.builder_init(&sb, allocator)
 	strings.write_string(&sb, "{\"status\":")
@@ -2776,26 +2780,43 @@ events_request_reply :: proc(
 	fmt.sbprintf(&sb, ",\"http_status\":%d,\"response\":", http_st)
 	json_write_str(&sb, resp_msg)
 	strings.write_byte(&sb, '}')
-	return strings.to_string(sb), sent_ok
+	return strings.to_string(sb)
 }
 
-events_approve_pending_action :: proc(d: ^Daemon, approval_id: string, edited_draft: string = "", has_edit: bool = false) -> (ok: bool, err_msg: string) {
+events_approve_pending_action :: proc(d: ^Daemon, approval_id: string, edited_draft: string = "", has_edit: bool = false, client_fd: i32 = -1) -> (ok: bool, err_msg: string, later: bool) {
 	pidx := store_find_pending_approval(&d.state, approval_id)
-	if pidx < 0 do return false, "Pending approval not found"
+	if pidx < 0 do return false, "Pending approval not found", false
 	pa := &d.state.pending_approvals[pidx]
-	// Sending blocks the daemon, so a second click waits here until the first one is done.
+	if events_outbound_busy(approval_id) { // clicked again while it is being sent
+		if has_edit && edited_draft != pa.draft_text do return false, "It is already being sent", false
+		return true, "", false
+	}
 	switch pa.status {
-	case .Approved:         return true, "" // already sent
-	case .Dismissed:        return false, "This reply was dismissed"
+	case .Approved:         return true, "", false // already sent
+	case .Dismissed:        return false, "This reply was dismissed", false
 	case .Pending, .Failed: // a failed one can be tried again
 	}
 	if has_edit {
 		delete(pa.draft_text)
 		pa.draft_text = strings.clone(edited_draft)
 	}
+	if client_fd >= 0 && d.events.mock_http_post == nil {
+		daemon_save_state(d) // the edited words
+		events_outbound_start(d, client_fd, pa.id, pa.source_name, pa.action_kind, pa.channel_or_url, pa.thread_ts_or_ref, pa.draft_text)
+		daemon_broadcast_state(d)
+		return true, "", true
+	}
 	sent_ok, http_st, resp_msg := events_execute_outbound_reply(
 		d, pa.source_name, pa.action_kind, pa.channel_or_url, pa.thread_ts_or_ref, pa.draft_text, context.temp_allocator,
 	)
+	ok, err_msg = events_approval_sent(d, approval_id, sent_ok, http_st, resp_msg)
+	return
+}
+
+events_approval_sent :: proc(d: ^Daemon, approval_id: string, sent_ok: bool, http_st: i32, resp_msg: string) -> (ok: bool, err_msg: string) {
+	pidx := store_find_pending_approval(&d.state, approval_id)
+	if pidx < 0 do return sent_ok, ""
+	pa := &d.state.pending_approvals[pidx]
 	if sent_ok {
 		pa.status = .Approved
 		delete(pa.error_msg)
@@ -2803,11 +2824,15 @@ events_approve_pending_action :: proc(d: ^Daemon, approval_id: string, edited_dr
 	} else {
 		pa.status = .Failed
 		delete(pa.error_msg)
-		pa.error_msg = fmt.aprintf("HTTP %d: %s", http_st, len(resp_msg) > 0 ? resp_msg : "request failed")
+		if http_st > 0 && (http_st < 200 || http_st >= 300) {
+			pa.error_msg = fmt.aprintf("HTTP %d: %s", http_st, len(resp_msg) > 0 ? resp_msg : "request failed")
+		} else {
+			pa.error_msg = strings.clone(len(resp_msg) > 0 ? resp_msg : OUTBOUND_UNSURE)
+		}
 	}
 	_ = events_record_log(
 		&d.events,
-		pa.source_name, pa.action_kind, sent_ok ? "reply.approved_sent" : "reply.approved_failed",
+		pa.source_name, OUTBOUND_ACTION_WIRE[pa.action_kind], sent_ok ? "reply.approved_sent" : "reply.approved_failed",
 		"owner", sent_ok ? "dispatched" : "failed", pa.target_label, pa.thread_id,
 		sent_ok ? "Approved outbound reply sent" : pa.error_msg, pa.draft_text,
 	)
@@ -2818,7 +2843,7 @@ events_approve_pending_action :: proc(d: ^Daemon, approval_id: string, edited_dr
 
 events_dismiss_pending_action :: proc(d: ^Daemon, approval_id: string) -> bool {
 	pidx := store_find_pending_approval(&d.state, approval_id)
-	if pidx < 0 do return false
+	if pidx < 0 || events_outbound_busy(approval_id) do return false
 	d.state.pending_approvals[pidx].status = .Dismissed
 	daemon_save_state(d)
 	daemon_broadcast_state(d)

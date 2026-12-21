@@ -60,6 +60,8 @@ Dterm :: struct {
 	restore_note: string,
 	// app connection
 	conn:       i32,
+	conn_links: int, // most links a snapshot for `conn` may carry (dterm_wire.odin)
+	conn_clusters: bool, // `conn` reads DTS3 snapshots: characters keep their combining marks
 	rx:         [dynamic]u8,
 	tx:         [dynamic]u8,
 	tin:        [dynamic]u8, // input the PTY hasn't taken yet
@@ -317,6 +319,9 @@ dt_load_index :: proc() {
 		if snap, serr := os.read_entire_file_from_path(dt_snap_path(id), context.temp_allocator); serr == nil {
 			scr, d1_off := d1h_snap_split(snap)
 			if dterm_snapshot_apply(t.ts, scr) && len(t.d1_sid) > 0 do t.d1_off = d1_off
+			// index.json's `cwd` was saved from dterm_live_cwd and may have been relocated across
+			// machines; clear any stale OSC-7 cwd from the binary snapshot until the new shell reports.
+			if !adopting && len(t.cwd) > 0 do t.ts.osc_cwd_len = 0
 		}
 		t.restore_note = strings.clone(rebooted ? "Restored after your Mac restarted. The output above is from before." : "Restored after Diri restarted. The output above is from before.")
 		fam_load(t, o, adopting) // dterm_family.odin
@@ -473,7 +478,7 @@ dt_send_snapshot :: proc(t: ^Dterm) {
 	dt_tx_cut(t)
 	t.lagging = false
 	buf := make([dynamic]u8, 0, 64 * 1024, context.temp_allocator)
-	dterm_snapshot_encode(t.ts, &buf)
+	dterm_snapshot_encode(t.ts, &buf, t.conn_links, t.conn_clusters)
 	dt_send(t, .Snapshot, buf[:])
 	if t.exited && !t.running {
 		code := t.exit_code
@@ -573,8 +578,12 @@ dt_resize :: proc(t: ^Dterm, want_cols, want_rows: int) {
 
 @(private = "file")
 dt_end :: proc(t: ^Dterm) {
+	program := t.d1 == nil && t.running && term_runs(term_running(t.ts)) // term_running.odin
 	d1h_kill(t)
-	if t.ts != nil && t.ts.pid > 0 && !t.ts.exited do diri_proc_kill_group(t.ts.pid)
+	if t.ts != nil && t.ts.pid > 0 && !t.ts.exited {
+		if program do dterm_end_tree(t.ts.pid)
+		else do diri_proc_kill_group(t.ts.pid)
+	}
 	for i in 0 ..< len(g_dterm.terms) {
 		if g_dterm.terms[i] == t {
 			sync.mutex_lock(&g_dterm.mu)
@@ -746,6 +755,8 @@ dt_attach :: proc(fd: i32, o: json.Object) -> bool {
 	}
 	if t.conn >= 0 do dt_drop_conn(t) // one controller: the newest connection wins
 	t.conn = fd
+	t.conn_links = clamp(json_obj_int(o, "links", DTERM_LINKS_COMPAT), DTERM_LINKS_COMPAT, TERM_MAX_HYPERLINKS)
+	t.conn_clusters = json_obj_int(o, "clusters", 0) >= 1
 	if !keep_size do phone_term_mac_resize(t) // phone_term.odin: an attach brings the Mac's size too
 	t.closed = false
 	if _, has := o["closed"]; has do t.closed = json_obj_bool(o, "closed", false)
@@ -790,6 +801,11 @@ dt_request :: proc(o: json.Object) -> string {
 		json_write_str(&sb, t != nil ? dterm_plain_text(t.ts, context.temp_allocator) : "")
 		if t != nil && t.ts.use_alt do dterm_screen_json(&sb, t.ts) // what a full-screen program shows
 		fmt.sbprintf(&sb, `,"pid":%d,"cols":%d,"rows":%d}`, dterm_child_pid(t), t != nil ? t.ts.primary.cols : 0, t != nil ? t.ts.primary.rows : 0)
+	case "term_running":
+		return dterm_running_reply(o) // term_running.odin
+	case "term_flush": // machine_backup.odin: flush index.json and every .snap before archiving
+		dterm_save_all()
+		strings.write_string(&sb, `{"ev":"term_flush","ok":true}`)
 	case:
 		return fam_request(o) // dterm_family.odin
 	}
@@ -799,18 +815,18 @@ dt_request :: proc(o: json.Object) -> string {
 dterm_plain_text :: proc(ts: ^Term_Session, allocator := context.allocator) -> string {
 	if ts == nil do return ""
 	sb := strings.builder_make(allocator)
-	line_out :: proc(sb: ^strings.Builder, cells: []Term_Cell) {
+	line_out :: proc(sb: ^strings.Builder, ts: ^Term_Session, cells: []Term_Cell) {
 		end := len(cells)
 		for end > 0 && (cells[end - 1].ch == ' ' || cells[end - 1].ch == 0) do end -= 1
 		for c in cells[:end] {
 			if c.wide_cont do continue
-			strings.write_rune(sb, c.ch == 0 ? ' ' : c.ch)
+			term_write_cell_rune(sb, ts, c.ch == 0 ? ' ' : c.ch)
 		}
 		strings.write_byte(sb, '\n')
 	}
-	for &l in ts.sb_lines do line_out(&sb, l[:])
+	for &l in ts.sb_lines do line_out(&sb, ts, l[:])
 	sc := &ts.primary
-	for r in 0 ..< sc.rows do line_out(&sb, sc.cells[r * sc.cols:(r + 1) * sc.cols])
+	for r in 0 ..< sc.rows do line_out(&sb, ts, sc.cells[r * sc.cols:(r + 1) * sc.cols])
 	return strings.to_string(sb)
 }
 
@@ -818,7 +834,7 @@ dterm_plain_text :: proc(ts: ^Term_Session, allocator := context.allocator) -> s
 dterm_screen_json :: proc(sb: ^strings.Builder, ts: ^Term_Session) {
 	txt := strings.builder_make(context.temp_allocator)
 	for r in 0 ..< ts.alt.rows {
-		for c in ts.alt.cells[r * ts.alt.cols:(r + 1) * ts.alt.cols] do if !c.wide_cont do strings.write_rune(&txt, c.ch == 0 ? ' ' : c.ch)
+		for c in ts.alt.cells[r * ts.alt.cols:(r + 1) * ts.alt.cols] do if !c.wide_cont do term_write_cell_rune(&txt, ts, c.ch == 0 ? ' ' : c.ch)
 		strings.write_byte(&txt, '\n')
 	}
 	strings.write_string(sb, `,"screen":`)
@@ -1076,6 +1092,7 @@ dt_loop :: proc(_: ^thread.Thread) {
 		}
 		if len(pending) > 0 do timeout = timeout < 0 ? 1000 : min(timeout, 1000)
 		if len(g_dterm_reap) > 0 do timeout = timeout < 0 ? 1000 : min(timeout, 1000)
+		if due := dterm_ending_due(); due > 0 do timeout = timeout < 0 ? i32(max(0, due - now)) : min(timeout, i32(max(0, due - now)))
 		timeout = phone_term_timeout(now, timeout) // phone_term.odin
 		_ = posix.poll(raw_data(pfds), posix.nfds_t(len(pfds)), timeout)
 
@@ -1192,6 +1209,7 @@ dt_loop :: proc(_: ^thread.Thread) {
 		fam_pump() // requests from the daemon's main thread, and the list it publishes
 		phone_term_tick(now) // phone_term.odin: requests from phones, and status for their list
 		if g_dterm.index_dirty do dt_write_index()
+		dterm_ending_tick(now)
 		ri := 0
 		for ri < len(g_dterm_reap) {
 			code: i32
@@ -1346,6 +1364,7 @@ dterm_service_stop :: proc(kill: bool) {
 	dt_wake()
 	thread.join(g_dterm.th)
 	thread.destroy(g_dterm.th)
+	dterm_ending_tick(0, all = true)
 	for t in g_dterm.terms do dterm_conversation_update(t) // term_conversation.odin: while the agents still run
 	dterm_save_all()
 	for t in g_dterm.terms {
@@ -1415,6 +1434,7 @@ dterm_handoff_park :: proc() {
 	g_dterm.park = true
 	dt_wake()
 	sync.sema_wait(&g_dterm.parked)
+	dterm_ending_tick(0, all = true) // the next build doesn't know about them
 }
 
 // Writes the parked terminals into the handoff file (nothing unless dterm_handoff_park ran).

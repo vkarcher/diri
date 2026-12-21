@@ -18,7 +18,7 @@ The model list comes from the version you have installed, so updating the agent 
 
 ## Other agents you can chat with
 
-Once one of these is installed, it appears under the <kbd>⋯</kbd> at the end of the model picker. Diri shows up to eight at a time.
+Once one of these is installed, its logo appears beside the model's name when you open the model picker. To hide one, turn it off in **Settings › Agents**.
 
 | Agent | Command | Install |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Once one of these is installed, it appears under the <kbd>⋯</kbd> at the end o
 | Qwen Code | `qwen` | `npm install -g @qwen-code/qwen-code` |
 | [Amp](/agents/amp/) | `amp-acp` | From the ACP registry |
 | [Hermes](/agents/hermes/) | `hermes` | `curl -fsSL https://hermes-agent.nousresearch.com/install.sh \| bash` |
-| [Kimi Code](/agents/kimi/) | `kimi-code` | `npm install -g @moonshot-ai/kimi-code` |
+| [Kimi Code](/agents/kimi/) | `kimi` | `npm install -g @moonshot-ai/kimi-code` |
 | Auggie | `auggie` | `npm install -g @augmentcode/auggie` |
 | [Factory Droid](/agents/droid/) | `droid` | `npm install -g droid` |
 | Mistral Vibe | `vibe-acp` | `uv tool install mistral-vibe` |

@@ -259,8 +259,7 @@ write_atts :: proc(sb: ^strings.Builder, tid, mid: string, atts: []string, serve
 	for a, i in atts {
 		if i > 0 do strings.write_byte(sb, ',')
 		strings.write_string(sb, `{"name":`)
-		k := strings.last_index_byte(a, '/')
-		phone_json_str(sb, a[k + 1:])
+		phone_json_str(sb, att_base_name(a))
 		if served && len(phone_image_type(a)) > 0 do fmt.sbprintf(sb, `,"url":"/api/session/%s/attachment/%s/%d"`, tid, mid, i)
 		strings.write_byte(sb, '}')
 	}
@@ -276,7 +275,7 @@ write_message :: proc(sb: ^strings.Builder, th: ^Store_Thread, i: int, seq: u64)
 	strings.write_string(sb, `{"id":`)
 	phone_json_str(sb, id)
 	strings.write_string(sb, m.from_user ? `,"role":"user","text":` : `,"role":"agent","text":`)
-	phone_json_str(sb, m.text)
+	phone_json_str(sb, m.from_user ? prompt_strip_side(m.text) : m.text == TURN_STOPPED_TEXT ? "Stopped" : m.text) // that block is for the agent (side_panes.odin)
 	if !m.from_user {
 		strings.write_string(sb, `,"model":`)
 		phone_json_str(sb, model_spec_by_id(len(m.model_id) > 0 ? m.model_id : th.model_id).label)
@@ -310,7 +309,7 @@ write_queued :: proc(sb: ^strings.Builder, th: ^Store_Thread, q: ^Queued_Message
 	strings.write_string(sb, `{"id":`)
 	phone_json_str(sb, queued_id(q))
 	strings.write_string(sb, `,"role":"user","text":`)
-	phone_json_str(sb, q.prompt)
+	phone_json_str(sb, prompt_strip_side(q.prompt))
 	write_atts(sb, th.id, "", q.attachments[:], false)
 	fmt.sbprintf(sb, `,"startedAt":%d,"state":"queued","seq":%d}`, q.queued_at * 1000, seq)
 }

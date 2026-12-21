@@ -9,11 +9,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include "../platform.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#include "../platform.h" // C: plat_d3d.cpp calls diri_os_request_render
+#include "../composer_blur_bridge.h"
 
 #define PLAT_ATLAS 2048
 #define PLAT_IMG_ATLAS 4096
@@ -44,10 +46,18 @@ int32_t txt_list_fonts(char *out_buf, int32_t cap);
 bool gfx_init(void);               // the device, without a window
 bool gfx_attach(void *window);     // draws into this window from now on
 void gfx_upload(int32_t tex, int32_t x, int32_t y, int32_t w, int32_t h, const void *px); // tex 0: coverage, 1: RGBA
+bool gfx_staged(void);              // glyphs were put before the device was made; gfx_init uploads them
 bool gfx_images(int32_t size);     // the RGBA texture is size x size from now on, with what the smaller one held
 // part (pixels x y w h, from the top left): only that differs from the frame before; NULL: anything may.
 void gfx_frame(const DiriQuad *q, int32_t n, float lw, float lh, float scale, const float bg[4], int32_t pw, int32_t ph, const int32_t part[4]);
 bool gfx_read(const DiriQuad *q, int32_t n, float lw, float lh, float scale, const float bg[4], int32_t pw, int32_t ph, uint8_t *rgba);
+// The blur behind the composer, the header and the pickers (plat_blur.h). gfx_frame and gfx_read draw
+// g_blur's regions, which count the quads they are given.
+extern DiriComposerBlurRegion g_blur[DIRI_COMPOSER_BLUR_MAX];
+extern int32_t g_blur_n;
+bool gfx_blurs(void);              // false: the window is drawn in software, where a blur costs too much
+void gfx_blur_drop(void);          // frees its pictures
+int32_t gfx_blur_bytes(void);
 
 // ── Window ───────────────────────────────────────────────────────────────────
 void win_wake(void);                       // any thread: the main loop looks at its queues
@@ -58,6 +68,7 @@ void plat_set_main_thread(void);
 void plat_set_scale(float device_scale);   // the monitor's; zoom is applied here
 float plat_zoom(void);
 DiriEvent *plat_event(int32_t kind);       // queued; moves and scrolls join the one before
+extern double g_plat_event_s; // when the message being handled happened, on plat_now_ms's clock in seconds (0: now)
 extern bool g_text_repeat; // the key being handled is repeating while held: marks the text it types
 void plat_text_event(const char *utf8, int32_t len);
 bool plat_render(int32_t pw, int32_t ph);  // draws a frame now; false when there is no window yet
@@ -96,6 +107,8 @@ uint8_t *win_clip_image(int32_t *len, const char **ext); // an encoded image, ma
 void win_set_cursor(int32_t kind);
 void win_caption(DiriCaption *out);        // style, count, order, left, maximized, active
 void win_run(const char *title, int32_t w, int32_t h);
+void plat_gfx_start(void); // the graphics device and the glyph atlas; exits without them
+void plat_prelayout(int32_t pw, int32_t ph); // lays out one frame before there is a device (Windows)
 int32_t win_clip_files(char *out, int32_t cap);
 bool win_system_dark(void);
 void win_open_url(const char *url);

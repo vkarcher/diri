@@ -309,7 +309,7 @@ test_events_provenance_taint_and_approval_gate :: proc(t: ^testing.T) {
 	tid := strings.clone(th.id, context.temp_allocator)
 
 	// 2. Agent calls reply -> MUST NOT send directly; creates Pending_Approval!
-	res1, ok1 := events_request_reply(&d, tid, "slack", "slack_reply", "Reply to Slack #eng", "C999", "1700.1", "Draft reply text", context.temp_allocator)
+	res1, ok1 := events_request_reply(&d, tid, "slack", .Slack_Reply, "Reply to Slack #eng", "C999", "1700.1", "Draft reply text", context.temp_allocator)
 	testing.expect(t, ok1, "reply request succeeds with pending_approval")
 	testing.expect(t, strings.contains(res1, `"pending_approval"`), "tainted thread gates outbound reply")
 	testing.expect_value(t, g_test_mock_http_calls, 0)
@@ -318,7 +318,7 @@ test_events_provenance_taint_and_approval_gate :: proc(t: ^testing.T) {
 
 	// 3. Owner edits draft & clicks Approve & Send -> executes outbound POST & marks .Approved!
 	aid1 := strings.clone(d.state.pending_approvals[0].id, context.temp_allocator)
-	ok_ap, err_ap := events_approve_pending_action(&d, aid1, "Edited safe reply", true)
+	ok_ap, err_ap, _ := events_approve_pending_action(&d, aid1, "Edited safe reply", true)
 	testing.expect(t, ok_ap, "approve executes outbound POST")
 	testing.expect_value(t, err_ap, "")
 	testing.expect_value(t, g_test_mock_http_calls, 1)
@@ -328,17 +328,17 @@ test_events_provenance_taint_and_approval_gate :: proc(t: ^testing.T) {
 	testing.expect(t, !store_thread_has_pending_approval(&d.state, tid), "no longer pending after approval")
 
 	// A second click on Approve and send, or a late one, doesn't send it again.
-	ok_again, _ := events_approve_pending_action(&d, aid1, "Edited twice", true)
+	ok_again, _, _ := events_approve_pending_action(&d, aid1, "Edited twice", true)
 	testing.expect(t, ok_again, "already sent is not an error")
 	testing.expect_value(t, g_test_mock_http_calls, 1)
 	testing.expect_value(t, d.state.pending_approvals[0].draft_text, "Edited safe reply")
 
 	// 4. Dismiss transition
-	_, _ = events_request_reply(&d, tid, "slack", "slack_reply", "Reply 2", "C999", "1700.1", "Second draft", context.temp_allocator)
+	_, _ = events_request_reply(&d, tid, "slack", .Slack_Reply, "Reply 2", "C999", "1700.1", "Second draft", context.temp_allocator)
 	aid2 := strings.clone(d.state.pending_approvals[1].id, context.temp_allocator)
 	testing.expect(t, events_dismiss_pending_action(&d, aid2), "dismiss succeeds")
 	testing.expect_value(t, d.state.pending_approvals[1].status, Approval_Status.Dismissed)
-	ok_dis, _ := events_approve_pending_action(&d, aid2)
+	ok_dis, _, _ := events_approve_pending_action(&d, aid2)
 	testing.expect(t, !ok_dis, "a dismissed reply is not sent")
 	testing.expect_value(t, d.state.pending_approvals[1].status, Approval_Status.Dismissed)
 	testing.expect_value(t, g_test_mock_http_calls, 1)
@@ -346,7 +346,7 @@ test_events_provenance_taint_and_approval_gate :: proc(t: ^testing.T) {
 	// 5. Reset taint -> now untainted thread with Auto_Send executes directly!
 	testing.expect(t, events_reset_thread_taint(&d, tid), "reset taint succeeds")
 	testing.expect(t, !d.state.threads[0].tainted, "taint cleared")
-	res3, ok3 := events_request_reply(&d, tid, "slack", "slack_reply", "Direct reply", "C999", "1700.1", "Direct send now", context.temp_allocator)
+	res3, ok3 := events_request_reply(&d, tid, "slack", .Slack_Reply, "Direct reply", "C999", "1700.1", "Direct send now", context.temp_allocator)
 	testing.expect(t, ok3, "untainted Auto_Send executes directly")
 	testing.expect(t, strings.contains(res3, `"sent"`), "returns sent status")
 	testing.expect_value(t, g_test_mock_http_calls, 2)
@@ -634,7 +634,7 @@ test_events_state_store_taint_and_approvals_roundtrip :: proc(t: ^testing.T) {
 		id               = strings.clone("apr-1"),
 		thread_id        = strings.clone("t-ev-1"),
 		source_name      = strings.clone("github"),
-		action_kind      = strings.clone("github_comment"),
+		action_kind      = .Github_Comment,
 		target_label     = strings.clone("Comment on GitHub PR #42"),
 		channel_or_url   = strings.clone("https://api.github.com/repos/acme/diri/issues/42/comments"),
 		thread_ts_or_ref = strings.clone("acme/diri#42"),
@@ -660,7 +660,7 @@ test_events_state_store_taint_and_approvals_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, loaded.threads[0].taint_since_ms, i64(1_700_000_000_123))
 	testing.expect_value(t, len(loaded.pending_approvals), 1)
 	testing.expect_value(t, loaded.pending_approvals[0].id, "apr-1")
-	testing.expect_value(t, loaded.pending_approvals[0].action_kind, "github_comment")
+	testing.expect_value(t, loaded.pending_approvals[0].action_kind, Outbound_Action.Github_Comment)
 	testing.expect_value(t, loaded.pending_approvals[0].draft_text, "Looks good! Ready to merge.")
 	testing.expect_value(t, loaded.pending_approvals[0].status, Approval_Status.Pending)
 	testing.expect(t, store_thread_has_pending_approval(&loaded, "t-ev-1"), "pending approval lookup succeeds after reload")

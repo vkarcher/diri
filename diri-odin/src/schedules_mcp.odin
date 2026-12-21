@@ -9,7 +9,7 @@ import "core:strings"
 // composer does (schedules_daemon.odin owns them). Arguments pass through to the daemon's
 // sched_* ops; the calling session supplies the project, model and host it leaves out.
 
-SCHED_MCP_TOOLS_JSON :: `{"name":"diri_schedule_agent","description":"Schedule an agent run (one-shot or repeating; fires with the app closed). First run opens a session in cwd; later runs continue it unless closed or agent/host/cwd changed. Prompt must stand alone. Give when, cron, in_minutes, or at_ms. Pass schedule_id to edit only given fields.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"when":{"type":"string","description":"Local time, e.g. every weekday at 9:00, every 2 hours, in 30 minutes."},"cron":{"type":"string","description":"M H * * DOW or */N * * * *, local time."},"in_minutes":{"type":"number"},"at_ms":{"type":"number"},"name":{"type":"string"},"cwd":{"type":"string"},"model_id":{"type":"string","description":"Model ID, @alias, or <agent>:default."},"effort":{"type":"string","description":"default|none|minimal|low|medium|high|xhigh|max|ultra"},"extra_args":{"description":"Extra CLI flags (string or array)."},"host":{"type":"string"},"wake_mac":{"type":"boolean"},"paused":{"type":"boolean"},"schedule_id":{"type":"string"}}}},` +
+SCHED_MCP_TOOLS_JSON :: `{"name":"diri_schedule_agent","description":"Schedule an agent run (one-shot or repeating; fires with the app closed). First run opens a session in cwd; later runs continue it unless closed or agent/host/cwd changed. Prompt must stand alone. Give when, cron, in_minutes, or at_ms. Pass schedule_id to edit only given fields.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"when":{"type":"string","description":"Local time, e.g. every weekday at 9:00, every 2 hours, in 30 minutes."},"cron":{"type":"string","description":"M H * * DOW or */N * * * *, local time."},"in_minutes":{"type":"number"},"at_ms":{"type":"number"},"name":{"type":"string"},"cwd":{"type":"string"},"model_id":{"type":"string","description":"Model ID, @alias, or <agent>:default."},"effort":{"type":"string"},"extra_args":{"description":"Extra CLI flags (string or array)."},"host":{"type":"string"},"wake_mac":{"type":"boolean"},"paused":{"type":"boolean"},"gate_script":{"type":"string","description":"Run in cwd first; non-zero exit skips the run."},"gate_timeout_s":{"type":"integer","description":"1-120 (15)."},"schedule_id":{"type":"string"}}}},` +
 	`{"name":"diri_list_schedules","description":"List schedules: cadence, next run, paused, wake_ok, and recent runs.","inputSchema":{"type":"object","properties":{}}},` +
 	`{"name":"diri_delete_schedule","description":"Delete a schedule; its sessions stay.","inputSchema":{"type":"object","properties":{"schedule_id":{"type":"string"}},"required":["schedule_id"]}}`
 
@@ -25,27 +25,9 @@ sched_mcp_call :: proc(srv: ^Mcp_Server, op_json: string, allocator: mem.Allocat
 	fd := diri_uds_connect(strings.clone_to_cstring(srv.sock_path, context.temp_allocator))
 	if fd < 0 do return fmt.aprintf("Cannot connect to Diri at %s", srv.sock_path, allocator = allocator), true
 	defer diri_fd_close(fd)
+	_ = daemon_send_line(fd, GREET_QUIET_LINE) // daemon_greet.odin
 	if !daemon_send_line(fd, op_json) do return strings.clone("Couldn't reach Diri", allocator), true
-	// The daemon greets a new connection with its state frames; the answer is the mcp_result line.
-	rx := make([dynamic]u8, 0, 64 * 1024, context.temp_allocator)
-	tmp: [16384]u8
-	for _ in 0 ..< 60 { // up to 3 s
-		fds := [1]i32{fd}
-		ready := [1]u8{0}
-		if diri_fd_poll(raw_data(fds[:]), 1, 50, raw_data(ready[:])) > 0 {
-			k := diri_fd_read_nonblock(fd, raw_data(tmp[:]), i32(len(tmp)))
-			if k < 0 do break
-			append(&rx, ..tmp[:k])
-		}
-		for {
-			nl := -1
-			for b, bi in rx do if b == '\n' {nl = bi; break}
-			if nl < 0 do break
-			line := string(rx[:nl])
-			if strings.contains(line[:min(len(line), 40)], `"ev":"mcp_result"`) do return strings.clone(line, allocator), false
-			remove_range(&rx, 0, nl + 1)
-		}
-	}
+	if line, ok := mcp_result_await(fd, allocator); ok do return line, false
 	return strings.clone("Diri didn't answer", allocator), true
 }
 
@@ -70,7 +52,7 @@ mcp_tool_schedule_agent :: proc(srv: ^Mcp_Server, args: json.Object, allocator: 
 	for k, v in args {
 		key := k == "schedule_id" ? "id" : k
 		switch key {
-		case "prompt", "when", "cron", "name", "cwd", "model_id", "effort", "host", "id":
+		case "prompt", "when", "cron", "name", "cwd", "model_id", "effort", "host", "gate_script", "id":
 			if s, ok := v.(json.String); ok {
 				fmt.sbprintf(&sb, `,"%s":`, key)
 				json_write_str(&sb, s)
@@ -80,7 +62,7 @@ mcp_tool_schedule_agent :: proc(srv: ^Mcp_Server, args: json.Object, allocator: 
 			if len(ea_err) > 0 do return strings.clone(ea_err, allocator), true
 			strings.write_string(&sb, `,"extra_args":`)
 			json_write_str(&sb, ea)
-		case "in_minutes", "at_ms":
+		case "in_minutes", "at_ms", "gate_timeout_s":
 			#partial switch n in v {
 			case json.Integer: fmt.sbprintf(&sb, `,"%s":%d`, key, n)
 			case json.Float:   fmt.sbprintf(&sb, `,"%s":%d`, key, i64(n))

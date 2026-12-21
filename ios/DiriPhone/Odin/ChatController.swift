@@ -23,6 +23,10 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
     private let todoBar = TodoBar()
     private var showTodos = false
     private var card: (key: String, view: CardView)?
+    /// The card of the agent's questions, which takes answers typed in the composer.
+    private var asking: QuestionCard? {
+        card?.key.hasPrefix("ask:") == true && session?.ask?.isTerminalMenu == false ? card?.view as? QuestionCard : nil
+    }
     /// Every turn, measured; views exist only for those near the screen.
     private var rows: [Row] = []
     private var shown: [String: (view: TurnView, version: Int)] = [:]
@@ -97,7 +101,12 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         dock.addSubview(composer)
 
         composer.text = store.draft
-        composer.onEdit = { [weak self] in self?.store.draft = $0 }
+        composer.onEdit = { [weak self] text in
+            guard let self else { return }
+            // The card's text is never the chat's draft.
+            if asking?.progress.holds != true { store.draft = text }
+            asking?.edit(text)
+        }
         composer.onResize = { [weak self] in self?.animateDock() }
         composer.onSend = { [weak self] in self?.send(steer: $0) }
         composer.onStop = { [weak self] in
@@ -116,6 +125,7 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         voice.onChange = { [weak self] in self?.showVoice() }
         voice.onDraft = { [weak self] in
             guard let self else { return }
+            asking?.letGo()
             composer.text = store.draft
         }
         voice.onError = { [weak self] in self?.say(VoiceProblem(errorDescription: $0)) }
@@ -196,7 +206,7 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         for (index, entry) in entries.enumerated() {
             if entry.message.isUser {
                 let queued = entry.message.isQueued
-                let content = UserTurn.Content(text: entry.message.text, pictures: (entry.message.attachments ?? []).compactMap(\.url),
+                let content = UserTurn.Content(text: entry.message.shownText, pictures: (entry.message.attachments ?? []).compactMap(\.url),
                                                note: queued ? "Queued" : nil, dim: queued, action: queued ? "Remove" : nil)
                 add(entry.id, .user(content, run: queued ? .unqueue(entry.message) : .none, remove: .none), spacing: index == 0 ? 0 : 24)
             } else {
@@ -208,7 +218,7 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
             var content = UserTurn.Content(text: item.text, dim: true)
             var run = Row.Tap.none, remove = Row.Tap.none
             switch item.state {
-            case .sending: break
+            case .sending, .sent: break
             case .waiting:
                 content.note = "Waiting for \(session.map(model.computerName) ?? "your Mac")"
                 content.action = "Remove"
@@ -259,8 +269,9 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         voice.observe(session, entries, outbox)
         if features.contains("chatModel"), models == nil { loadModels() }
         composer.placeholder = session?.approval != nil ? "Reply to deny with a note"
-            : session?.ask != nil ? "Type your own answer..." : working ? "Queue follow-up..." : "Message..."
-        if composer.text != store.draft { composer.text = store.draft }
+            : session?.ask?.isTerminalMenu == false ? "Type your own answer..." : working ? "Queue follow-up..." : "Message..."
+        let text = asking?.progress.holds == true ? asking?.progress.box : nil
+        if composer.text != text ?? store.draft { composer.text = text ?? store.draft }
         view.setNeedsLayout()
         if grewAbove {
             view.layoutIfNeeded()
@@ -293,23 +304,30 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
                         self?.attempt { try await $0.decide(decision, approval: approval.id, sessionID: $1) }
                     }
                 })
-            } else if let ask = session.ask {
-                wanted = ("ask:" + ask.id, { [weak self] in
-                    QuestionCard(ask, onAnswer: { answers in
-                        self?.attempt { try await $0.answer(ask: ask.id, answers: answers, sessionID: $1) }
-                    }, onClose: {
+            } else if let ask = session.ask, !ask.questions.isEmpty {
+                wanted = ("ask:" + ask.id, { [weak self, store] in
+                    var progress = store.question?.ask == ask.id ? store.question!.progress : .init()
+                    // Text already in the composer is the person's. A Diri 1.0 menu takes only its options.
+                    progress.holds = store.draft.isEmpty && !ask.isTerminalMenu
+                    weak var card: QuestionCard?
+                    let made = QuestionCard(ask, progress: progress, onAnswer: { [weak self] answers in
+                        let unsent = card?.progress.unsent ?? ""
+                        self?.attempt {
+                            try await $0.answer(ask, answers, sessionID: $1)
+                            // Words typed for a question answered with a pick were not sent: they are not lost.
+                            if !unsent.isEmpty { store.draft = store.draft.isEmpty ? unsent : store.draft + "\n" + unsent }
+                        }
+                    }, onClose: ask.isTerminalMenu ? nil : { [weak self] in
                         self?.attempt { try await $0.dismiss(ask: ask.id, sessionID: $1) }
                     })
-                })
-            } else if let detail = session.needsInput, let options = detail.options, !options.isEmpty {
-                // A Diri 1.0 Mac: the numbered menu in the agent's terminal.
-                let question = AgentAsk.Question(header: nil, question: detail.promptExcerpt ?? detail.summary ?? "Waiting for you",
-                                                 multiSelect: false, options: options.map { .init(label: $0) })
-                wanted = ("menu:" + question.question, { [weak self] in
-                    QuestionCard(AgentAsk(id: "menu", questions: [question]), onAnswer: { answers in
-                        guard let label = answers.first?.labels.first, let index = options.firstIndex(of: label) else { return }
-                        self?.attempt { try await $0.pickTerminalOption(index, sessionID: $1) }
-                    }, onClose: nil)
+                    card = made
+                    made.onChange = { [weak self] progress in
+                        store.question = (ask.id, progress)
+                        guard let self, progress.holds, self.composer.text != progress.box else { return }
+                        self.composer.text = progress.box
+                    }
+                    store.question = (ask.id, made.progress)
+                    return made
                 })
             }
         }
@@ -323,6 +341,8 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
                 )
             })
         }
+        // Another question, or none: what someone did with the last one goes.
+        if let session, session.ask?.id != store.question?.ask { store.question = nil }
         guard wanted?.key != card?.key else { return }
         let old = card?.view
         if let wanted {
@@ -498,15 +518,22 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         let words = composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let approval = session?.approval, !words.isEmpty {
             Haptics.play(.stop)
-            clearDraft()
-            attempt { try await $0.decide(.deny, approval: approval.id, note: words, sessionID: $1) }
+            composer.text = ""
+            attempt(with: words) { try await $0.decide(.deny, approval: approval.id, note: words, sessionID: $1) }
             return
         }
-        if let ask = session?.ask, !words.isEmpty {
+        if let asking, session?.ask != nil, !words.isEmpty {
+            // Still waiting for the Mac to take the answers.
+            guard asking.isUserInteractionEnabled else { return }
+            if !asking.progress.holds { store.draft = "" }
+            asking.send(words)
+            return
+        }
+        if let ask = session?.ask, !ask.isTerminalMenu, !words.isEmpty {
             Haptics.play(.yes)
-            clearDraft()
-            let answers = (card?.view as? QuestionCard)?.answers(own: words) ?? ask.questions.map { (question: $0.question, labels: [String](), text: Optional(words)) }
-            attempt { try await $0.answer(ask: ask.id, answers: answers, sessionID: $1) }
+            composer.text = ""
+            let answers = ask.questions.map { (question: $0.question, labels: [String](), text: Optional(words)) }
+            attempt(with: words) { try await $0.answer(ask, answers, sessionID: $1) }
             return
         }
         store.draft = composer.text
@@ -522,11 +549,6 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
     private func showVoice() {
         composer.showVoice(on: voice.isOn, line: voice.line(agent: session?.model?.label ?? session?.effectiveKind.displayName ?? "the agent"),
                            reading: voice.reading)
-    }
-
-    private func clearDraft() {
-        store.draft = ""
-        composer.text = ""
     }
 
     // MARK: - Model
@@ -592,6 +614,7 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
     private func takeBack(_ id: String) {
         Haptics.play(.light)
         store.discard(id)
+        asking?.letGo()
         composer.text = store.draft
     }
 
@@ -600,16 +623,22 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         attempt { try await $0.client(for: $1)?.unqueue(message.id, sessionID: $1) }
     }
 
-    private func attempt(_ work: @escaping @MainActor (AppModel, String) async throws -> Void) {
+    /// `words` typed for it come back into the field if they don't arrive.
+    private func attempt(with words: String = "", _ work: @escaping @MainActor (AppModel, String) async throws -> Void) {
+        let held = words.isEmpty ? nil : store.hold(words)
         Task {
+            var arrived = false
+            defer { if let held { store.release(held, arrived: arrived) } }
             do {
                 try await work(model, sessionID)
+                arrived = true
             } catch let failure as DiriClient.Failure where failure.isAlreadyAnswered {
                 // The list that follows shows the answer given on the Mac.
             } catch {
                 say(error)
                 card?.view.isUserInteractionEnabled = true
                 card?.view.alpha = 1
+                asking?.reopen()
             }
         }
     }
@@ -637,13 +666,14 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
             todoBar.frame = CGRect(x: left + inset, y: top, width: column - inset * 2, height: todoHeight)
             top += todoHeight + Odin.pt(6)
         }
+        let height = composer.height(column)
         if let card = card?.view {
             let inset = Odin.pt(6)
-            let height = card.height(column - inset * 2)
-            card.frame = CGRect(x: left + inset, y: top, width: column - inset * 2, height: height)
-            top += height + Odin.pt(6)
+            card.room = view.bounds.height - top - inset - height - bottom
+            let tall = card.height(column - inset * 2)
+            card.frame = CGRect(x: left + inset, y: top, width: column - inset * 2, height: tall)
+            top += tall + Odin.pt(6)
         }
-        let height = composer.height(column)
         composer.frame = CGRect(x: left, y: top, width: column, height: height)
         let dockHeight = top + height + bottom
         dock.frame = CGRect(x: 0, y: view.bounds.height - dockHeight, width: view.bounds.width, height: dockHeight)
@@ -714,10 +744,24 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         row.measured = (width, open, Odin.scale)
     }
 
-    /// Shows the turns within a screen of what is visible, reusing the views
-    /// of those that scrolled away.
+    /// How many turns have views, and whether more are on their way, for tests.
+    var turnsMade: Int { shown.count }
+    var isMakingTurns: Bool { !ahead.isIdle }
+
+    /// Makes the turns near the screen before they are scrolled to.
+    private lazy var ahead = FrameStepper { [weak self] in self?.tile(ahead: 1) ?? false }
+
+    /// What is on screen shows now. Turns that are only near it are made one
+    /// a frame, so a fling never pays for several at once.
     private func tile() {
-        guard columnFrame.width > 0 else { return }
+        if tile(ahead: 0) { ahead.wake() }
+    }
+
+    /// Shows the turns within a screen of what is visible, reusing the views
+    /// of those that scrolled away. Makes no more than `ahead` of those that
+    /// are not on screen yet, and says whether any are left.
+    private func tile(ahead: Int) -> Bool {
+        guard columnFrame.width > 0 else { return false }
         let reach = scroll.bounds.insetBy(dx: 0, dy: -max(scroll.bounds.height, 400))
         var low = 0, high = rows.count
         while low < high {
@@ -738,30 +782,17 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
         }
         let start = Perf.on ? CACurrentMediaTime() : 0
         let before = shown.count
-        // What is on screen shows now. Turns that are only near it are made
-        // one per frame, so a fling never pays for several at once.
-        var ahead = 1
+        var ahead = ahead, more = false
         for index in wanted {
             let row = rows[index]
             if shown[row.id] == nil, row.y > scroll.bounds.maxY || row.y + row.height < scroll.bounds.minY {
-                guard ahead > 0 else { continueTiling(); continue }
+                guard ahead > 0 else { more = true; continue }
                 ahead -= 1
             }
             show(row)
         }
         if Perf.on, shown.count != before || CACurrentMediaTime() - start > 0.002 { Perf.note("tile", (CACurrentMediaTime() - start) * 1000) }
-    }
-
-    private var tiling = false
-
-    /// Comes back next frame for the turns near the screen still to be made.
-    private func continueTiling() {
-        guard !tiling else { return }
-        tiling = true
-        DispatchQueue.main.async { [weak self] in
-            self?.tiling = false
-            self?.tile()
-        }
+        return more
     }
 
     private func reuse<View: TurnView>(_ make: () -> View) -> View {
@@ -781,6 +812,11 @@ final class ChatController: UIViewController, UIScrollViewDelegate {
                 turn.onToggle = { [weak self] open in
                     self?.opened[id] = open
                     self?.settle()
+                }
+                turn.onWrap = { [weak self] in
+                    guard let self, let index = rows.firstIndex(where: { $0.id == id }) else { return }
+                    rows[index].measured = nil
+                    settle()
                 }
                 turn.onSelectStep = { [weak self] step in
                     self?.presentStepDetail(step)

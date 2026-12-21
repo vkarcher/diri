@@ -489,6 +489,7 @@ sock_call :: proc(srv: ^Mcp_Server, op_line, want: string, timeout_ms: int, allo
 	fd := diri_uds_connect(strings.clone_to_cstring(srv.sock_path, context.temp_allocator))
 	if fd < 0 do return "", "Diri isn't running."
 	defer diri_fd_close(fd)
+	_ = daemon_send_line(fd, GREET_QUIET_LINE) // daemon_greet.odin
 	if !daemon_send_line(fd, op_line) do return "", "Couldn't reach Diri."
 	rx: [dynamic]u8
 	defer delete(rx)
@@ -957,8 +958,8 @@ mcpx_ask_agent_name :: proc(app: ^App_State, session: string) -> string {
 	for i in 0 ..< app.agent_count {
 		a := &app.agents[i]
 		if agent_id(a) != session do continue
-		if a.kind == .Terminal && a.term_agent != .Shell do return tui_agent_display_name(a.term_agent)
-		if a.kind == .Chat {
+		if row_kind(a) == .Terminal && row_term_agent(a) != .Shell do return tui_agent_display_name(row_term_agent(a))
+		if row_kind(a) == .Chat {
 			if th := app_store_thread_for_agent(app, i); th != nil && len(th.model_id) > 0 {
 				if p := model_spec_by_id(th.model_id).provider; p != .Acp do return mention_provider_display(p)
 			}

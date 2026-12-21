@@ -691,6 +691,7 @@ static int32_t key_from_sym(KeySym s) {
     case XK_Page_Down: case XK_KP_Page_Down: return DIRI_KEY_PAGE_DOWN;
     case XK_space: return DIRI_KEY_SPACE;
     case XK_comma: return DIRI_KEY_COMMA;
+    case XK_period: return DIRI_KEY_PERIOD;
     case XK_slash: return DIRI_KEY_SLASH;
     case XK_backslash: return DIRI_KEY_BACKSLASH;
     case XK_bracketleft: return DIRI_KEY_LBRACKET;
@@ -721,6 +722,13 @@ static int32_t key_of(XKeyEvent *k) {
 
 static void key_release(XKeyEvent *k) {
     g_key_down[k->keycode & 0xFF] = false;
+    KeySym rel_sym = XkbKeycodeToKeysym(g_x, (KeyCode)k->keycode, 0, 0);
+    if (rel_sym == XK_Control_L || rel_sym == XK_Control_R) {
+        DiriEvent *e = plat_event(DIRI_EV_KEY_UP);
+        e->key = DIRI_KEY_UNKNOWN;
+        e->mods = mods_from_state(k->state) & ~2u;
+        e->phase = DIRI_KEY_PHASE_MOD_RELEASE;
+    }
     if (!g_shortcut_down[k->keycode & 0xFF]) return;
     g_shortcut_down[k->keycode & 0xFF] = false;
     DiriEvent *e = plat_event(DIRI_EV_KEY_UP);
@@ -921,6 +929,24 @@ static void motion(XMotionEvent *m) {
     mouse_event(DIRI_EV_MOUSE_MOVE, m->x, m->y, m->state, 0);
 }
 
+// X stamps input with the server's monotonic clock in milliseconds, 32 bits of it: the clock
+// plat_now_ms reads when the server runs here. A server elsewhere has its own: the event is now then.
+static double event_s(Time t) {
+    double now = plat_now_ms();
+    uint32_t age = (uint32_t)(uint64_t)now - (uint32_t)t;
+    return t != CurrentTime && age < 10000 ? (now - age) / 1000.0 : now / 1000.0;
+}
+
+static double time_of(const XEvent *e) {
+    switch (e->type) {
+    case KeyPress: case KeyRelease: return event_s(e->xkey.time);
+    case ButtonPress: case ButtonRelease: return event_s(e->xbutton.time);
+    case MotionNotify: return event_s(e->xmotion.time);
+    case LeaveNotify: return event_s(e->xcrossing.time);
+    }
+    return 0;
+}
+
 static void handle(XEvent *e) {
     switch (e->type) {
     case Expose: diri_os_request_render(); break;
@@ -1038,6 +1064,9 @@ void win_run(const char *title, int32_t w, int32_t h) {
     win_set_cursor(0);
     input_method();
     if (!gfx_attach(&g_win)) { fprintf(stderr, "diri: can't draw in the window\n"); exit(1); }
+    // The first frame's work (layout, glyphs, textures) is done before the window is up: the Expose that
+    // mapping brings draws it again from what is ready. Mapped first, it showed empty for that long.
+    plat_render(g_pw, g_ph);
     XMapWindow(g_x, g_win);
     XFlush(g_x);
 
@@ -1049,7 +1078,9 @@ void win_run(const char *title, int32_t w, int32_t h) {
             XEvent e;
             XNextEvent(g_x, &e);
             if (XFilterEvent(&e, None)) continue;
+            g_plat_event_s = time_of(&e);
             handle(&e);
+            g_plat_event_s = 0;
         }
         DiriScreenRect now_at = {(float)g_wx, (float)g_wy, (float)g_pw, (float)g_ph};
         if (memcmp(&now_at, &seen, sizeof seen) != 0) { seen = now_at; save_at = plat_now_ms() + 600; }

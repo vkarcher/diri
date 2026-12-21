@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:testing"
 
 // ═════════════════════════════════════════════════════════════════════════════
 // SEARCH IN THE ⌘K PALETTE: "Threads" (titles, existing), "Messages" (every Diri
@@ -18,7 +19,7 @@ import "core:sync"
 
 SEARCH_INDEX_BUDGET_MSGS  :: 400             // messages copied per indexing job
 SEARCH_INDEX_BUDGET_BYTES :: 2 * 1024 * 1024 // and bytes
-SEARCH_RESCAN_SECS        :: f32(45.0)       // transcripts rescan (mtime) at most this often on palette open
+SEARCH_RESCAN_SECS        :: 45.0       // transcripts rescan (mtime) at most this often on palette open
 SEARCH_RESUME_MAX_BYTES   :: 256 * 1024      // resume request payload cap
 
 Search_Job_Thread :: struct {
@@ -57,7 +58,7 @@ Search_State :: struct {
 	// Transcript scanning
 	scan_in_flight: bool,
 	scanned_once:   bool,
-	last_scan_sec:  f32,
+	last_scan_sec:  f64,
 	scan_stats:     Transcript_Scan_Stats,
 
 	// Queries
@@ -73,19 +74,21 @@ Search_State :: struct {
 
 	// Palette layout
 	was_open:       bool,
+	idx_live_left:  int, // search just opened: take unfinished replies too, for this many more chats
+	idx_at:         int, // where the last pass stopped
 
 	// Opening results
 	pending_open_tid:  [96]u8,
 	pending_open_len:  int,
 	pending_open_sid:  [96]u8,
 	pending_open_slen: int,
-	pending_open_until: f32,
+	pending_open_until: f64,
 	jump_active:    bool,
 	jump_tid:       [96]u8,
 	jump_tid_len:   int,
 	jump_idx:       int,
 	jump_y:         f32,
-	jump_until:     f32,
+	jump_until:     f64,
 
 	// Bringing an older session back
 	resume_in_flight: bool,
@@ -147,7 +150,10 @@ search_frame_tick :: proc(app: ^App_State) {
 	}
 	if !g_search.ready do return
 
+	open := behavior_is_open(&app.beh, ID_CMD_MENU)
 	// Message indexing: on roster changes (state / done), plus continuation of a big first pass.
+	// Replies still being written wait for their end, or for search to open (search_hold_reply).
+	if open && (!g_search.was_open || app.client.loaded_version != g_search.seen_loaded) do g_search.idx_live_left, g_search.idx_more = len(app.client.state.threads), true
 	if !g_search.idx_in_flight && app.client.has_state && (app.client.roster_version != g_search.seen_roster || app.client.loaded_version != g_search.seen_loaded || g_search.idx_more) {
 		g_search.seen_roster = app.client.roster_version
 		g_search.seen_loaded = app.client.loaded_version
@@ -158,7 +164,6 @@ search_frame_tick :: proc(app: ^App_State) {
 	}
 
 	// Palette opened: refresh transcripts (cheap mtime pass) if it has been a while.
-	open := behavior_is_open(&app.beh, ID_CMD_MENU)
 	if open && !g_search.was_open {
 		search_start_transcript_scan(app.elapsed_sec)
 	}
@@ -197,6 +202,13 @@ search_job_clear :: proc(job: ^Search_Index_Job) {
 	clear(&job.deleted)
 }
 
+// Every agent that started or stopped used to index again what all the others had written so far:
+// with 500 working, half a core for as long as they worked.
+search_hold_reply :: proc(th: ^Store_Thread, searching: bool) -> bool {
+	n := len(th.messages)
+	return !searching && th.running && n > 0 && !th.messages[n - 1].from_user
+}
+
 // Diffs every thread against its indexed signature and copies only what changed.
 search_collect_index_job :: proc(app: ^App_State) -> bool {
 	job := &g_search.idx_job
@@ -205,14 +217,28 @@ search_collect_index_job :: proc(app: ^App_State) -> bool {
 	threads := app.client.state.threads[:]
 	budget_msgs := SEARCH_INDEX_BUDGET_MSGS
 	budget_bytes := SEARCH_INDEX_BUDGET_BYTES
-	for &th in threads {
+	// Each pass goes on where the last one stopped: replies that grow all the time would otherwise
+	// take every pass, and the chats after them none.
+	first := g_search.idx_at < len(threads) ? g_search.idx_at : 0
+	g_search.idx_at = 0
+	live_left := g_search.idx_live_left
+	g_search.idx_live_left = 0
+	for k in 0 ..< len(threads) {
+		at := (first + k) % len(threads)
+		th := &threads[at]
 		if len(th.id) == 0 || th.load_from > 0 do continue // still arriving (state_tail.odin)
 		n := len(th.messages)
-		last_len := n > 0 ? len(th.messages[n - 1].text) : 0
 		sig, has := g_search.sigs[th.id]
+		if search_hold_reply(th, k < live_left) {
+			if has && sig.msg_count == n do continue // indexed while search was open: next at its end
+			n -= 1
+		}
+		last_len := n > 0 ? len(th.messages[n - 1].text) : 0
 		if has && sig.msg_count == n && sig.last_len == last_len && sig.title == th.title do continue
 		if budget_msgs <= 0 || budget_bytes <= 0 {
 			g_search.idx_more = true
+			g_search.idx_at = at
+			g_search.idx_live_left = max(0, live_left - k)
 			break
 		}
 		from := 0
@@ -285,7 +311,7 @@ search_bg_index_done :: proc "c" (_: rawptr) {
 
 // ── Transcript scanning ───────────────────────────────────────────────────────
 
-search_start_transcript_scan :: proc(now_sec: f32) {
+search_start_transcript_scan :: proc(now_sec: f64) {
 	if !g_search.ready || g_search.scan_in_flight do return
 	if g_search.scanned_once && now_sec - g_search.last_scan_sec < SEARCH_RESCAN_SECS do return
 	g_search.scan_in_flight = true
@@ -376,11 +402,11 @@ search_sid_in_diri :: proc(app: ^App_State, sid: string) -> bool {
 	if len(sid) == 0 do return false
 	rs := fmt.tprintf("rs-%s", search_safe_id(sid))
 	for &th in app.client.state.threads {
-		if th.claude_sid == sid || th.codex_sid == sid || th.gemini_sid == sid || th.acp_sid == sid || th.id == rs do return true
+		if th.claude_sid == sid || th.codex_sid == sid || th.gemini_sid == sid || th.grok_sid == sid || th.acp_sid == sid || th.id == rs do return true
 	}
 	for i in 0 ..< app.agent_count {
 		a := &app.agents[i]
-		if a.term_resume_len > 0 && string(a.term_resume_buf[:a.term_resume_len]) == sid do return true
+		if len(row_resume_id(a)) > 0 && row_resume_id(a) == sid do return true
 	}
 	return false
 }
@@ -451,6 +477,7 @@ Cmd_Layout :: struct {
 	hdr_count: int,
 	content_h: f32,
 	scroll:    f32,
+	wheel_sel: int, // 1 + the row a wheel scroll left selected: the list stays where the wheel put it
 }
 
 g_cmd_layout: Cmd_Layout
@@ -468,7 +495,7 @@ cmd_entry_section :: proc(k: Cmd_Item_Kind) -> Cmd_Section {
 
 cmd_layout_build :: proc(entries: []Cmd_Entry) {
 	L := &g_cmd_layout
-	L.count = min(len(entries), len(L.row_y))
+	if n := min(len(entries), len(L.row_y)); n != L.count do L.count, L.wheel_sel = n, 0
 	L.hdr_count = 0
 	y: f32 = 0
 	prev := Cmd_Section.Actions
@@ -516,7 +543,8 @@ cmd_row_visible :: proc(cmd_r: Rect, i: int) -> bool {
 // Keeps the selected row (and its section header, when it is first) in view.
 cmd_layout_follow :: proc(sel: int) {
 	L := &g_cmd_layout
-	if sel < 0 || sel >= L.count do return
+	if sel < 0 || sel >= L.count || L.wheel_sel == sel + 1 do return
+	L.wheel_sel = 0
 	vis_h := cmd_list_height()
 	top := L.row_y[sel]
 	if sel == 0 || (sel > 0 && L.row_y[sel] - L.row_y[sel - 1] > CMD_ROW_H + 0.5) do top -= CMD_HDR_H
@@ -529,6 +557,22 @@ cmd_layout_follow :: proc(sel: int) {
 cmd_layout_scroll_by :: proc(dy: f32) {
 	L := &g_cmd_layout
 	L.scroll = clamp(L.scroll + dy, 0, max(0, L.content_h - cmd_list_height()))
+}
+
+// The row under a point, or -1.
+cmd_row_at :: proc(cmd_r: Rect, x, y: f32) -> int {
+	for i in 0 ..< g_cmd_layout.count do if cmd_row_visible(cmd_r, i) && rect_contains(cmd_row_rect(cmd_r, i), x, y) do return i
+	return -1
+}
+
+// A wheel scroll at (x, y). Returns the row to select: the one that came under the pointer, or, when it
+// is over none (the field, a section's name), the old one or the nearest still in view.
+cmd_layout_wheel :: proc(cmd_r: Rect, x, y, dy: f32, sel: int) -> int {
+	cmd_layout_scroll_by(-dy)
+	at := cmd_row_at(cmd_r, x, y)
+	if at < 0 do at = cmd_layout_visible_sel(cmd_r, sel)
+	g_cmd_layout.wheel_sel = at + 1
+	return at
 }
 
 // After a wheel scroll: the selection moves to the nearest row still fully in view.
@@ -603,7 +647,7 @@ draw_search_cmd_row :: proc(dl: ^Draw_List, e: Cmd_Entry, ir: Rect, sel: bool, t
 	} else {
 		if e.search_idx < 0 || e.search_idx >= g_search.older_shown do return
 		h = &g_search.results.older[e.search_idx]
-		lid: i32 = search_source_is_claude(h.source) ? 0 : (h.source == SRC_GEMINI_HISTORY ? 3 : (h.source == SRC_OPENCODE ? 4 : 1))
+		lid: Logo_Kind = search_source_is_claude(h.source) ? .Claude : (h.source == SRC_GEMINI_HISTORY ? .Gemini : (h.source == SRC_OPENCODE ? .OpenCode : .Codex))
 		draw_agent_logo(dl, lid, ir.x + 16, ir.y + 16, 12.5, agent_logo_tint(lid, th))
 	}
 	age_buf: [16]u8
@@ -667,14 +711,7 @@ search_apply_pending_jump :: proc(app: ^App_State, tid: string, vp_h: f32) -> bo
 	g_search.jump_active = false
 	max_off := max(0.0, app.chat_scroll.content_h - vp_h)
 	target := clamp(g_search.jump_y - 16.0, 0.0, max_off)
-	app.chat_scroll.offset = target
-	app.auto_scroll_chat = false
-	app.follow_chat_bottom = target >= max_off - 0.5
-	app.msg_scroller.scroll_target_active = false
-	if app.active_agent >= 0 && app.active_agent < app.agent_count {
-		app.agents[app.active_agent].saved_scroll_offset = target
-		app.agents[app.active_agent].has_saved_scroll = true
-	}
+	chat_follow_show(app, target, target >= max_off - 0.5) // chat_follow.odin
 	return true
 }
 
@@ -694,7 +731,7 @@ search_find_pending_agent :: proc(app: ^App_State) -> int {
 	if ai := search_agent_index_by_id(app, tid); ai >= 0 do return ai
 	if len(sid) > 0 {
 		for &th in app.client.state.threads {
-			if th.claude_sid == sid || th.codex_sid == sid || th.gemini_sid == sid || th.acp_sid == sid {
+			if th.claude_sid == sid || th.codex_sid == sid || th.gemini_sid == sid || th.grok_sid == sid || th.acp_sid == sid {
 				return search_agent_index_by_id(app, th.id)
 			}
 		}
@@ -846,9 +883,9 @@ daemon_resume_session_create :: proc(d: ^Daemon, tid_in, provider, sid_in, title
 	for &th in d.state.threads {
 		if th.closed_bg do continue
 		if th.id == tid do return th.id
-		if len(sid) > 0 && (th.claude_sid == sid || th.codex_sid == sid || th.gemini_sid == sid || th.acp_sid == sid) do return th.id
+		if len(sid) > 0 && (th.claude_sid == sid || th.codex_sid == sid || th.gemini_sid == sid || th.grok_sid == sid || th.acp_sid == sid) do return th.id
 	}
-	prov: Agent_Provider = provider == "codex" ? .Codex : (provider == "gemini" ? .Gemini : (provider == "opencode" ? .Acp : .Claude))
+	prov: Agent_Provider = provider == "codex" ? .Codex : (provider == "gemini" ? .Gemini : ((provider == "grok" || provider == "grok-build" || provider == "cursor") ? .Grok : (provider == "opencode" ? .Acp : .Claude)))
 
 	// Project: merge by path like import_onboarding, so existing threads keep their group.
 	gidx := -1
@@ -888,10 +925,10 @@ daemon_resume_session_create :: proc(d: ^Daemon, tid_in, provider, sid_in, title
 	}
 
 	title := strings.trim_space(title_in)
-	if len(title) == 0 do title = prov == .Claude ? "Claude session" : (prov == .Gemini ? "Gemini session" : (provider == "opencode" ? "OpenCode session" : "Codex session"))
+	if len(title) == 0 do title = prov == .Claude ? "Claude session" : (prov == .Gemini ? "Gemini session" : (prov == .Grok ? "Grok Build session" : (provider == "opencode" ? "OpenCode session" : "Codex session")))
 	th := Store_Thread{
 		id         = strings.clone(tid),
-		kind       = strings.clone("chat"),
+		kind       = .Chat,
 		group_idx  = gidx,
 		title      = strings.clone(title),
 		cwd        = strings.clone(cwd),
@@ -899,11 +936,13 @@ daemon_resume_session_create :: proc(d: ^Daemon, tid_in, provider, sid_in, title
 		updated_at = diri_now_unix(),
 	}
 	if len(sid) > 0 {
-		th.last_provider = strings.clone(provider_name(prov))
+		th.last_provider = prov
 		if prov == .Claude {
 			th.claude_sid = strings.clone(sid)
 		} else if prov == .Gemini {
 			th.gemini_sid = strings.clone(sid)
+		} else if prov == .Grok {
+			th.grok_sid = strings.clone(sid)
 		} else if provider == "opencode" {
 			th.acp_agent = strings.clone("acp:opencode")
 			th.acp_sid = strings.clone(sid)
@@ -948,4 +987,63 @@ daemon_handle_resume_session :: proc(d: ^Daemon, obj: json.Object) {
 		msgs[:],
 		json_obj_str(obj, "model", ""),
 	)
+}
+
+// Opening search takes in what hundreds of agents have written so far, all of them, over as many
+// passes as it needs; while it is closed their replies wait.
+@(test)
+test_search_takes_every_unfinished_reply_when_it_opens :: proc(t: ^testing.T) {
+	app := new(App_State)
+	defer free(app)
+	threads := &app.client.state.threads
+	defer {
+		for &th in threads do store_thread_destroy(&th)
+		delete(threads^)
+		search_job_clear(&g_search.idx_job)
+		delete(g_search.idx_job.threads)
+		delete(g_search.idx_job.deleted)
+		g_search.idx_job = {}
+		for k, sig in g_search.sigs {
+			delete(sig.title)
+			delete(k)
+		}
+		delete(g_search.sigs)
+		g_search.sigs = nil
+		g_search.idx_more, g_search.idx_at, g_search.idx_live_left = false, 0, 0
+	}
+	for i in 0 ..< 500 {
+		th := Store_Thread{id = fmt.aprintf("t%d", i), title = strings.clone("Chat"), running = true}
+		append(&th.messages, Store_Message{from_user = true, text = strings.clone("go")}, Store_Message{text = strings.clone("so far")})
+		append(threads, th)
+	}
+	passes :: proc(app: ^App_State) -> (n: int) {
+		for n = 1; n < 20; n += 1 {
+			_ = search_collect_index_job(app)
+			for &th in app.client.state.threads { // the agents go on writing
+				m := &th.messages[len(th.messages) - 1]
+				old := m.text
+				m.text = strings.concatenate({old, "."})
+				delete(old)
+			}
+			if !g_search.idx_more do break
+		}
+		return
+	}
+	count :: proc(msgs: int) -> (n: int) {
+		for _, sig in g_search.sigs do if sig.msg_count == msgs do n += 1
+		return
+	}
+	testing.expect(t, passes(app) < 20)
+	testing.expect_value(t, count(1), 500) // the prompts, not what is being written
+	g_search.idx_live_left, g_search.idx_more = len(threads), true
+	testing.expect(t, passes(app) < 20)
+	testing.expect_value(t, count(2), 500)
+
+	th := &threads[0] // the prompt was edited: one message less, and an agent at it again
+	store_message_destroy(&th.messages[1])
+	store_message_destroy(&th.messages[0])
+	resize(&th.messages, 0)
+	append(&th.messages, Store_Message{text = strings.clone("new")})
+	_ = passes(app)
+	testing.expect_value(t, g_search.sigs["t0"].msg_count, 0)
 }

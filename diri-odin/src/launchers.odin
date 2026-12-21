@@ -16,6 +16,7 @@ Launcher_Kind :: enum {
 	Terminal,
 	Notes,
 	Browser,
+	Phone,
 	Files,
 	More_Agents,
 }
@@ -26,7 +27,6 @@ Launcher_Item :: struct {
 	id:        string,
 	label:     string,
 	installed: bool,
-	soon:      bool,
 	mru_rank:  int, // 0 = most recent, 999 = never used
 }
 
@@ -55,7 +55,7 @@ TUI_CLI_SPECS := [7]Tui_Cli_Spec{
 	{.Pi, "tui:pi", "Pi", "pi", ""},
 	{.Gemini, "tui:gemini", "Gemini", "gemini", "agy"},
 	{.OpenCode, "tui:opencode", "OpenCode", "opencode", ""},
-	{.Cursor, "tui:cursor", "Cursor", "cursor-agent", ""},
+	{.Cursor, "tui:cursor", "Grok Build", "grok", "cursor-agent"},
 	{.Amp, "tui:amp", "Amp", "amp", ""},
 }
 
@@ -251,14 +251,16 @@ launchers_build_project_picker :: proc(
 		}
 	}
 
-	tools := [4]Launcher_Item{
+	tools := [5]Launcher_Item{
 		{kind = .Terminal, id = "tool:terminal", label = tr(loc, .Terminal_Row), installed = true},
-		{kind = .Notes, id = "tool:notes", label = tr(loc, .Launch_Notes), installed = true, soon = false},
-		{kind = .Browser, id = "tool:browser", label = tr(loc, .Launch_Browser), installed = true, soon = false},
-		{kind = .Files, id = "tool:files", label = tr(loc, .Launch_Files), installed = true, soon = true},
+		{kind = .Notes, id = "tool:notes", label = tr(loc, .Launch_Notes), installed = true},
+		{kind = .Browser, id = "tool:browser", label = tr(loc, .Launch_Browser), installed = true},
+		{kind = .Phone, id = "tool:phone", label = tr(loc, .Launch_Phone), installed = true},
+		{kind = .Files, id = "tool:files", label = tr(loc, .Launch_Files), installed = true},
 	}
 	for t in tools {
 		if t.kind == .Browser && !HAS_BROWSER do continue
+		if t.kind == .Phone && !HAS_PHONE_PANE do continue
 		if n < len(out) {
 			out[n] = t
 			n += 1
@@ -280,21 +282,18 @@ Launchpad_Geom :: struct {
 	has_checkout:    bool,
 	row1:            [8]Launchpad_Chip,
 	row1_count:     int,
-	row2:           [4]Launchpad_Chip,
+	row2:           [5]Launchpad_Chip,
 	row2_count:     int,
 	more_items:     [8]Launcher_Item,
 	more_count:     int,
 	more_btn_r:     Rect,
 	hint_y:         f32,
-	machine_pill_r: Rect, // remote_ui.odin: Local / host chip (only once a host is added)
+	machine_pill_r: Rect, // remote_ui.odin: this Mac or a host (only once a host is added)
 }
 
 measure_launcher_chip_w :: proc(item: Launcher_Item, loc: Locale) -> f32 {
 	tw := measure_text(item.label, 12.5, .Regular)
 	w := 32.0 + tw + 14.0
-	if item.soon {
-		w += measure_text(tr(loc, .Launch_Soon), 10.0, .Regular) + 12.0
-	}
 	return w
 }
 
@@ -335,9 +334,9 @@ compute_launchpad_geom :: proc(
 	checkout_sync_for_path(&app.checkout, grp_path)
 	pw := min(col_w * 0.50, measure_text(grp_lbl, 11.5, .Regular) + 46.0)
 	pill_y := home_top_y - 34.0
-	if app.checkout.is_git_repo && app.new_chat_group >= 0 {
+	if app.checkout.is_git_repo && app.new_chat_group >= 0 && ckm_host() < 0 { // a host has its own checkout
 		cbuf: [96]u8
-		clbl := ckm_pill_label(app, cbuf[:]) // remote_checkout.odin
+		clbl := checkout_pill_label(&app.checkout, app.locale, cbuf[:])
 		cw := min(col_w * 0.44, measure_text(clbl, 11.5, .Regular) + 48.0) // text inset 23 + chevron 22 + rounding
 		gap_p: f32 = 8.0
 		tot_w := pw + gap_p + cw
@@ -368,15 +367,17 @@ compute_launchpad_geom :: proc(
 		lg.row1_count += 1
 	}
 
-	// Row 2: Workspace tools (Terminal + Notes + Browser + Files)
-	tools := [4]Launcher_Item{
+	// Row 2: Workspace tools (Terminal + Notes + Browser + Phone + Files)
+	tools := [5]Launcher_Item{
 		{kind = .Terminal, id = "tool:terminal", label = tr(app.locale, .Terminal_Row), installed = true},
-		{kind = .Notes, id = "tool:notes", label = tr(app.locale, .Launch_Notes), installed = true, soon = false},
-		{kind = .Browser, id = "tool:browser", label = tr(app.locale, .Launch_Browser), installed = true, soon = false},
-		{kind = .Files, id = "tool:files", label = tr(app.locale, .Launch_Files), installed = true, soon = true},
+		{kind = .Notes, id = "tool:notes", label = tr(app.locale, .Launch_Notes), installed = true},
+		{kind = .Browser, id = "tool:browser", label = tr(app.locale, .Launch_Browser), installed = true},
+		{kind = .Phone, id = "tool:phone", label = tr(app.locale, .Launch_Phone), installed = true},
+		{kind = .Files, id = "tool:files", label = tr(app.locale, .Launch_Files), installed = true},
 	}
 	for t in tools {
 		if t.kind == .Browser && !HAS_BROWSER do continue
+		if t.kind == .Phone && !HAS_PHONE_PANE do continue
 		lg.row2[lg.row2_count] = Launchpad_Chip{item = t}
 		lg.row2_count += 1
 	}
@@ -402,7 +403,7 @@ draw_launcher_item_icon :: proc(dl: ^Draw_List, item: Launcher_Item, cx, cy: f32
 		draw_chat_icon(dl, cx, cy, color, sz)
 	case .Tui_Agent:
 		lid := tui_agent_logo_id(item.tui_agent)
-		if lid >= 0 {
+		if lid != .None {
 			draw_agent_logo(dl, lid, cx, cy, sz - 0.5, agent_logo_tint(lid, th))
 		} else {
 			draw_terminal_icon(dl, cx, cy, color, sz)
@@ -413,6 +414,8 @@ draw_launcher_item_icon :: proc(dl: ^Draw_List, item: Launcher_Item, cx, cy: f32
 		draw_notes_icon(dl, cx, cy, color, sz)
 	case .Browser:
 		draw_browser_icon(dl, cx, cy, color, sz)
+	case .Phone:
+		draw_phone_pane_icon(dl, cx, cy, color, sz)
 	case .Files:
 		draw_files_icon(dl, cx, cy, color, sz)
 	case .More_Agents:
@@ -429,34 +432,20 @@ draw_launchpad_chip :: proc(
 ) {
 	r := chip.r
 	rad := r.h * 0.5
-	is_soon := chip.item.soon
 
 	fill := Color{0, 0, 0, 0}
-	if hov && !is_soon {
+	if hov {
 		fill = th.hover_fill
 	}
-	bdr := (hov && !is_soon) ? th.border_strong : th.border
-	if is_soon {
-		bdr[3] *= 0.62
-	}
+	bdr := hov ? th.border_strong : th.border
 	draw_rect(dl, r, fill, rad, bdr, 1.0)
 
-	ic := is_soon ? th.text_muted : (hov ? th.text : th.text_secondary)
-	if is_soon do ic[3] *= 0.72
+	ic := hov ? th.text : th.text_secondary
 	draw_launcher_item_icon(dl, chip.item, r.x + 17.0, r.y + r.h * 0.5, ic, th, 13.0)
 
 	tx := r.x + 29.0
-	tcol := is_soon ? th.text_muted : (hov ? th.text : th.text_secondary)
-	if is_soon {
-		tcol[3] *= 0.78
-		soon_lbl := tr(loc, .Launch_Soon)
-		sw := measure_text(soon_lbl, 10.0, .Regular)
-		draw_text_ellipsized(dl, chip.item.label, tx, r, max(16.0, r.w - 38.0 - sw), 12.5, tcol, .Regular)
-		scol := th.text_muted; scol[3] *= 0.65
-		draw_text_right(dl, soon_lbl, r, 11.0, 10.0, scol, .Regular)
-	} else {
-		draw_text_ellipsized(dl, chip.item.label, tx, r, max(16.0, r.w - 38.0), 12.5, tcol, .Regular)
-	}
+	tcol := hov ? th.text : th.text_secondary
+	draw_text_ellipsized(dl, chip.item.label, tx, r, max(16.0, r.w - 38.0), 12.5, tcol, .Regular)
 }
 
 Project_Target_Kind :: enum {

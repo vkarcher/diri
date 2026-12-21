@@ -23,7 +23,7 @@ Prof_State :: struct {
 	active:   int,
 	last:     [PROF_MAX]string, // each profile's last open session
 	sessions: map[string]int,  // session id -> profile, for sessions outside folders
-	dot:      [PROF_MAX]Sbg_Dot, // the strongest signal of each profile's sessions (sbg_rebuild)
+	dot:      [PROF_MAX]Prof_Dot, // the strongest signal of each profile's sessions (sbg_rebuild)
 	pending:  string, // the session last selected, resolved at the next rebuild (prof_filter)
 	unread:   bool, // profiles.json exists but could not be read: it is left as it is
 }
@@ -210,7 +210,7 @@ prof_filter :: proc(app: ^App_State) {
 			prof_assign(id, p)
 			added = true
 		}
-		if d := sbg_dot_for(st, c.woke[i]); d > g_prof.dot[p] && c.section[i] != .Hidden && c.section[i] != .Settled && c.section[i] != .Snoozed do g_prof.dot[p] = d
+		if d := prof_dot_for(st, c.woke[i]); d > g_prof.dot[p] && c.section[i] != .Hidden && c.section[i] != .Settled do g_prof.dot[p] = d
 		if p != g_prof.active do c.section[i] = .Hidden
 	}
 	if added do prof_save()
@@ -248,7 +248,7 @@ prof_latest :: proc(app: ^App_State, p: int) -> int {
 	now := diri_now_unix()
 	for i in 0 ..< min(app.agent_count, MAX_AGENTS) {
 		a := &app.agents[i]
-		if a.archived || a.dup_hidden || !remote_scope_admits(a) || len(agent_id(a)) == 0 || app.sbg.parent[i] >= 0 do continue // listed top rows only, as sbg_rebuild lists them
+		if a.archived || row_dup_hidden(a) || !remote_scope_admits(a) || len(agent_id(a)) == 0 || app.sbg.parent[i] >= 0 do continue // listed top rows only, as sbg_rebuild lists them
 		if app.sbg.scope > 0 && a.group != app.sbg.scope - 1 do continue
 		if sbg_settled_now(app, i) || app.sbg.snoozed_until[i] > now || prof_of_agent(app, i) != p do continue
 		if best < 0 || a.sort_ts > app.agents[best].sort_ts do best = i
@@ -348,7 +348,7 @@ prof_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok:
 	if !prof_enabled() do return false
 	w := max(app.sidebar_width, 120)
 	switch Scroll_Phase(ev.phase) {
-	case .None:
+	case .None, .Notch: // a wheel notch is never a swipe
 		return false
 	case .Momentum:
 		return s.ate
@@ -361,7 +361,7 @@ prof_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok:
 			prof_switch(app, p)
 			s.off = spring_init(0)
 		}
-		if !list_ok || !rect_contains(sg.list_vp_r, ev.x, ev.y) || app.sb_drag.active do return false
+		if !list_ok || !rect_contains(sg.list_vp_r, ev.x, ev.y) || sb_drag_active(&app.sb_drag) do return false
 		s.mode = .Deciding
 		fallthrough
 	case .Changed:
@@ -477,7 +477,7 @@ g_prof_peer_of: [2]int // 1 + the profile g_prof_peer_sbg holds, and the active 
 prof_draw_peer :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sm: Size_Metrics, lay: Shell_Layout, height, dt: f32) -> (anim: bool) {
 	s := &g_prof_swipe
 	p := prof_peer()
-	if p < 0 || !app.sidebar_open || app.sb_drag.active do return false
+	if p < 0 || !app.sidebar_open || sb_drag_active(&app.sb_drag) do return false
 	act := g_prof.active
 	g_prof_peer_keep = app.sbg
 	g_prof.active, s.peer_pass = p, true // through the layout too, which may rebuild the list
@@ -606,11 +606,11 @@ prof_draw_row :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, th: ^Theme, sm: 
 	}
 	right := r.x + r.w - 16
 	draw_chevrons_up_down(dl, right, cy, th.text_muted)
-	dot := Sbg_Dot.None
+	dot := Prof_Dot.None
 	for d, p in g_prof.dot[:len(g_prof.names)] do if p != g_prof.active && d > dot do dot = d
 	end := right - 12
 	if dot >= .Unread {
-		draw_rect(dl, Rect{end - 6, cy - 3, 6, 6}, sbg_dot_color(dot, th), 3)
+		draw_rect(dl, Rect{end - 6, cy - 3, 6, 6}, prof_dot_color(dot, th), 3)
 		end -= 14
 	}
 	draw_text_ellipsized(dl, name, tx, r, max(0, end - tx), sm.body_pt - 0.5, th.text, .Medium)
@@ -665,7 +665,7 @@ PROF_NEW_NAME := [Locale]string {
 // opens that session (its profile comes along); it leaves after a few seconds, or as soon as the session
 // no longer waits or its profile is shown.
 
-PROF_NOTICE_SEC :: f32(8)
+PROF_NOTICE_SEC :: f64(8)
 PROF_NOTICE_W   :: f32(260)
 PROF_NOTICE_H   :: f32(52)
 
@@ -673,7 +673,7 @@ Prof_Notice :: struct {
 	id:      [64]u8,
 	id_len:  int,
 	profile: int,
-	until:   f32, // app.elapsed_sec when it leaves
+	until:   f64, // app.elapsed_sec when it leaves
 	vis:     Spring,
 	r:       Rect,
 }
@@ -698,7 +698,7 @@ prof_notice_idx :: proc(app: ^App_State) -> int {
 	n := &g_prof_notice
 	if n.id_len == 0 || app.elapsed_sec >= n.until || n.profile == g_prof.active do return -1
 	i := find_agent_idx_by_id(app, string(n.id[:n.id_len]))
-	if i < 0 || sbg_dot_for(resolve_agent_status(&app.agents[i]), false) != .Attention do return -1
+	if i < 0 || prof_dot_for(resolve_agent_status(&app.agents[i]), false) != .Attention do return -1
 	return i
 }
 
@@ -724,7 +724,7 @@ prof_notice_frame :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sheet: Re
 	tw := n.r.w - 32 - 14
 	draw_text_ellipsized(dl, title, tx, Rect{tx, n.r.y + 9, tw, 18}, tw, 12.5, ff_alpha(th.text, a), .Medium)
 	draw_text_ellipsized(dl, fmt.tprintf(PROF_WAITING_IN[app.locale], prof_name(n.profile)), tx, Rect{tx, n.r.y + 27, tw, 16}, tw, 11.5, ff_alpha(th.text_secondary, a), .Regular)
-	if idx >= 0 && !moving do diri_os_request_render_after(f64(n.until - app.elapsed_sec) * 1000 + 50) // to leave on time
+	if idx >= 0 && !moving do diri_os_request_render_after((n.until - app.elapsed_sec) * 1000 + 50) // to leave on time
 	return moving
 }
 
@@ -744,4 +744,41 @@ PROF_WAITING_IN := [Locale]string {
 	.EN = "Waiting in %s",
 	.ES = "Esperando en %s",
 	.ZH = "在%s中等待",
+}
+
+// The strongest signal among a profile's sessions: attention > failed > unread > working.
+Prof_Dot :: enum u8 {
+	None,
+	Working,
+	Unread,
+	Failed,
+	Attention,
+}
+
+prof_dot_for :: proc(status: Thread_Status, woke: bool) -> Prof_Dot {
+	switch status {
+	case .Pending_Approval, .Awaiting_Input, .Plan_Ready:
+		return .Attention
+	case .Failed:
+		return .Failed
+	case .Completed, .Left_On:
+		return .Unread
+	case .Working, .Connecting:
+		return .Working
+	case .Idle:
+	}
+	return woke ? .Attention : .None
+}
+
+prof_dot_color :: proc(d: Prof_Dot, th: ^Theme) -> Color {
+	switch d {
+	case .Attention:
+		return th.status_waiting
+	case .Failed:
+		return sbg_failed_color(th)
+	case .Unread:
+		return th.status_active
+	case .None, .Working:
+	}
+	return th.text_muted
 }

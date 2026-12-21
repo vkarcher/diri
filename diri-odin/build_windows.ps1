@@ -20,6 +20,9 @@ $label = if ($Release) { "" } else { "dev $tag" }
 foreach ($s in @("vs", "ps")) {
     Run "$sdk\fxc.exe" /nologo /O3 /T "${s}_4_0" /E "${s}_main" /D HLSL=1 /Fh "$out\quad_$s.h" /Vn "g_${s}_main" src\plat\quad.shader
 }
+foreach ($s in @("blur_vs", "down_ps", "axis_ps", "comp_ps")) {
+    Run "$sdk\fxc.exe" /nologo /O3 /T "$($s.Substring($s.Length - 2))_4_0" /E $s /D HLSL=1 /Fh "$out\$s.h" /Vn "g_$s" src\plat\blur.shader
+}
 Run "$sdk\rc.exe" /nologo /fo "$out\diri.res" windows\diri.rc
 
 # The version strings go in a header: Windows PowerShell 5.1 drops quotes inside native arguments.
@@ -29,7 +32,7 @@ $flags = @("--target=x86_64-pc-windows-msvc", "-O2", "-Wall", "-Wextra", "-Wno-u
     "-Dstrdup=_strdup", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_WARNINGS", "-I$out", "-I$stb", "-include", "$out\diri_build.h")
 if ($Trace) { $flags += @("-g", "-gcodeview", "-DDIRI_CRASH_TRACE") }
 $objs = @()
-foreach ($f in "plat\plat_common.c", "plat\plat_icons.c", "plat\plat_events.c", "plat\plat_stubs.c", "plat\plat_win32.c", "plat\posix_win32.c", "plat\plat_text_dw.cpp", "plat\plat_d3d.cpp", "daemon_win32.c") {
+foreach ($f in "plat\plat_common.c", "plat\plat_icons.c", "plat\plat_events.c", "plat\plat_stubs.c", "plat\plat_win32.c", "plat\posix_win32.c", "plat\term_win32.c", "plat\plat_text_dw.cpp", "plat\plat_d3d.cpp", "daemon_win32.c") {
     $o = "$out\$([IO.Path]::GetFileNameWithoutExtension($f)).obj"
     $std = if ($f.EndsWith(".cpp")) { "-std=c++17" } else { "-std=gnu11" }
     Run $clang @flags $std -c "src\$f" -o $o
@@ -39,10 +42,8 @@ Run $ar /nologo "/out:src\platform_windows.lib" @objs
 
 $libs = "d3d11.lib dxgi.lib dwrite.lib dwmapi.lib imm32.lib ole32.lib oleaut32.lib uuid.lib shell32.lib user32.lib gdi32.lib ws2_32.lib winhttp.lib advapi32.lib psapi.lib userenv.lib /STACK:8388608 /OPT:REF /OPT:ICF" # the stack macOS and Linux give the main thread
 if ($Test) {
-    $ErrorActionPreference = "Continue" # the compiler's warnings go to stderr; the exit codes decide
-    $first = ((python scripts/platform/run_tests.py - windows names) -split ",")[0..29] -join "," # odin starts the program itself; the rest run it again
-    odin test src -o:minimal -define:ODIN_TEST_FANCY=false "-define:ODIN_TEST_NAMES=$first" "-define:DIRI_BUILD_TAG=$tag" "-out:$out\diri-tests.exe" "-extra-linker-flags:$libs" -keep-executable
-    "odin test: exit $LASTEXITCODE"
+    # In quotes: PowerShell cuts a bare -build-mode:test in two, and odin then builds the app instead.
+    Run odin build src "-build-mode:test" "-o:minimal" "-define:ODIN_TEST_FANCY=false" "-define:ODIN_TEST_THREADS=1" "-define:DIRI_BUILD_TAG=$tag" "-out:$out\diri-tests.exe" "-extra-linker-flags:$libs"
     Run python scripts/platform/run_tests.py "$out\diri-tests.exe" windows
     exit
 }

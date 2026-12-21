@@ -19,6 +19,7 @@ g_sc: struct {
 	qc:    i32,
 	bg:    [4]f32,
 	png:   string,
+	talk:  bool, // the open chat has messages (sc_reset)
 }
 
 sc_frame :: proc(events: ..Event) {
@@ -78,6 +79,23 @@ sc_key :: proc(k: Key_Code, mods: u32 = 0) {
 	sc_settle(3)
 }
 
+sc_text :: proc(s: string) {
+	ev := Event{kind = .Text, text_len = i32(len(s))}
+	copy(ev.text[:], s)
+	sc_frame(ev)
+	sc_settle(3)
+}
+
+// Session ids that are settled, in the order a..h.
+sc_settled :: proc() -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for c in 'a' ..= 'h' {
+		i := find_agent_idx_by_id(&g_app, fmt.tprintf("s-%c", c))
+		if i >= 0 && sbg_is_settled(&g_app, i) do strings.write_rune(&b, c)
+	}
+	return strings.to_string(b)
+}
+
 @(private = "file")
 sc_drag :: proc(id: string, dy: f32, shot := "", out := false) {
 	x, y := sc_at(id)
@@ -86,8 +104,9 @@ sc_drag :: proc(id: string, dy: f32, shot := "", out := false) {
 	sc_settle(4)
 	if len(shot) > 0 do sc_shot(shot)
 	if out {
-		sc_frame(Event{kind = .Mouse_Move, x = 700, y = -5})
-		sc_frame(Event{kind = .Mouse_Up, x = 700, y = -5})
+		// Off the window. Within 12 of the sheet still drops on it, and off a Mac the sheet starts at 0.
+		sc_frame(Event{kind = .Mouse_Move, x = 700, y = -20})
+		sc_frame(Event{kind = .Mouse_Up, x = 700, y = -20})
 	} else {
 		sc_frame(Event{kind = .Mouse_Up, x = x, y = y + dy})
 	}
@@ -96,18 +115,28 @@ sc_drag :: proc(id: string, dy: f32, shot := "", out := false) {
 
 // Starts over with sessions a..f in one project (a newest) and g, h in a second one; a is open.
 sc_reset :: proc(t: ^testing.T, home: string) -> bool {
-	store_state_destroy(&g_app.client.state)
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&b, `{{"version":1,"prefs":{{"onboarding_completed":true,"dark_mode":true,"ui_zoom":1.0,"sidebar_width":260.0,"alerts_on":false,"sounds_on":false,"default_model":"claude-opus-5-5","last_active_thread_id":"s-a"}},"groups":[{{"name":"parser","path":"%s/parser"}},{{"name":"website","path":"%s/website"}}],"threads":[`, home, home)
 	titles := [8]string{"Fix the login race", "Retry on 429", "Cache the font atlas", "Drop old migrations", "Profile cold start", "Trim the bundle", "Pricing page copy", "Broken footer links"}
 	now := diri_now_unix()
+	talk := strings.builder_make(context.temp_allocator)
+	if g_sc.talk do for i in 0 ..< 5 {
+		fmt.sbprintf(&talk, `%s{{"from_user":true,"text":"Two sign-ins at once leave one of them logged out. Can you find out why?"}},`, i > 0 ? "," : "")
+		strings.write_string(&talk, `{"text":"Both requests refresh the same token. The second one arrives after the first has replaced it, so the server rejects it and the client signs out.\n\n- The refresh runs once per request, with nothing shared between them\n- The server accepts each refresh token a single time\n- The client treats any rejected refresh as a sign-out\n\nI would keep one refresh in flight and let the other requests wait for its answer. That leaves the server as it is and needs no new setting."}`)
+	}
 	for ti, i in titles {
 		if i > 0 do strings.write_byte(&b, ',')
-		fmt.sbprintf(&b, `{{"id":"s-%c","group_idx":%d,"title":"%s","cwd":"%s","model_id":"claude-opus-5-5","last_provider":"claude","running":false,"updated_at":%d,"messages":[]}}`, rune('a' + i), i < 6 ? 0 : 1, ti, home, now - i64(i) * 3600)
+		fmt.sbprintf(&b, `{{"id":"s-%c","group_idx":%d,"title":"%s","cwd":"%s","model_id":"claude-opus-5-5","last_provider":"claude","running":false,"updated_at":%d,"messages":[%s]}}`, rune('a' + i), i < 6 ? 0 : 1, ti, home, now - i64(i) * 3600, i == 0 ? strings.to_string(talk) : "")
 	}
 	strings.write_string(&b, "]}")
+	return sc_load(t, home, strings.to_string(b), "s-a")
+}
+
+// Starts over from a state.json, with `open` on screen.
+sc_load :: proc(t: ^testing.T, home, state, open: string) -> bool {
+	store_state_destroy(&g_app.client.state)
 	path := fmt.tprintf("%s/.diri-odin/state.json", home)
-	if !testing.expect(t, os.write_entire_file(path, transmute([]u8)strings.to_string(b)) == nil) do return false
+	if !testing.expect(t, os.write_entire_file(path, transmute([]u8)state) == nil) do return false
 	for k in g_app.ui_view.entries do delete(k, runtime.heap_allocator())
 	delete(g_app.ui_view.entries)
 	app_init()
@@ -116,7 +145,7 @@ sc_reset :: proc(t: ^testing.T, home: string) -> bool {
 	sync_app_from_daemon(&g_app)
 	g_app.onboarding.active = false
 	g_app.ui_view.path = ""
-	select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-a"))
+	select_agent(&g_app, find_agent_idx_by_id(&g_app, open))
 	sc_settle()
 	return true
 }
@@ -236,7 +265,7 @@ test_sidebar_close_and_reorder_frames :: proc(t: ^testing.T) {
 	// 5. Asking first: Esc keeps everything, Return closes.
 	if !sc_reset(t, home) do return
 	g_app.sbc.confirm = true
-	g_app.agents[find_agent_idx_by_id(&g_app, "s-a")].is_thinking = true
+	g_app.agents[find_agent_idx_by_id(&g_app, "s-a")].turn = .Working
 	sc_key(.W, MOD_CMD)
 	sc_settle()
 	sc_shot("04-ask-one")
@@ -258,7 +287,7 @@ test_sidebar_close_and_reorder_frames :: proc(t: ^testing.T) {
 	sc_frame(Event{kind = .Mouse_Up, x = ok.x + 5, y = ok.y + 5})
 	sc_settle(3)
 	testing.expect_value(t, sc_rows(), "degh")
-	g_app.settings_tab = 0
+	g_app.settings_tab = .General
 	_ = behavior_open_overlay(&g_app.beh, Overlay_Layer{id = ID_SETTINGS_DIALOG, kind = .Modal})
 	sc_settle()
 	sc_shot("06-settings")
@@ -314,4 +343,67 @@ test_sidebar_close_and_reorder_frames :: proc(t: ^testing.T) {
 	testing.expect_value(t, sc_rows()[6:], "hg") // the other project keeps its order
 	testing.expect(t, sc_rows()[:6] != "befadc")
 	testing.expect(t, !sbo_group_is_ordered(&g_app, 0))
+
+	// 7. Opening a session from the sidebar, then ⌘A and ⌫: edits its draft, closes nothing.
+	if !sc_reset(t, home) do return
+	DRAFT :: "Retry only the idempotent requests"
+	sc_click("s-b")
+	sc_text(DRAFT)
+	sc_click("s-a")
+	sc_click("s-b") // the draft is back, and the last press was on a sidebar row
+	testing.expect_value(t, field_str(&g_app.composer_field), DRAFT)
+	sc_shot("10-draft-open")
+	sc_key(.A, MOD_CMD)
+	sc_shot("11-draft-select-all")
+	testing.expect_value(t, g_app.sbsel.count, 0)
+	testing.expect_value(t, field_selected_text(&g_app.composer_field), DRAFT)
+	sc_key(.Backspace)
+	sc_settle()
+	sc_shot("12-draft-deleted")
+	testing.expect_value(t, field_str(&g_app.composer_field), "")
+	testing.expect_value(t, sc_settled(), "")
+	sc_key(.Backspace) // once more, in the box that is now empty
+	testing.expect_value(t, sc_settled(), "")
+	// The same with nothing typed.
+	sc_click("s-c")
+	sc_key(.A, MOD_CMD)
+	sc_key(.Backspace)
+	testing.expect_value(t, g_app.sbsel.count, 0)
+	testing.expect_value(t, sc_settled(), "")
+	// ⌫ held through a draft stops at the empty box.
+	sc_click("s-b")
+	sc_text("ok")
+	sc_click("s-a")
+	sc_click("s-b")
+	for _ in 0 ..< 6 do sc_key(.Backspace)
+	testing.expect_value(t, field_str(&g_app.composer_field), "")
+	testing.expect_value(t, sc_settled(), "")
+	// ⇧↑ in a draft selects text, not rows.
+	sc_text("ok")
+	sc_click("s-a")
+	sc_click("s-b")
+	sc_key(.Up, MOD_SHIFT)
+	testing.expect_value(t, g_app.sbsel.count, 0)
+	testing.expect_value(t, field_selected_text(&g_app.composer_field), "ok")
+
+	// 8. Rows selected on purpose: ⌘A takes the rest, ⌫ closes them, one ⌘Z brings them back.
+	if !sc_reset(t, home) do return
+	sc_click("s-b", MOD_CMD)
+	sc_key(.A, MOD_CMD)
+	testing.expect_value(t, g_app.sbsel.units, 8)
+	sc_key(.Backspace) // chats end nothing: no question
+	testing.expect(t, !sbc_confirm_on_top(&g_app))
+	testing.expect_value(t, sc_settled(), "abcdefgh")
+	testing.expect_value(t, sc_rows(), "")
+	sc_shot("13-all-closed")
+	sc_key(.Z, MOD_CMD)
+	testing.expect_value(t, sc_settled(), "")
+	testing.expect_value(t, sc_rows(), "abcdefgh") // each where it was
+	// A lone ⌫ closes the row just clicked; held, it stops there.
+	sc_click("s-c")
+	sc_key(.Backspace)
+	for _ in 0 ..< 5 do sc_frame(Event{kind = .Key_Down, key = .Backspace, phase = KEY_PHASE_HELD | KEY_PHASE_REPEAT})
+	testing.expect_value(t, sc_settled(), "c")
+	field_clear(&g_app.composer_field)
+	g_app.beh.focused_id = 0 // leave nothing focused for the next test
 }

@@ -91,6 +91,28 @@ term_pos_to_cell :: proc(ts: ^Term_Session, vp: Rect, px, py: f32) -> (col, row:
 	return clamp(c, 0, max(0, sc.cols - 1)), clamp(r, 0, max(0, sc.rows - 1)), true
 }
 
+term_pos_to_cell_clamped :: proc(ts: ^Term_Session, vp: Rect, px, py: f32) -> (col, row: int, ok: bool) {
+	if ts == nil do return 0, 0, false
+	grid := term_end_grid_rect(ts, vp)
+	m := term_compute_viewport_metrics(grid)
+	sc := term_active_screen(ts)
+	c := int(math.floor((px - m.ox) / m.cell_w))
+	r := int(math.floor((py - m.oy) / m.cell_h))
+	return clamp(c, 0, max(0, sc.cols - 1)), clamp(r, 0, max(0, sc.rows - 1)), true
+}
+
+term_sel_point_at_pos :: proc(ts: ^Term_Session, vp: Rect, px, py: f32) -> (pt: Term_Sel_Point, ok: bool) {
+	if ts == nil do return {}, false
+	grid := term_end_grid_rect(ts, vp)
+	m := term_compute_viewport_metrics(grid)
+	sc := term_active_screen(ts)
+	raw_c := int(math.floor((px - m.ox) / m.cell_w))
+	r := clamp(int(math.floor((py - m.oy) / m.cell_h)), 0, max(0, sc.rows - 1))
+	// Past the left margin selects from column 0; inside or past the right reaches col + 1 (up to sc.cols).
+	sel_col := (raw_c < 0) ? 0 : (clamp(raw_c, 0, max(0, sc.cols - 1)) + 1)
+	return Term_Sel_Point{row = term_window_to_abs_row(ts, r), col = sel_col}, true
+}
+
 // ── Full Diri 1.0 Keyboard Encoding (`keys.rs` parity) ───────────────────────
 
 term_xterm_modifier :: proc(mods: u32) -> int {
@@ -364,30 +386,22 @@ term_paste_clipboard :: proc(ts: ^Term_Session) -> bool {
 	if ts == nil || ts.master_fd < 0 do return false
 
 	// 1. Check for Finder file URLs or raw clipboard image (⌘⌃⇧4 screenshot / Copy Image)
-	fbuf: [16384]u8
-	flen := diri_os_clipboard_extract_files("", raw_data(fbuf[:]), i32(len(fbuf)))
-	if flen > 0 {
-		raw := string(fbuf[:flen])
-		paths := make([dynamic]string, 0, 4, context.temp_allocator)
-		rest := raw
-		for line in strings.split_lines_iterator(&rest) {
-			tr := strings.trim_space(line)
-			if len(tr) == 0 do continue
-			cp := strings.clone_to_cstring(tr, context.temp_allocator)
-			if diri_os_probe_path(cp) > 0 {
-				append(&paths, tr)
-			}
-		}
-		if len(paths) > 0 {
-			return term_inject_dropped_paths(ts, paths[:])
-		}
+	paths := make([dynamic]string, 0, 4, context.temp_allocator)
+	rest := clip_files("")
+	for line in strings.split_lines_iterator(&rest) {
+		tr := strings.trim_space(line)
+		if len(tr) == 0 do continue
+		cp := strings.clone_to_cstring(tr, context.temp_allocator)
+		if diri_os_probe_path(cp) > 0 do append(&paths, tr)
 	}
+	if len(paths) > 0 do return term_inject_dropped_paths(ts, paths[:])
 
 	// 2. Plain text fallback
-	buf: [16384]u8
-	n := diri_os_clipboard_get(raw_data(buf[:]), i32(len(buf)))
-	if n <= 0 do return false
-	return term_write_paste(ts, string(buf[:n]), false)
+	if int(diri_os_clipboard_text_len()) > PASTE_MAX {
+		app_notice(.Paste_Too_Long)
+		return false
+	}
+	return term_write_paste(ts, clip_text(), false)
 }
 
 // ── Mouse Reporting (?1000/?1002/?1003/?1006) & Alt-Scroll (?1007) ───────────
@@ -526,9 +540,24 @@ term_has_selection :: proc(ts: ^Term_Session) -> bool {
 	return ok
 }
 
+// The first `n` rows of history went: a selection stays on the text it was made on.
+term_selection_shift :: proc(ts: ^Term_Session, n: int) {
+	s := &ts.selection
+	if !s.active || ts.use_alt || n <= 0 do return
+	s.anchor.row -= i64(n)
+	s.head.row -= i64(n)
+	if s.anchor.row < 0 && s.head.row < 0 {
+		term_clear_selection(ts)
+		return
+	}
+	if s.anchor.row < 0 do s.anchor = {}
+	if s.head.row < 0 do s.head = {}
+}
+
 term_clear_selection :: proc(ts: ^Term_Session) {
 	if ts == nil do return
 	ts.selection = {}
+	ts.sel_autoscroll_accum = 0
 }
 
 Term_Word_Class :: enum {
@@ -547,6 +576,7 @@ term_is_word_punct :: proc(r: rune) -> bool {
 
 term_cell_word_class :: proc(c: Term_Cell) -> Term_Word_Class {
 	r := c.ch
+	if term_rune_is_cluster(r) do return .Word // a letter with marks on it
 	if r == 0 || r == ' ' || unicode.is_space(r) do return .Whitespace
 	if unicode.is_letter(r) || unicode.is_digit(r) || term_is_word_punct(r) do return .Word
 	return .Punctuation
@@ -635,7 +665,7 @@ term_extract_selected_text :: proc(ts: ^Term_Session, allocator := context.temp_
 			if cell.wide_cont do continue
 			r := cell.ch
 			if r == 0 do r = ' '
-			strings.write_rune(&sb, r)
+			term_write_cell_rune(&sb, ts, r)
 		}
 	}
 	return strings.to_string(sb)
@@ -699,12 +729,12 @@ term_trim_url_right :: proc(row: []Term_Cell, ls, le_in: int) -> int {
 }
 
 @(private = "file")
-term_row_span_string :: proc(row: []Term_Cell, s, e: int, allocator := context.temp_allocator) -> string {
+term_row_span_string :: proc(ts: ^Term_Session, row: []Term_Cell, s, e: int, allocator := context.temp_allocator) -> string {
 	sb: strings.Builder
 	strings.builder_init_len_cap(&sb, 0, max(0, e - s) * 2, allocator)
 	for i in s ..< e {
 		if row[i].wide_cont do continue
-		if row[i].ch != 0 do strings.write_rune(&sb, row[i].ch)
+		if row[i].ch != 0 do term_write_cell_rune(&sb, ts, row[i].ch)
 	}
 	return strings.to_string(sb)
 }
@@ -769,7 +799,7 @@ term_link_span_at_cell :: proc(ts: ^Term_Session, col, window_row: int, allocato
 		}
 		le = term_trim_url_right(row, ls, le)
 		if col >= ls && col < le && le > ls + scheme_len {
-			cand := term_row_span_string(row, ls, le, allocator)
+			cand := term_row_span_string(ts, row, ls, le, allocator)
 			return cand, Term_Link_Span{abs_row = abs_row, col_start = ls, col_end = le, is_osc8 = false}, true
 		}
 		return "", {}, false
@@ -790,7 +820,7 @@ term_link_span_at_cell :: proc(ts: ^Term_Session, col, window_row: int, allocato
 			if row[i].ch == '.' { dot = i; break }
 		}
 		if dot > ws + 4 && dot + 1 < we {
-			cand := term_row_span_string(row, ws, we, context.temp_allocator)
+			cand := term_row_span_string(ts, row, ws, we, context.temp_allocator)
 			return strings.concatenate({"https://", cand}, allocator), Term_Link_Span{abs_row = abs_row, col_start = ws, col_end = we, is_osc8 = false}, true
 		}
 	}
@@ -822,7 +852,7 @@ term_link_tooltip_label :: proc(ts: ^Term_Session, url: string, span: Term_Link_
 	if !span.is_osc8 || ts == nil do return "Open link"
 	row := term_row_cells_at_abs(ts, span.abs_row)
 	if span.col_start >= 0 && span.col_end <= len(row) {
-		shown := strings.trim_space(term_row_span_string(row, span.col_start, span.col_end, context.temp_allocator))
+		shown := strings.trim_space(term_row_span_string(ts, row, span.col_start, span.col_end, context.temp_allocator))
 		if shown == url do return "Open link"
 	}
 	MAX_URL_TIP :: 64
@@ -845,7 +875,7 @@ term_word_at_cell :: proc(ts: ^Term_Session, col, window_row: int) -> string {
 	sb := strings.builder_make(context.temp_allocator)
 	for i in s ..< e {
 		if row[i].wide_cont do continue
-		strings.write_rune(&sb, row[i].ch)
+		term_write_cell_rune(&sb, ts, row[i].ch)
 	}
 	return strings.to_string(sb)
 }
@@ -886,6 +916,9 @@ term_handle_mouse_down :: proc(ts: ^Term_Session, vp: Rect, ev: Event, click_cou
 		if len(seq) > 0 {
 			ts.mouse_button_held = true
 			ts.mouse_held_button = btn
+			ts.mouse_last_col = col
+			ts.mouse_last_row = row
+			ts.mouse_drag_outside = false
 			term_write_bytes(ts, seq)
 			return true
 		}
@@ -905,6 +938,7 @@ term_handle_mouse_down :: proc(ts: ^Term_Session, vp: Rect, ev: Event, click_cou
 
 term_select_begin :: proc(ts: ^Term_Session, col, row: int) {
 	pt := Term_Sel_Point{row = term_window_to_abs_row(ts, row), col = col}
+	ts.sel_autoscroll_accum = 0
 	ts.selection = Term_Selection{
 		active   = true,
 		dragging = true,
@@ -915,37 +949,47 @@ term_select_begin :: proc(ts: ^Term_Session, col, row: int) {
 
 term_handle_mouse_move :: proc(ts: ^Term_Session, vp: Rect, ev: Event) -> bool {
 	if ts == nil do return false
-	col, row, inside := term_pos_to_cell(ts, vp, ev.x, ev.y)
-	if !inside do return false
 
 	if ts.selection.dragging {
-		abs_row := term_window_to_abs_row(ts, row)
-		ts.selection.head = Term_Sel_Point{row = abs_row, col = col + 1}
+		if head, ok := term_sel_point_at_pos(ts, vp, ev.x, ev.y); ok {
+			ts.selection.head = head
+		}
 		return true
 	}
 
-	if ts.mouse_tracking != .Off && ts.scroll_offset == 0 {
-		if ts.mouse_button_held && (ts.mouse_tracking == .Button_Motion || ts.mouse_tracking == .Any_Motion) {
-			if col != ts.mouse_last_col || row != ts.mouse_last_row {
-				ts.mouse_last_col = col
-				ts.mouse_last_row = row
-				buf: [48]u8
-				seq := term_encode_mouse_event(ts.mouse_tracking, ts.mouse_sgr, .Motion_Held, ts.mouse_held_button, ev.mods, col, row, buf[:])
-				if len(seq) > 0 {
-					term_write_bytes(ts, seq)
-					return true
+	if ts.mouse_button_held && ts.mouse_tracking != .Off && ts.scroll_offset == 0 {
+		if ts.mouse_tracking == .Button_Motion || ts.mouse_tracking == .Any_Motion {
+			col, row, ok := term_pos_to_cell_clamped(ts, vp, ev.x, ev.y)
+			if ok {
+				outside := !rect_contains(term_end_grid_rect(ts, vp), ev.x, ev.y)
+				crossed_out := outside && !ts.mouse_drag_outside
+				ts.mouse_drag_outside = outside
+				if col != ts.mouse_last_col || row != ts.mouse_last_row || crossed_out {
+					ts.mouse_last_col = col
+					ts.mouse_last_row = row
+					buf: [48]u8
+					seq := term_encode_mouse_event(ts.mouse_tracking, ts.mouse_sgr, .Motion_Held, ts.mouse_held_button, ev.mods, col, row, buf[:])
+					if len(seq) > 0 {
+						term_write_bytes(ts, seq)
+					}
 				}
 			}
-		} else if !ts.mouse_button_held && ts.mouse_tracking == .Any_Motion {
-			if col != ts.mouse_last_col || row != ts.mouse_last_row {
-				ts.mouse_last_col = col
-				ts.mouse_last_row = row
-				buf: [48]u8
-				seq := term_encode_mouse_event(ts.mouse_tracking, ts.mouse_sgr, .Motion_Free, .Left, ev.mods, col, row, buf[:])
-				if len(seq) > 0 {
-					term_write_bytes(ts, seq)
-					return true
-				}
+		}
+		return true
+	}
+
+	col, row, inside := term_pos_to_cell(ts, vp, ev.x, ev.y)
+	if !inside do return false
+
+	if ts.mouse_tracking == .Any_Motion && ts.scroll_offset == 0 && !ts.mouse_button_held {
+		if col != ts.mouse_last_col || row != ts.mouse_last_row {
+			ts.mouse_last_col = col
+			ts.mouse_last_row = row
+			buf: [48]u8
+			seq := term_encode_mouse_event(ts.mouse_tracking, ts.mouse_sgr, .Motion_Free, .Left, ev.mods, col, row, buf[:])
+			if len(seq) > 0 {
+				term_write_bytes(ts, seq)
+				return true
 			}
 		}
 	}
@@ -956,11 +1000,13 @@ term_handle_mouse_up :: proc(ts: ^Term_Session, vp: Rect, ev: Event) -> bool {
 	if ts == nil do return false
 	if ts.selection.dragging {
 		ts.selection.dragging = false
+		ts.sel_autoscroll_accum = 0
 		return true
 	}
 	if ts.mouse_button_held {
 		ts.mouse_button_held = false
-		col, row, _ := term_pos_to_cell(ts, vp, ev.x, ev.y)
+		ts.mouse_drag_outside = false
+		col, row, _ := term_pos_to_cell_clamped(ts, vp, ev.x, ev.y)
 		buf: [48]u8
 		seq := term_encode_mouse_event(ts.mouse_tracking, ts.mouse_sgr, .Release, ts.mouse_held_button, ev.mods, col, row, buf[:])
 		if len(seq) > 0 {
@@ -971,12 +1017,82 @@ term_handle_mouse_up :: proc(ts: ^Term_Session, vp: Rect, ev: Event) -> bool {
 	return false
 }
 
+// Scrolls primary-screen scrollback while dragging a local terminal selection past the top or
+// bottom edge of the terminal grid. Returns true while more scrollback remains in that direction.
+term_step_drag_autoscroll :: proc(ts: ^Term_Session, vp: Rect, mx, my, dt: f32) -> bool {
+	if ts == nil || !ts.selection.dragging || ts.use_alt || len(ts.sb_lines) == 0 {
+		if ts != nil do ts.sel_autoscroll_accum = 0
+		return false
+	}
+	grid := term_end_grid_rect(ts, vp)
+	if grid.w < 40 || grid.h < 30 {
+		ts.sel_autoscroll_accum = 0
+		return false
+	}
+	// Do not auto-scroll on a stationary press inside the viewport padding before any drag move.
+	if ts.selection.head == ts.selection.anchor && my >= grid.y && my < grid.y + grid.h {
+		ts.sel_autoscroll_accum = 0
+		return false
+	}
+
+	m := term_compute_viewport_metrics(grid)
+	sc := term_active_screen(ts)
+	top_y := m.oy
+	bot_y := m.oy + f32(sc.rows) * m.cell_h
+
+	dir: f32 = 0
+	dist: f32 = 0
+	if my < top_y {
+		dir = 1
+		dist = top_y - my
+	} else if my >= bot_y {
+		dir = -1
+		dist = my - bot_y
+	} else {
+		ts.sel_autoscroll_accum = 0
+		return false
+	}
+
+	if (dir > 0 && ts.scroll_offset >= len(ts.sb_lines)) || (dir < 0 && ts.scroll_offset <= 0) {
+		ts.sel_autoscroll_accum = 0
+		if head, ok := term_sel_point_at_pos(ts, vp, mx, my); ok do ts.selection.head = head
+		return false
+	}
+
+	if ts.sel_autoscroll_accum != 0 && ((dir > 0) != (ts.sel_autoscroll_accum > 0)) {
+		ts.sel_autoscroll_accum = 0
+	}
+
+	t := clamp(dist / 96.0, 0.0, 1.5)
+	lines_per_sec := 6.0 + 30.0 * t * t
+	step_dt := clamp(dt, 0.0, 0.1)
+	ts.sel_autoscroll_accum += dir * lines_per_sec * step_dt
+
+	steps := int(ts.sel_autoscroll_accum)
+	if steps != 0 {
+		ts.sel_autoscroll_accum -= f32(steps)
+		new_off := clamp(ts.scroll_offset + steps, 0, len(ts.sb_lines))
+		if new_off != ts.scroll_offset {
+			ts.scroll_offset = new_off
+			ts.dirty = true
+		}
+		if head, ok := term_sel_point_at_pos(ts, vp, mx, my); ok {
+			ts.selection.head = head
+		}
+	}
+	return (dir > 0 && ts.scroll_offset < len(ts.sb_lines)) || (dir < 0 && ts.scroll_offset > 0)
+}
+
 // Mode-aware scroll wheel handler (Diri 1.0 ScrollRouter fractional accumulator + batched SGR!):
 //   1. Fractional pixel accumulation prevents 120Hz trackpad ticks from flooding Ink/Claude Code TUIs
 //   2. Smooth velocity boost on fast trackpad flicks + discrete wheel ladder
 //   3. Mouse reporting -> single batched write() of SGR/Legacy Wheel_Up / Wheel_Down
 //   4. Alt-screen (and alt_scroll enabled) -> batched Up/Down arrow keys
 //   5. Primary screen -> uncapped instant local scrollback
+// A terminal scrolls by whole lines, so it can't follow the fingers point for point. This, the curve
+// and the 14 pt per line below were tuned together.
+TERM_TRACKPAD_GAIN :: f32(1.8)
+
 term_handle_scroll :: proc(ts: ^Term_Session, vp: Rect, ev: Event) -> bool {
 	if ts == nil || ev.dy == 0 do return false
 	col, row, inside := term_pos_to_cell(ts, vp, ev.x, ev.y)
@@ -990,7 +1106,7 @@ term_handle_scroll :: proc(ts: ^Term_Session, vp: Rect, ev: Event) -> bool {
 			ts.scroll_accum_px = 0
 		}
 		// Gentle velocity curve for fast trackpad momentum swipes
-		scaled_dy := ev.dy
+		scaled_dy := ev.dy * TERM_TRACKPAD_GAIN
 		ad := math.abs(scaled_dy)
 		if ad > 72.0 {
 			scaled_dy *= 2.2

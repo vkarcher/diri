@@ -343,7 +343,7 @@ usage_price_strip_date :: proc(s: string) -> string {
 // Strips a trailing reasoning-effort label (e.g. Antigravity's `gemini-4-neon-high`).
 // Effort changes how many tokens are produced, not the per-token price.
 usage_price_strip_effort :: proc(s: string) -> string {
-	EFFORTS :: [?]string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"}
+	EFFORTS :: [?]string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-persistent"}
 	for e in EFFORTS {
 		if len(s) > len(e) && strings.has_suffix(s, e) do return s[:len(s) - len(e)]
 	}
@@ -430,9 +430,13 @@ usage_apply_price :: proc(b: ^Usage_Bucket, model: string, tk: Usage_Turn_Tokens
 	cost, savings, priced := usage_price_turn(model, tk)
 	if priced {
 		b.cost_usd = cost
+		b.estimated_cost_usd = cost
+		b.billed_cost_usd = 0
 		b.cache_read_savings_usd = savings
 	} else {
 		b.cost_usd = 0
+		b.estimated_cost_usd = 0
+		b.billed_cost_usd = 0
 		b.cache_read_savings_usd = 0
 		b.unpriced_tokens = usage_turn_total(tk)
 		b.unpriced_turns = b.turns
@@ -522,7 +526,7 @@ usage_prices_try_fetch :: proc(home: string, now_unix: i64) -> bool {
 
 // Background-job entry point: loads cached prices, scans transcripts, and refreshes
 // the price list when it is missing or older than a day (re-pricing after a refresh).
-usage_scan_today_with_prices :: proc(s: ^Usage_Today_Summary, now_sec: f32) {
+usage_scan_today_with_prices :: proc(s: ^Usage_Today_Summary, now_sec: f64) {
 	home := os.get_env("HOME", context.temp_allocator)
 	now_unix := time.to_unix_seconds(time.now())
 	g_usage_price_active = &g_usage_prices
@@ -537,6 +541,7 @@ usage_scan_today_with_prices :: proc(s: ^Usage_Today_Summary, now_sec: f32) {
 	if len(home) > 0 && stale && !have {
 		if usage_prices_try_fetch(home, now_unix) do stale = false
 	}
+	if len(home) > 0 do usage_refresh_grok_billed_cache(home, now_unix)
 	usage_scan_today(s, now_sec)
 	if len(home) > 0 && stale && have {
 		if usage_prices_try_fetch(home, now_unix) do usage_scan_today(s, now_sec)

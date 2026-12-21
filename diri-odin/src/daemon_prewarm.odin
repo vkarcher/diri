@@ -40,7 +40,7 @@ prewarm_clear :: proc(d: ^Daemon) {
 		diri_proc_kill_group(pw.pid)
 		append(&d.reap_pids, pw.pid)
 	}
-	if pw.stdin_fd >= 0 do diri_fd_close(pw.stdin_fd)
+	if pw.stdin_fd >= 0 do daemon_job_drop_stdin(pw.stdin_fd)
 	if pw.stdout_fd >= 0 do diri_fd_close(pw.stdout_fd)
 	if pw.stderr_fd >= 0 do diri_fd_close(pw.stderr_fd)
 	delete(pw.tid)
@@ -141,7 +141,7 @@ daemon_handle_prewarm :: proc(d: ^Daemon, obj: json.Object) {
 	if d.state.prefs.prompt_suggestions {
 		init_line = `{"type":"control_request","request_id":"diri-init","request":{"subtype":"initialize","promptSuggestions":true}}`
 	}
-	if !daemon_send_line(in_fd, init_line) {
+	if !daemon_job_send_line(in_fd, init_line) {
 		diri_proc_kill_group(pid)
 		append(&d.reap_pids, pid)
 		diri_fd_close(in_fd)
@@ -247,7 +247,7 @@ home_prewarm_take_tid :: proc(app: ^App_State) -> string {
 }
 
 home_prewarm_tick :: proc(app: ^App_State, on_home: bool) {
-	if !on_home || !app.client.connected || app.composer_field.len == 0 || len(app.composer_attachments) > 0 || g_code_mode_draft || g_remote.machine != 0 {
+	if !on_home || !daemon_client_connected(&app.client) || app.composer_field.len == 0 || len(app.composer_attachments) > 0 || g_code_mode_draft || g_remote.machine != 0 {
 		home_prewarm_cancel(app)
 		return
 	}

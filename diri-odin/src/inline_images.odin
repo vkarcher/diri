@@ -1,38 +1,90 @@
 package diri
 
 import "base:runtime"
+import "core:math/bits"
 import "core:strings"
 
-// ── Inline images: quiet numeric footnote anchors paired with numbered thumbnails ─
+// ── Inline attachments: quiet numeric footnote anchors paired with numbered tiles ─
 //
-// An image pasted, dropped or picked while writing keeps one visual copy in the attachment strip
+// An image or file pasted, dropped or picked while writing keeps one tile in the attachment strip
 // (or sent attachment row) with a corner index badge ("1", "2", ...), and places a compact numeric
-// footnote anchor in the flow of the text at the caret. Hovering either the anchor or its
-// thumbnail highlights both and dims siblings; clicking a sent anchor or thumbnail opens zoom.
-// The agent reads "[Image N]" at that spot, matching the Nth entry in [Attached files].
+// footnote anchor in the flow of the text at the caret. Hovering either the anchor or its tile
+// highlights both and dims siblings; clicking a sent image's anchor or thumbnail opens zoom.
+// The agent reads "[Image N]" or "[File N]" at that spot, matching the Nth entry in [Attached files].
+// All kinds share one numbering, in order of appearance: an image, a file, an image are 1, 2, 3.
 //
-// In memory the anchor is one character: a private-use rune (U+10FE00 + key) that measure_text
-// gives a constant advance and draw_text draws as the anchor chip. Wrapping, caret x, hit-testing,
-// selection, bubble sizing and drawing all go through measure_text / draw_text, so they share one
-// layout and renumbering never shifts line wraps. The caret steps over it, Backspace takes it,
-// undo brings it back.
+// A quote (composer_quotes.odin) is numbered with them. It is a block in the text, with its words, and
+// the agent reads the quoted words themselves at that spot, as a blockquote led by the number:
 //
-// Keys 0x80..0xFF are the message box's: one per image, stable while the draft lives, so cut,
-// paste, undo and redo carry the image with its character (g_cinline). Keys 1..0x7F are a sent
-// message's attachment numbers.
+//   Make [Image 1] match
 //
-// Stored text never holds the rune. A sent message keeps "[Image N]" in Store_Message.text (what
-// the agent read, readable on the phone, in session reads and in copies) and att_refs =
-// ATT_REFS_V1, stamped on the user messages with attachments the daemon writes. Messages without
-// it are older and their text is drawn exactly as typed.
+//   > [2]
+//   > the quoted words
+//
+//   but smaller, see [File 3]
+//
+// The number is what tells a quote from a ">" line someone typed or pasted. Attachments keep their
+// own list, and its numbers skip the quotes': here 1 and 3 (inline_att_num).
+//
+// In memory the anchor is one character: a private-use rune that measure_text gives a constant
+// advance and draw_text draws as the anchor chip. Wrapping, caret x, hit-testing, selection, bubble
+// sizing and drawing all go through measure_text / draw_text, so they share one layout and
+// renumbering never shifts line wraps. The caret steps over it, Backspace takes it, undo brings it back.
+//
+// Keys 0x80..0xFF are the message box's: one per attachment, stable while the draft lives, so cut,
+// paste, undo and redo carry the attachment with its character (g_cinline). A sent message's keys
+// are its kind << 8 | its number (1..0x7F); each kind has its own 256 runes, going down from
+// INLINE_TOK_BASE, so text copied out of a bubble knows its kind without the message.
+//
+// Stored text never holds the rune. A sent message keeps "[Image N]" / "[File N]" in
+// Store_Message.text (what the agent read, readable on the phone, in session reads and in copies)
+// and att_refs, stamped on the user messages with attachments the daemon writes: the version says
+// which references are drawn in place. Messages without it are older and their text is drawn
+// exactly as typed.
+//
+// A new kind of attachment: a value in Inline_Kind, its word in inline_ref_open, an ATT_REFS_V* that
+// admits it.
 
 INLINE_TOK_BASE :: u32(0x10FE00) // Supplementary Private Use Area-B
 INLINE_TOK_COMPOSER :: 0x80
 INLINE_TOK_R :: f32(5.0)
-ATT_REFS_V1 :: 1 // Store_Message.att_refs: "[Image N]" in the text is attachment N, shown in place
+
+// Store_Message.att_refs: which references in the text are attachment N, shown in place.
+ATT_REFS_V1 :: 1 // "[Image N]"
+ATT_REFS_V2 :: 2 // and "[File N]", for an attachment that isn't an image
+ATT_REFS_V3 :: 3 // and numbered quotes in place, which attachment numbers skip
+ATT_REFS_LATEST :: ATT_REFS_V3
+
+Inline_Kind :: enum u8 {
+	Image,
+	File, // documents, videos, folders (their path ends in "/")
+	Quote, // a sent one's key has INLINE_QUOTE_OPEN set while it is shown whole
+}
+
+INLINE_QUOTE_OPEN :: 0x40
+INLINE_QUOTE_MAX  :: 31 // numbers are kept as bits of a u32
+
+@(rodata)
+inline_ref_open := [Inline_Kind]string{
+	.Image = "[Image ",
+	.File  = "[File ",
+	.Quote = "[Quote ", // only in drafts, which keep their quotes beside the text (prompt_stash.odin)
+}
+
+inline_kind_of :: proc(path: string) -> Inline_Kind {
+	return att_is_image_path(path) ? .Image : .File
+}
+
+inline_sent_key :: proc(kind: Inline_Kind, n: int) -> int {
+	return int(kind) << 8 | n
+}
+
+inline_key_is_draft :: proc(key: int) -> bool {
+	return key >= INLINE_TOK_COMPOSER && key <= 0xFF
+}
 
 inline_tok_bytes :: proc(key: int) -> [4]u8 {
-	r := INLINE_TOK_BASE + u32(key & 0xFF)
+	r := INLINE_TOK_BASE - (u32(key >> 8) << 8) + u32(key & 0xFF)
 	return {0xF0 | u8(r >> 18), 0x80 | u8((r >> 12) & 0x3F), 0x80 | u8((r >> 6) & 0x3F), 0x80 | u8(r & 0x3F)}
 }
 
@@ -40,8 +92,10 @@ inline_tok_bytes :: proc(key: int) -> [4]u8 {
 inline_tok_at :: proc(s: string, i: int) -> (key: int, ok: bool) {
 	if i < 0 || i + 4 > len(s) || s[i] != 0xF4 || s[i + 1] != 0x8F do return 0, false
 	b2, b3 := s[i + 2], s[i + 3]
-	if b2 < 0xB8 || b2 > 0xBB || (b3 & 0xC0) != 0x80 do return 0, false
-	return int(b2 - 0xB8) << 6 | int(b3 & 0x3F), true
+	if b2 < 0x80 || b2 > 0xBB || (b3 & 0xC0) != 0x80 do return 0, false
+	kind := int(0xBB - b2) >> 2
+	if kind >= len(Inline_Kind) do return 0, false
+	return kind << 8 | int(b2 & 3) << 6 | int(b3 & 0x3F), true
 }
 
 inline_has_tok :: proc(s: string) -> bool {
@@ -92,7 +146,7 @@ inline_digits :: proc(buf: []u8, n: int) -> string {
 	return string(buf[end:])
 }
 
-// Small top-left corner index badge ("1", "2", ...) over a numbered image thumbnail.
+// Small top-left corner index badge ("1", "2", ...) over a numbered tile.
 inline_draw_thumb_badge :: proc(dl: ^Draw_List, thumb: Rect, idx: int, compact: bool, alpha: f32 = 1.0) {
 	if idx <= 0 do return
 	nb: [8]u8
@@ -218,10 +272,11 @@ sent_inline_is_dimmed :: proc(msg_key: u64, idx: int, placed_count: int) -> bool
 
 // ── What a token shows ───────────────────────────────────────────────────────
 
-// Set around drawing a sent message: its attachments (for keys 1..0x7F), the zoom key of the
+// Set around drawing a sent message: its attachments (for its own keys), the zoom key of the
 // message (attachment_zoom.odin) and the theme's colours. Restore the returned value after.
 Inline_Ctx :: struct {
 	atts:       []string,
+	quotes:     u32, // numbers its quotes have
 	zoom_key:   u64,
 	themed:     bool,
 	fill:       Color, // default chip fill (th.hover_fill)
@@ -231,8 +286,9 @@ Inline_Ctx :: struct {
 	hi_num_col: Color, // linked/hovered numeral (th.primary_fg)
 }
 
-inline_ctx_make :: proc(th: ^Theme, atts: []string = nil, zoom_key: u64 = 0) -> Inline_Ctx {
+inline_ctx_make :: proc(th: ^Theme, atts: []string = nil, zoom_key: u64 = 0, quotes: u32 = 0) -> Inline_Ctx {
 	return Inline_Ctx{
+		quotes     = quotes,
 		atts       = atts,
 		zoom_key   = zoom_key,
 		themed     = true,
@@ -258,11 +314,12 @@ inline_ctx_restore :: proc(old: Inline_Ctx) {
 }
 
 inline_tok_path :: proc(key: int) -> string {
-	if key >= INLINE_TOK_COMPOSER {
+	if inline_key_is_draft(key) {
 		for e in g_cinline.entries do if int(e.key) == key && !e.parked do return e.path
 		return ""
 	}
-	if key >= 1 && key <= len(g_ictx.atts) do return g_ictx.atts[key - 1]
+	if Inline_Kind(key >> 8) == .Quote do return ""
+	if i := inline_att_idx(key & 0xFF, g_ictx.quotes); i >= 0 && i < len(g_ictx.atts) do return g_ictx.atts[i]
 	return ""
 }
 
@@ -274,28 +331,33 @@ inline_scale_alpha :: proc(c: Color, a: f32) -> Color {
 @(private = "file")
 inline_draw_token :: proc(dl: ^Draw_List, key: int, x, baseline, pt: f32, color: Color) {
 	r := inline_tok_rect(x, baseline, pt)
-	composer := key >= INLINE_TOK_COMPOSER
+	composer := inline_key_is_draft(key)
+	sent_n := key & 0xFF
 	if composer && g_cinline.hit_n < len(g_cinline.hits) {
 		g_cinline.hits[g_cinline.hit_n] = Inline_Hit{r = r, key = key}
 		g_cinline.hit_n += 1
 	}
 	path := inline_tok_path(key)
-	// Sent inline anchors open attachment zoom on click and bidirectionally link with their
-	// thumbnail row only when the caller provided a non-zero zoom_key (never in canvas mini-cards
+	// Sent inline anchors link with their tile both ways, and open zoom on click when there is a
+	// picture or video to show, only when the caller provided a non-zero zoom_key (never in canvas mini-cards
 	// or flying home-send bubbles).
 	if !composer && g_ictx.zoom_key != 0 {
-		sent_inline_record(dl, r, g_ictx.zoom_key, key)
-		if len(path) > 0 {
-			_ = zoom_thumb(dl, r, path, g_ictx.zoom_key | u64(0x40 + key), true, INLINE_TOK_R)
+		sent_inline_record(dl, r, g_ictx.zoom_key, sent_n)
+		if vid := att_is_video_path(path); vid || att_is_image_path(path) {
+			_ = zoom_thumb(dl, r, path, g_ictx.zoom_key | u64(0x40 + sent_n), true, INLINE_TOK_R, is_video = vid)
 		}
 	}
 
-	num := composer ? (ci_att_index(&g_app, path) + 1) : key
+	num := composer ? composer_inline_num(key) : sent_n
 	linked := false
 	if g_ictx.themed {
-		linked = composer ? (key == g_cinline.hover_key) : sent_inline_is_linked(g_ictx.zoom_key, key)
+		linked = composer ? (key == g_cinline.hover_key) : sent_inline_is_linked(g_ictx.zoom_key, sent_n)
 	}
+	inline_draw_chip(dl, r, num, pt, linked, color)
+}
 
+// The chip itself, in the colours of the Inline_Ctx being drawn; without one, shades of `color`.
+inline_draw_chip :: proc(dl: ^Draw_List, r: Rect, num: int, pt: f32, linked: bool, color: Color) {
 	a := color[3]
 	if linked {
 		draw_rect(dl, r, inline_scale_alpha(g_ictx.hi_fill, a), INLINE_TOK_R)
@@ -316,116 +378,320 @@ inline_draw_token :: proc(dl: ^Draw_List, key: int, x, baseline, pt: f32, color:
 	}
 }
 
+// ── Numbers ──────────────────────────────────────────────────────────────────
+// `quotes` has bit N set when number N is a quote. Attachments take the other numbers in list order.
+
+inline_att_num :: proc(idx: int, quotes: u32) -> int {
+	left := idx
+	for n := 1; ; n += 1 {
+		if n <= INLINE_QUOTE_MAX && quotes & (1 << u32(n)) != 0 do continue
+		if left == 0 do return n
+		left -= 1
+	}
+}
+
+// The 0-based attachment with number n, or -1.
+inline_att_idx :: proc(n: int, quotes: u32) -> int {
+	if n < 1 do return -1
+	if n > INLINE_QUOTE_MAX do return n - 1 - int(bits.count_ones(quotes))
+	if quotes & (1 << u32(n)) != 0 do return -1
+	return n - 1 - int(bits.count_ones(quotes & (1 << u32(n) - 1)))
+}
+
+// A numbered quote starts at byte i: a blockquote whose first line is "[N]". `end`: where its words start.
+inline_quote_label_at :: proc(s: string, i: int) -> (n, end: int, ok: bool) {
+	if !strings.has_prefix(s[i:], "> [") || (i > 0 && s[i - 1] != '\n') do return
+	if i > 0 {
+		prev := strings.last_index_byte(s[:i - 1], '\n') + 1
+		if s[prev] == '>' do return // inside another one
+	}
+	k := i + 3
+	start := k
+	for k < len(s) && k - start < 2 && s[k] >= '0' && s[k] <= '9' {
+		n = n * 10 + int(s[k] - '0')
+		k += 1
+	}
+	if k == start || s[start] == '0' || n > INLINE_QUOTE_MAX || !strings.has_prefix(s[k:], "]\n>") do return 0, 0, false
+	return n, k + 2, true
+}
+
+// The numbers of the quotes in a sent prompt.
+inline_quote_mask :: proc(s: string) -> (mask: u32) {
+	i := 0
+	for i < len(s) {
+		j := strings.index(s[i:], "> [")
+		if j < 0 do return
+		i += j
+		if n, _, ok := inline_quote_label_at(s, i); ok do mask |= 1 << u32(n)
+		i += 3
+	}
+	return
+}
+
+// Byte i is in a numbered quote: what it says there are the quoted words, not references.
+@(private = "file")
+inline_in_quote :: proc(s: string, i: int) -> bool {
+	at := strings.last_index_byte(s[:i], '\n') + 1
+	if s[at] != '>' do return false
+	for at > 0 {
+		prev := strings.last_index_byte(s[:at - 1], '\n') + 1
+		if s[prev] != '>' do break
+		at = prev
+	}
+	_, _, ok := inline_quote_label_at(s, at)
+	return ok
+}
+
+// Store_Message.att_refs for a message being written.
+att_refs_for :: proc(text: string, att_count: int) -> int {
+	if inline_quote_mask(text) != 0 do return ATT_REFS_V3
+	return att_count > 0 ? ATT_REFS_V2 : 0
+}
+
 // ── Sent messages ────────────────────────────────────────────────────────────
 
-// Bitmask of 0-based attachment indices (0..31) referenced as "[Image N]" in `text` and backed by
-// an image file in `atts`.
-inline_ref_mask :: proc(text: string, atts: []string) -> u32 {
-	if len(atts) == 0 || strings.index(text, "[Image ") < 0 do return 0
-	mask: u32 = 0
-	i := 0
-	for i < len(text) {
-		j := strings.index(text[i:], "[Image ")
-		if j < 0 do break
-		at := i + j
-		n, end := inline_ref_at(text, at)
-		if n >= 1 && n <= 32 && n < INLINE_TOK_COMPOSER && n <= len(atts) && att_is_image_path(atts[n - 1]) {
-			mask |= u32(1) << u32(n - 1)
-			i = end
-		} else {
-			i = at + 1
-		}
-	}
-	return mask
+// The next reference in `text` at or after byte `from` that names one of `atts`: "[Image N]" when
+// attachment N is an image, "[File N]" when it is anything else, as far as `att_refs` goes.
+// Anything that names nothing is text.
+Inline_Ref :: struct {
+	at, end: int, // its bytes
+	kind:    Inline_Kind,
+	n:       int, // its number
+	idx:     int, // the attachment it names
 }
 
-// The text a sent message is drawn from: "[Image N]" becomes attachment N's anchor when the
-// message was written with references and attachment N is an image. Anything else is unchanged.
+// `quotes`: the numbers quotes have, when the text itself doesn't hold them (a draft).
+inline_ref_next :: proc(text: string, from: int, atts: []string, att_refs := ATT_REFS_LATEST, quotes: Maybe(u32) = nil) -> (ref: Inline_Ref, ok: bool) {
+	if len(atts) == 0 || att_refs < ATT_REFS_V1 do return
+	mask, given := quotes.?
+	if !given && att_refs >= ATT_REFS_V3 do mask = inline_quote_mask(text)
+	for i := from; i < len(text); i += 1 {
+		j := strings.index_byte(text[i:], '[')
+		if j < 0 do return
+		i += j
+		if ref, ok = inline_ref_at(text, i, atts, att_refs, mask); ok {
+			if given || mask == 0 || !inline_in_quote(text, i) do return
+			ok = false
+		}
+	}
+	return {}, false
+}
+
+inline_ref_at :: proc(s: string, i: int, atts: []string, att_refs := ATT_REFS_LATEST, quotes: u32 = 0) -> (ref: Inline_Ref, ok: bool) {
+	if att_refs < ATT_REFS_V1 do return
+	for open, kind in inline_ref_open {
+		if kind == .Quote || (kind == .File && att_refs < ATT_REFS_V2) do continue
+		if !strings.has_prefix(s[i:], open) do continue
+		k := i + len(open)
+		start, n := k, 0
+		for k < len(s) && k - start < 4 && s[k] >= '0' && s[k] <= '9' {
+			n = n * 10 + int(s[k] - '0')
+			k += 1
+		}
+		if k == start || k >= len(s) || s[k] != ']' || s[start] == '0' do return
+		idx := inline_att_idx(n, quotes)
+		if idx < 0 || idx >= len(atts) || n >= INLINE_TOK_COMPOSER || inline_kind_of(atts[idx]) != kind do return
+		return Inline_Ref{i, k + 1, kind, n, idx}, true
+	}
+	return
+}
+
+// Bitmask of 0-based attachment indices (0..31) the text refers to: their tiles show a number.
+inline_ref_mask :: proc(text: string, atts: []string, att_refs := ATT_REFS_LATEST) -> (mask: u32) {
+	ref, ok := inline_ref_next(text, 0, atts, att_refs)
+	for ok {
+		if ref.idx < 32 do mask |= u32(1) << u32(ref.idx)
+		ref, ok = inline_ref_next(text, ref.end, atts, att_refs)
+	}
+	return
+}
+
+user_msg_ref_mask :: proc(m: ^Store_Message) -> u32 {
+	return inline_ref_mask(m.text, m.attachments[:], m.att_refs)
+}
+
+user_msg_quote_mask :: proc(m: ^Store_Message) -> u32 {
+	return m.att_refs >= ATT_REFS_V3 ? inline_quote_mask(m.text) : 0
+}
+
+// Whether a sent message's text is nothing but references to its attachments (and whitespace): the
+// attachment row says it all, so it is drawn without a bubble. A reference the row shows no
+// tile for keeps the bubble.
+user_msg_only_atts :: proc(m: ^Store_Message) -> bool {
+	return text_only_atts(m.text, m.attachments[:], m.att_refs)
+}
+
+text_only_atts :: proc(s: string, atts: []string, att_refs := ATT_REFS_LATEST) -> bool {
+	if len(atts) == 0 do return false
+	i := 0
+	for i < len(s) {
+		if strings.is_ascii_space(rune(s[i])) {
+			i += 1
+			continue
+		}
+		ref, ok := inline_ref_at(s, i, atts, att_refs)
+		if !ok || ref.idx >= USER_ATT_MAX do return false
+		i = ref.end
+	}
+	return true
+}
+
+// The text a sent message is drawn from: a reference becomes its attachment's anchor when the
+// message was written with references of that kind. Anything else is unchanged.
+// Only attachments, sent beside other panes: the bubble is just the caption naming those (side_panes.odin).
 user_msg_display_text :: proc(m: ^Store_Message) -> string {
 	if m == nil do return ""
-	if m.att_refs < ATT_REFS_V1 || len(m.attachments) == 0 do return m.text
-	return inline_refs_to_runes(m.text, m.attachments[:])
-}
-
-// "[Image N]" -> token N, for N an image among `atts`. Returns `text` itself when none.
-inline_refs_to_runes :: proc(text: string, atts: []string, allocator := context.temp_allocator) -> string {
-	if strings.index(text, "[Image ") < 0 do return text
-	sb: strings.Builder
-	started := false
-	p := 0
-	i := 0
-	for i < len(text) {
-		j := strings.index(text[i:], "[Image ")
-		if j < 0 do break
-		at := i + j
-		n, end := inline_ref_at(text, at)
-		if n >= 1 && n < INLINE_TOK_COMPOSER && n <= len(atts) && att_is_image_path(atts[n - 1]) {
-			if !started {
-				sb = strings.builder_make_len_cap(0, len(text), allocator)
-				started = true
-			}
-			strings.write_string(&sb, text[p:at])
-			b := inline_tok_bytes(n)
-			strings.write_bytes(&sb, b[:])
-			p = end
-			i = end
+	out := m.text
+	if m.att_refs >= ATT_REFS_V1 && len(m.attachments) > 0 {
+		if body, side := prompt_split_side(out); len(side) > 0 && text_only_atts(body, m.attachments[:], m.att_refs) {
+			out = side
 		} else {
-			i = at + 1
+			out = inline_refs_to_runes(out, m.attachments[:], m.att_refs)
 		}
 	}
-	if !started do return text
+	if m.att_refs >= ATT_REFS_V3 do out = inline_quotes_to_runes(out, m.quotes_open)
+	if privacy_mode_active() {
+		out = privacy_redact_text(out, context.temp_allocator)
+	}
+	return out
+}
+
+// Each reference -> its token. Returns `text` itself when there are none.
+inline_refs_to_runes :: proc(text: string, atts: []string, att_refs := ATT_REFS_LATEST, allocator := context.temp_allocator, quotes: Maybe(u32) = nil) -> string {
+	ref, ok := inline_ref_next(text, 0, atts, att_refs, quotes)
+	if !ok do return text
+	sb := strings.builder_make_len_cap(0, len(text), allocator)
+	p := 0
+	for ok {
+		strings.write_string(&sb, text[p:ref.at])
+		b := inline_tok_bytes(inline_sent_key(ref.kind, ref.n))
+		strings.write_bytes(&sb, b[:])
+		p = ref.end
+		ref, ok = inline_ref_next(text, p, atts, att_refs, quotes)
+	}
 	strings.write_string(&sb, text[p:])
 	return strings.to_string(sb)
 }
 
-// "[Image N]" at byte i: N and the byte after "]", or 0.
-@(private = "file")
-inline_ref_at :: proc(s: string, i: int) -> (n, end: int) {
-	k := i + len("[Image ")
-	start := k
-	for k < len(s) && k - start < 4 && s[k] >= '0' && s[k] <= '9' {
-		n = n * 10 + int(s[k] - '0')
-		k += 1
+// Each numbered quote's "[N]" -> its token, so that what draws the text (composer_quotes.odin) can tell
+// it from a blockquote in a message without them. `open`: numbers of the ones shown whole.
+inline_quotes_to_runes :: proc(text: string, open: u32 = 0, allocator := context.temp_allocator) -> string {
+	if inline_quote_mask(text) == 0 do return text
+	sb := strings.builder_make_len_cap(0, len(text) + 8, allocator)
+	p, i := 0, 0
+	for i < len(text) {
+		j := strings.index(text[i:], "> [")
+		if j < 0 do break
+		i += j
+		if n, end, ok := inline_quote_label_at(text, i); ok {
+			strings.write_string(&sb, text[p:i + 2])
+			b := inline_tok_bytes(inline_sent_key(.Quote, n | (open & (1 << u32(n)) != 0 ? INLINE_QUOTE_OPEN : 0)))
+			strings.write_bytes(&sb, b[:])
+			p = end - 1 // from the line break
+		}
+		i += 3
 	}
-	if k == start || k >= len(s) || s[k] != ']' || s[start] == '0' do return 0, 0
-	return n, k + 1
+	strings.write_string(&sb, text[p:])
+	return strings.to_string(sb)
 }
 
-inline_ref_text :: proc(n: int, allocator := context.temp_allocator) -> string {
+// The same text once `by` numbers come before its own.
+inline_refs_shift :: proc(text: string, atts: []string, by: int, allocator := context.temp_allocator) -> string {
+	if by == 0 do return text
+	quotes := inline_quote_mask(text)
+	sb := strings.builder_make_len_cap(0, len(text) + 8, allocator)
+	p := 0
+	for i := 0; i < len(text); i += 1 {
+		if text[i] == '>' && quotes != 0 {
+			if n, end, ok := inline_quote_label_at(text, i); ok {
+				strings.write_string(&sb, text[p:i + 3])
+				strings.write_int(&sb, n + by)
+				p = end - 2 // from the "]"
+			}
+		} else if text[i] == '[' {
+			if ref, ok := inline_ref_at(text, i, atts, quotes = quotes); ok && !(quotes != 0 && inline_in_quote(text, i)) {
+				strings.write_string(&sb, text[p:i])
+				strings.write_string(&sb, inline_ref_text(ref.kind, ref.n + by))
+				p = ref.end
+			}
+		}
+	}
+	if p == 0 do return text
+	strings.write_string(&sb, text[p:])
+	return strings.to_string(sb)
+}
+
+inline_ref_text :: proc(kind: Inline_Kind, n: int, allocator := context.temp_allocator) -> string {
 	buf: [16]u8
 	sb := strings.builder_from_bytes(buf[:])
-	strings.write_string(&sb, "[Image ")
+	strings.write_string(&sb, inline_ref_open[kind])
 	strings.write_int(&sb, n)
 	strings.write_byte(&sb, ']')
 	return strings.clone(strings.to_string(sb), allocator)
 }
 
-// Text that leaves the app (copy from the chat): a sent message's token goes back to "[Image N]",
-// a draft's to its file path.
+// A quote as a blockquote of its own, a blank line before it and after it. `n` > 0: led by its number.
+@(private = "file")
+Quote_Writer :: struct {
+	sb:    strings.Builder,
+	after: bool, // a quote was written last
+}
+
+@(private = "file")
+qw_text :: proc(w: ^Quote_Writer, s: string) {
+	s := s
+	if w.after { // what follows starts a paragraph
+		s = strings.trim_left(strings.trim_left(s, " \t"), "\r\n")
+		if len(s) == 0 do return
+		strings.write_string(&w.sb, "\n\n")
+		w.after = false
+	}
+	strings.write_string(&w.sb, s)
+}
+
+@(private = "file")
+qw_quote :: proc(w: ^Quote_Writer, text: string, n: int) {
+	for len(w.sb.buf) > 0 && strings.is_ascii_space(rune(w.sb.buf[len(w.sb.buf) - 1])) do pop(&w.sb.buf)
+	if len(w.sb.buf) > 0 do strings.write_string(&w.sb, "\n\n")
+	if n > 0 {
+		strings.write_string(&w.sb, "> [")
+		strings.write_int(&w.sb, n)
+		strings.write_string(&w.sb, "]\n")
+	}
+	rest := text
+	first := true
+	for line in strings.split_lines_iterator(&rest) {
+		l := strings.trim_right(line, "\r")
+		if !first do strings.write_byte(&w.sb, '\n')
+		strings.write_string(&w.sb, len(l) > 0 ? "> " : ">")
+		strings.write_string(&w.sb, l)
+		first = false
+	}
+	w.after = true
+}
+
+// Text that leaves the app (copy from the chat): a sent message's token goes back to "[Image N]"
+// or "[File N]", a draft's to its file path or its quoted words.
 inline_runes_to_text :: proc(s: string, allocator := context.temp_allocator) -> string {
 	if !inline_has_tok(s) do return s
-	sb := strings.builder_make_len_cap(0, len(s) + 32, allocator)
+	w := Quote_Writer{sb = strings.builder_make_len_cap(0, len(s) + 32, allocator)}
 	p := 0
-	i := 0
-	for i < len(s) {
-		j := strings.index_byte(s[i:], 0xF4)
-		if j < 0 do break
-		at := i + j
-		if key, ok := inline_tok_at(s, at); ok {
-			strings.write_string(&sb, s[p:at])
-			if key >= INLINE_TOK_COMPOSER {
-				strings.write_string(&sb, inline_tok_path(key))
-			} else {
-				strings.write_string(&sb, inline_ref_text(key))
-			}
-			p = at + 4
-			i = p
+	for i := 0; i < len(s); i += 1 {
+		key, ok := inline_tok_at(s, i)
+		if !ok do continue
+		if i > p do qw_text(&w, s[p:i])
+		if !inline_key_is_draft(key) {
+			qw_text(&w, inline_ref_text(Inline_Kind(key >> 8), key & 0xFF))
+		} else if q := composer_quote_for(key); q != nil {
+			qw_quote(&w, composer_quote_words(q), 0)
 		} else {
-			i = at + 1
+			qw_text(&w, inline_tok_path(key))
 		}
+		p = i + 4
+		i += 3
 	}
-	strings.write_string(&sb, s[p:])
-	return strings.to_string(sb)
+	if p < len(s) do qw_text(&w, s[p:])
+	return strings.to_string(w.sb)
 }
 
 // ── The message box ──────────────────────────────────────────────────────────
@@ -434,6 +700,9 @@ Inline_Entry :: struct {
 	key:    u8,
 	path:   string,
 	parked: bool, // its character left the text (deleted, cut, ×): kept so undo or paste brings it back
+	num:    u8, // the number it shows
+	quote:  bool, // a quote: no path, its words are in g_cq
+	q:      Composer_Quote, // and here once it left the box
 }
 
 Inline_Hit :: struct {
@@ -444,14 +713,17 @@ Inline_Hit :: struct {
 Composer_Inline :: struct {
 	entries:    [dynamic]Inline_Entry,
 	next:       int,
-	hover_key:  int, // token or strip thumbnail under the pointer (both light up), or -1
+	hover_key:  int, // token or strip tile under the pointer (both light up), or -1
 	hits:       [16]Inline_Hit, // tokens drawn this frame
 	hit_n:      int,
 	prev:       [16]Inline_Hit, // and last frame, for the pointer
 	prev_n:     int,
-	clip_plain: string, // the last copy out of the box, as it went to the clipboard
-	clip_rich:  string, // and with its tokens
-	last:       [dynamic]u8, // the text as the last sync left it: a deletion since then is found against it
+	clip_plain:   string, // the last copy out of the box, as it went to the clipboard
+	clip_rich:    string, // and with its tokens
+	last:         [dynamic]u8, // the text as the last sync left it (kept only when inline tokens are present)
+	last_hash:    u64,
+	last_len:     int,
+	last_has_tok: bool,
 }
 
 g_cinline: Composer_Inline
@@ -470,6 +742,9 @@ ci_entry :: proc(key: int) -> int {
 @(private = "file")
 ci_att_index :: proc(app: ^App_State, path: string) -> int {
 	for a, i in app.composer_attachments do if a == path do return i
+	norm := att_path_trim(path)
+	if len(norm) == 0 do return -1
+	for a, i in app.composer_attachments do if att_path_trim(a) == norm do return i
 	return -1
 }
 
@@ -489,25 +764,81 @@ ci_new_key :: proc(path: string) -> int {
 @(private = "file")
 ci_drop_entry :: proc(i: int) {
 	delete(g_cinline.entries[i].path, ci_alloc())
+	composer_quote_free(&g_cinline.entries[i].q)
 	ordered_remove(&g_cinline.entries, i)
 }
 
-// Every draft image forgotten (the box was sent or emptied).
+composer_inline_num :: proc(key: int) -> int {
+	i := ci_entry(key)
+	return i >= 0 ? int(g_cinline.entries[i].num) : 0
+}
+
+// Numbers everything in the text by order of appearance. While a sent prompt is edited, the "[Image 1]"
+// in its text are that message's attachments and count too (message_actions.odin).
+@(private = "file")
+ci_renumber :: proc(app: ^App_State) {
+	if len(g_cinline.entries) == 0 do return
+	s := field_str(&app.composer_field)
+	edit, editing := msg_edit_refs(app)
+	atts, quotes := 0, 0
+	taken := editing ? 0 : inline_quote_mask(s) // by quotes written out in the text (composer_go.odin joins notes with theirs)
+	for i := 0; i < len(s); i += 1 {
+		if editing && s[i] == '[' {
+			if ref, ok := inline_ref_at(s, i, edit.atts, edit.att_refs, edit.quotes); ok do atts = max(atts, ref.idx + 1)
+			continue
+		}
+		key, ok := inline_tok_at(s, i)
+		if !ok do continue
+		if ei := ci_entry(key); ei >= 0 {
+			e := &g_cinline.entries[ei]
+			e.num = u8(inline_att_num(atts + quotes, taken))
+			if e.quote do quotes += 1
+			else if !editing do atts += 1
+		}
+		i += 3
+	}
+}
+
+// Every draft attachment forgotten (the box was sent or emptied).
 composer_inline_reset :: proc() {
-	for e in g_cinline.entries do delete(e.path, ci_alloc())
+	for &e in g_cinline.entries {
+		delete(e.path, ci_alloc())
+		composer_quote_free(&e.q)
+	}
 	clear(&g_cinline.entries)
+	composer_quote_words_clear()
 	g_cinline.hover_key = -1
 	g_cinline.hit_n = 0
 	g_cinline.prev_n = 0
 	clear(&g_cinline.last)
+	g_cinline.last_hash = 0
+	g_cinline.last_len = 0
+	g_cinline.last_has_tok = false
 }
 
 // The text as it is now is the reference for the next sync: an undo or redo, or a prompt loaded
 // back, put it there whole and it is kept exactly as it is.
 composer_inline_baseline :: proc(f: ^Text_Field) {
+	s := field_str(f)
+	has_tok := false
+	if ca := composer_text_analysis_for_field(f, s); ca != nil {
+		has_tok = ca.has_inline_tok
+	} else {
+		has_tok = inline_has_tok(s)
+	}
+	if !has_tok && len(g_cinline.entries) == 0 {
+		clear(&g_cinline.last)
+		g_cinline.last_hash = 0
+		g_cinline.last_len = 0
+		g_cinline.last_has_tok = false
+		return
+	}
 	if g_cinline.last == nil do g_cinline.last = make([dynamic]u8, 0, 256, ci_alloc())
 	clear(&g_cinline.last)
 	append(&g_cinline.last, ..field_bytes(f)[:f.len])
+	g_cinline.last_hash = 0 // baseline updated (e.g. undo/redo); next sync must still reconcile entries
+	g_cinline.last_len = len(s)
+	g_cinline.last_has_tok = has_tok
 }
 
 @(private = "file")
@@ -531,7 +862,7 @@ ci_closes :: proc(b: u8) -> bool {
 	return false
 }
 
-// An image just left the text at byte `at`, where the text on either side now meets. The spaces
+// An attachment just left the text at byte `at`, where the text on either side now meets. The spaces
 // that were around it should not stay doubled: of a space on each side one goes, and a space left
 // before closing punctuation or at the start or end of a line goes too. Only the bytes right at
 // `at` are looked at, so spaces typed elsewhere and newlines stay.
@@ -554,8 +885,32 @@ inline_tidy_gap :: proc(f: ^Text_Field, at: int) {
 	}
 }
 
+// A quote just left the text at byte `at`. The words on either side had lines of their own and keep them:
+// a newline stands where it was, with the spaces around it gone. Beside another quote, or where a line
+// starts or ends, there is nothing to keep apart.
+@(private = "file")
+ci_close_quote_gap :: proc(f: ^Text_Field, at: int) {
+	composer_text_frame_invalidate()
+	s := field_str(f)
+	lo, hi := at, at
+	for lo > 0 && s[lo - 1] == ' ' do lo -= 1
+	for hi < len(s) && s[hi] == ' ' do hi += 1
+	if lo == 0 || hi == len(s) || s[lo - 1] == '\n' || s[hi] == '\n' || quote_tok_at(s, lo - 4) || quote_tok_at(s, hi) {
+		inline_tidy_gap(f, at)
+		return
+	}
+	before := f.shown_caret == at // the caret was in front of it (Delete): it stays there
+	field_cut_bytes(f, lo, hi - lo)
+	b := field_bytes(f)
+	copy(b[lo + 1:f.len + 1], b[lo:f.len]) // there is room: the quote took more
+	b[lo] = '\n'
+	f.len += 1
+	if f.cursor > lo || (f.cursor == lo && !before) do f.cursor += 1
+	if f.sel_anchor > lo do f.sel_anchor += 1
+}
+
 // Puts `path` (already in the attachment list) in the text at the caret. False when there is no
-// room; the image is then attached without a place.
+// room; it is then attached without a place.
 composer_inline_insert :: proc(app: ^App_State, path: string) -> bool {
 	k := ci_new_key(path)
 	if k < 0 do return false
@@ -564,7 +919,67 @@ composer_inline_insert :: proc(app: ^App_State, path: string) -> bool {
 		ci_drop_entry(len(g_cinline.entries) - 1)
 		return false
 	}
+	ci_renumber(app)
 	return true
+}
+
+// A key for a quote that is about to go in the text; -1 when there is none left.
+composer_inline_quote_key :: proc() -> int {
+	k := ci_new_key("")
+	if i := ci_entry(k); i >= 0 do g_cinline.entries[i].quote = true
+	return k
+}
+
+// The quote leaves the box and its words are kept for an undo. Its character leaves the text at the next sync.
+composer_inline_quote_park :: proc(q: Composer_Quote) {
+	q := q
+	i := ci_entry(q.key)
+	if i < 0 {
+		composer_quote_free(&q)
+		return
+	}
+	composer_quote_free(&g_cinline.entries[i].q)
+	g_cinline.entries[i].q = q
+}
+
+// The quotes are forgotten (sent, or put away somewhere else); attachments stay. `parked`: also the
+// ones that already left the text.
+composer_inline_forget_quotes :: proc(parked := true) {
+	#reverse for e, i in g_cinline.entries do if e.quote && (parked || !e.parked) do ci_drop_entry(i)
+}
+
+// Bitmask of composer quote keys (0x80..0xFF) currently in g_cinline.entries.
+composer_inline_quote_key_mask :: proc() -> (mask: [2]u64) {
+	for e in g_cinline.entries {
+		if !e.quote || !inline_key_is_draft(int(e.key)) do continue
+		bit := u32(int(e.key) - INLINE_TOK_COMPOSER)
+		mask[bit >> 6] |= u64(1) << (bit & 63)
+	}
+	return
+}
+
+// Drops every quote entry whose key isn't in `keep`, parked or not. Attachments stay.
+composer_inline_forget_quotes_except :: proc(keep: [2]u64) {
+	#reverse for e, i in g_cinline.entries {
+		if !e.quote do continue
+		if inline_key_is_draft(int(e.key)) {
+			bit := u32(int(e.key) - INLINE_TOK_COMPOSER)
+			if (keep[bit >> 6] & (u64(1) << (bit & 63))) != 0 do continue
+		}
+		ci_drop_entry(i)
+	}
+}
+
+// How many numbered things are in the text.
+composer_inline_placed :: proc() -> (n: int) {
+	for e in g_cinline.entries do if !e.parked do n += 1
+	return
+}
+
+// Whether what an entry stands for is in the box.
+@(private = "file")
+ci_listed :: proc(app: ^App_State, e: ^Inline_Entry) -> bool {
+	return e.quote ? composer_quote_for(int(e.key)) != nil : ci_att_index(app, e.path) >= 0
 }
 
 // Removes n bytes at p, keeping the caret and selection on the same text.
@@ -581,30 +996,78 @@ field_cut_bytes :: proc(f: ^Text_Field, p, n: int) {
 	}
 	f.cursor = shift(f.cursor, p, n)
 	if f.sel_anchor >= 0 do f.sel_anchor = shift(f.sel_anchor, p, n)
-	if f.select_all && f.len == 0 do f.select_all = false
 }
 
 // Keeps the text and the attachment list in step, after any edit: a token whose character left
-// the text parks its image (off the list); one that came back (undo, paste) brings it back; a
-// character with no image (an edit that removed it from the list, a duplicate) leaves the text.
-// Images with a place come first in the list, in text order, so "[Image N]" counts the same way.
+// the text parks its attachment (off the list); one that came back (undo, paste) brings it back; a
+// character with no attachment (an edit that removed it from the list, a duplicate) leaves the text.
+// Those with a place come first in the list, in text order, so the numbers in the text count the same way.
 composer_inline_sync :: proc(app: ^App_State) {
 	f := &app.composer_field
-	defer composer_inline_baseline(f)
 	s := field_str(f)
-	// An edit since the last sync that only took text out, and took an image with it (Backspace,
+	ca := composer_text_analysis_for_field(f, s)
+	has_tok := ca != nil ? ca.has_inline_tok : inline_has_tok(s)
+
+	// Common fast path: no tokens in the draft now and none in the last sync -> skip O(N)
+	// copy into g_cinline.last completely.
+	if len(g_cinline.entries) == 0 && !g_cinline.last_has_tok && !has_tok {
+		if len(g_cinline.last) > 0 do clear(&g_cinline.last)
+		return
+	}
+
+	// If text is byte-for-byte unchanged since the last sync, skip redundant scanning & copying
+	// unless an entry's attachment was removed externally.
+	cur_h := u64(0)
+	if ca != nil {
+		if ca.hash == 0 do ca.hash = text_hash(s) | 1
+		cur_h = ca.hash
+	} else {
+		cur_h = text_hash(s) | 1
+	}
+	if g_cinline.last_hash != 0 && g_cinline.last_hash == cur_h && g_cinline.last_len == len(s) && g_cinline.last_has_tok == has_tok {
+		all_ok := true
+		for &e in g_cinline.entries {
+			if !e.parked && !ci_listed(app, &e) {
+				all_ok = false
+				break
+			}
+		}
+		if all_ok do return
+	}
+
+	defer {
+		ci_renumber(app)
+		composer_inline_baseline(f)
+		if g_cinline.last_has_tok || len(g_cinline.entries) > 0 {
+			s_end := field_str(f)
+			g_cinline.last_hash = text_hash(s_end) | 1
+			g_cinline.last_len = len(s_end)
+		}
+	}
+	// An edit since the last sync that only took text out, and took a token with it (Backspace,
 	// Delete, a word or selection deleted, cut): the two sides meet at the first byte that differs.
-	if prev := string(g_cinline.last[:]); len(s) < len(prev) && ci_tok_count(s) < ci_tok_count(prev) {
+	if prev := string(g_cinline.last[:]); g_cinline.last_has_tok && len(s) < len(prev) && ci_tok_count(s) < ci_tok_count(prev) {
 		p := 0
 		for p < len(s) && s[p] == prev[p] do p += 1
 		q := 0
 		for q < len(s) - p && s[len(s) - 1 - q] == prev[len(prev) - 1 - q] do q += 1
 		if p + q == len(s) {
-			inline_tidy_gap(f, p)
+			at := p // where the first byte that differs is in a character, the character's start
+			for at > 0 && (prev[at] & 0xC0) == 0x80 do at -= 1
+			key, is_tok := inline_tok_at(prev, at)
+			ei := is_tok && len(prev) - len(s) == 4 ? ci_entry(key) : -1
+			if ei >= 0 && g_cinline.entries[ei].quote {
+				ci_close_quote_gap(f, at)
+			} else {
+				old_len := f.len
+				inline_tidy_gap(f, p)
+				if f.len != old_len do composer_text_frame_invalidate()
+			}
 			s = field_str(f)
+			has_tok = inline_has_tok(s)
 		}
 	}
-	if len(g_cinline.entries) == 0 && !inline_has_tok(s) do return
+	if len(g_cinline.entries) == 0 && !has_tok do return
 	seen := make([dynamic]int, 0, 8, context.temp_allocator)
 	strip := make([dynamic]int, 0, 2, context.temp_allocator)
 	i := 0
@@ -622,15 +1085,20 @@ composer_inline_sync :: proc(app: ^App_State) {
 		for k in seen do if k == key { dup = true; break }
 		if ei := ci_entry(key); ei >= 0 && !dup {
 			e := &g_cinline.entries[ei]
-			ai := ci_att_index(app, e.path)
-			if e.parked {
+			ai := e.quote ? -1 : ci_att_index(app, e.path)
+			if e.quote {
+				if e.parked && composer_quote_return(e.q) {
+					e.q = {}
+					e.parked = false
+				}
+			} else if e.parked {
 				if ai < 0 && len(app.composer_attachments) < 8 {
 					append(&app.composer_attachments, strings.clone(e.path))
 					ai = len(app.composer_attachments) - 1
 				}
 				if ai >= 0 do e.parked = false
 			}
-			keep = !e.parked && ai >= 0
+			keep = !e.parked && (e.quote ? ci_listed(app, e) : ai >= 0)
 		}
 		if keep {
 			append(&seen, key)
@@ -645,22 +1113,28 @@ composer_inline_sync :: proc(app: ^App_State) {
 		for k in seen do if k == int(e.key) { on = true; break }
 		if on do continue
 		e.parked = true
-		if ai := ci_att_index(app, e.path); ai >= 0 {
+		if e.quote {
+			composer_quote_take_off(int(e.key))
+		} else if ai := ci_att_index(app, e.path); ai >= 0 {
 			delete(app.composer_attachments[ai])
 			ordered_remove(&app.composer_attachments, ai)
 		}
 	}
 	#reverse for at in strip {
+		key, _ := inline_tok_at(field_str(f), at)
+		ei := ci_entry(key)
 		field_cut_bytes(f, at, 4)
-		inline_tidy_gap(f, at)
+		if ei >= 0 && g_cinline.entries[ei].quote do ci_close_quote_gap(f, at)
+		else do inline_tidy_gap(f, at)
 	}
 
-	// Placed images first, in the order they appear.
+	composer_quotes_order(seen[:]) // in text order too
+	// Placed ones first, in the order they appear.
 	n := len(app.composer_attachments)
 	if n < 2 || len(seen) == 0 do return
 	order := make([dynamic]string, 0, n, context.temp_allocator)
 	for k in seen {
-		if ei := ci_entry(k); ei >= 0 {
+		if ei := ci_entry(k); ei >= 0 && !g_cinline.entries[ei].quote {
 			if ai := ci_att_index(app, g_cinline.entries[ei].path); ai >= 0 do append(&order, app.composer_attachments[ai])
 		}
 	}
@@ -672,9 +1146,9 @@ composer_inline_sync :: proc(app: ^App_State) {
 	copy(app.composer_attachments[:], order[:])
 }
 
-// The key of a placed image, or -1.
+// The key of a placed attachment, or -1.
 composer_inline_key_for :: proc(path: string) -> int {
-	for e in g_cinline.entries do if !e.parked && e.path == path do return int(e.key)
+	for e in g_cinline.entries do if !e.parked && !e.quote && e.path == path do return int(e.key)
 	return -1
 }
 
@@ -692,31 +1166,111 @@ composer_inline_frame :: proc(mx, my: f32, blocked: bool) {
 	g_cinline.hover_key = blocked ? -1 : composer_inline_token_at(mx, my)
 }
 
-// The prompt as sent: each token becomes "[Image N]", N its place in the attachment list.
-composer_inline_export :: proc(app: ^App_State, text: string, allocator := context.temp_allocator) -> string {
-	if !inline_has_tok(text) do return text
-	sb := strings.builder_make_len_cap(0, len(text) + 16, allocator)
+Quote_Form :: enum u8 {
+	Block, // the quoted words, for the agent
+	Mark, // "[Quote N]", for a draft that keeps its quotes beside the text
+}
+
+// The prompt as sent: a token becomes "[Image N]" or "[File N]", and a quote its words. One quote that
+// leads a message with nothing else numbered has no number, as replies always were: there is nothing to
+// tell it from, and older apps read it the same way.
+composer_inline_export :: proc(app: ^App_State, text: string, form := Quote_Form.Block, allocator := context.temp_allocator) -> string {
+	edit, editing := msg_edit_refs(app)
+	if !inline_has_tok(text) && edit.quotes == 0 do return text
+	alone := len(editing ? edit.atts : app.composer_attachments[:]) == 0 && ci_tok_count(text) == 1
+	if alone {
+		key, ok := inline_tok_at(strings.trim_left_space(text), 0)
+		alone = ok && composer_quote_for(key) != nil
+	}
+	quotes: u32 // an edit's own references are renumbered around these
+	if editing do for e in g_cinline.entries do if e.quote && !e.parked do quotes |= 1 << u32(e.num)
+
+	w := Quote_Writer{sb = strings.builder_make_len_cap(0, len(text) + 16, allocator)}
 	p := 0
-	i := 0
-	for i < len(text) {
-		j := strings.index_byte(text[i:], 0xF4)
-		if j < 0 do break
-		at := i + j
-		if key, ok := inline_tok_at(text, at); ok {
-			strings.write_string(&sb, text[p:at])
-			if ai := ci_att_index(app, inline_tok_path(key)); ai >= 0 do strings.write_string(&sb, inline_ref_text(ai + 1))
-			p = at + 4
-			i = p
-		} else {
-			i = at + 1
+	for i := 0; i < len(text); i += 1 {
+		if editing && text[i] == '[' {
+			if ref, ok := inline_ref_at(text, i, edit.atts, edit.att_refs, edit.quotes); ok {
+				if i > p do qw_text(&w, text[p:i])
+				qw_text(&w, inline_ref_text(ref.kind, inline_att_num(ref.idx, quotes)))
+				p = ref.end
+				i = p - 1
+			}
+			continue
+		}
+		key, ok := inline_tok_at(text, i)
+		if !ok do continue
+		if i > p do qw_text(&w, text[p:i])
+		p = i + 4
+		i += 3
+		path := inline_tok_path(key)
+		if q := composer_quote_for(key); q != nil {
+			if form == .Mark do qw_text(&w, inline_ref_text(.Quote, composer_inline_num(key)))
+			else do qw_quote(&w, composer_quote_words(q), alone ? 0 : composer_inline_num(key))
+		} else if editing {
+			qw_text(&w, path) // goes out without the box's attachments
+		} else if ci_att_index(app, path) >= 0 {
+			qw_text(&w, inline_ref_text(inline_kind_of(path), composer_inline_num(key)))
 		}
 	}
-	strings.write_string(&sb, text[p:])
+	if p < len(text) do qw_text(&w, text[p:])
+	return strings.to_string(w.sb)
+}
+
+// A quote put into `text` in place of bytes [at, end).
+inline_quote_put :: proc(text: string, at, end: int, words: string, n: int, allocator := context.temp_allocator) -> string {
+	w := Quote_Writer{sb = strings.builder_make_len_cap(0, len(text) + len(words) + 16, allocator)}
+	qw_text(&w, text[:at])
+	qw_quote(&w, words, n)
+	qw_text(&w, text[end:])
+	return strings.to_string(w.sb)
+}
+
+// The box's text with "[Quote N]" where quotes are and everything else left alone.
+composer_inline_mark_quotes :: proc(text: string) -> string {
+	return ci_replace_quotes(text, true)
+}
+
+// And with nothing there: what was typed, without what was quoted.
+composer_inline_typed :: proc(text: string) -> string {
+	return ci_replace_quotes(text, false)
+}
+
+@(private = "file")
+ci_replace_quotes :: proc(text: string, mark: bool) -> string {
+	if g_cq.n == 0 || !inline_has_tok(text) do return text
+	sb := strings.builder_make_len_cap(0, len(text) + 16, context.temp_allocator)
+	for i := 0; i < len(text); i += 1 {
+		if key, ok := inline_tok_at(text, i); ok && composer_quote_for(key) != nil {
+			strings.write_string(&sb, mark ? inline_ref_text(.Quote, composer_inline_num(key)) : " ")
+			i += 3
+			continue
+		}
+		strings.write_byte(&sb, text[i])
+	}
 	return strings.to_string(sb)
 }
 
-// Copy / cut out of the box: the clipboard gets file paths where the images were; a paste of
-// that same text back into the box brings the images with it.
+// A draft's text with a number wherever one is, as the box showed it.
+inline_draft_to_runes :: proc(text: string, atts: []string, quotes: []Stash_Quote) -> string {
+	mask: u32
+	for q in quotes do if q.n > 0 && q.n <= INLINE_QUOTE_MAX do mask |= 1 << u32(q.n)
+	text := inline_refs_to_runes(text, atts, quotes = mask)
+	for q in quotes do if q.n > 0 {
+		b := inline_tok_bytes(inline_sent_key(.Quote, q.n))
+		text, _ = strings.replace(text, inline_ref_text(.Quote, q.n), string(b[:]), 1, context.temp_allocator)
+	}
+	return text
+}
+
+// A draft's text on one line of a list, without the marks of the quotes kept beside it.
+inline_drop_quote_marks :: proc(text: string, quotes: []Stash_Quote) -> string {
+	text := text
+	for q in quotes do if q.n > 0 do text, _ = strings.replace(text, inline_ref_text(.Quote, q.n), "", 1, context.temp_allocator)
+	return text
+}
+
+// Copy / cut out of the box: the clipboard gets file paths where the tokens were; a paste of
+// that same text back into the box brings the attachments with it.
 composer_inline_copy :: proc(sel: string) -> string {
 	if !inline_has_tok(sel) do return sel
 	plain := inline_runes_to_text(sel)
@@ -728,7 +1282,7 @@ composer_inline_copy :: proc(sel: string) -> string {
 }
 
 // What a paste of `clip` puts in the box. Plain text never becomes a token: any token-like rune
-// in it is dropped. The box's own copy comes back with its images: one cut (parked) returns as
+// in it is dropped. The box's own copy comes back with its attachments: one cut (parked) returns as
 // itself, one still in the text comes back as its path.
 composer_inline_paste :: proc(clip: string, allocator := context.temp_allocator) -> string {
 	rich := len(g_cinline.clip_rich) > 0 && clip == g_cinline.clip_plain
@@ -749,7 +1303,7 @@ composer_inline_paste :: proc(clip: string, allocator := context.temp_allocator)
 					b := src[at:at + 4]
 					strings.write_string(&sb, b)
 				} else if ei >= 0 {
-					strings.write_string(&sb, g_cinline.entries[ei].path)
+					strings.write_string(&sb, inline_runes_to_text(src[at:at + 4]))
 				}
 			}
 			p = at + 4
@@ -762,36 +1316,58 @@ composer_inline_paste :: proc(clip: string, allocator := context.temp_allocator)
 	return strings.to_string(sb)
 }
 
-// A prompt back in the box (a queued message): "[Image N]" for an image among `atts` becomes its
-// token again; the rest are attached without a place.
-composer_load_prompt :: proc(app: ^App_State, prompt: string, atts: []string) {
+// A prompt back in the box (a queued message, a draft): a reference to one of `atts` becomes its
+// token again; the rest are attached without a place. A reference to a file that can't be attached
+// any more (deleted since) becomes its path: the numbers after it move, and it would name another.
+// `quotes`: as for inline_ref_next.
+composer_load_prompt :: proc(app: ^App_State, prompt: string, atts: []string, quotes: Maybe(u32) = nil) {
 	f := &app.composer_field
 	field_clear(f)
 	composer_clear_attachments(app)
 	for a in atts do _ = composer_add_attachment(app, a, false)
+	prompt := composer_take_pasted(prompt) // composer_paste.odin
+	resolved := make([]string, len(atts), context.temp_allocator)
+	for a, i in atts {
+		if ai := ci_att_index(app, a); ai >= 0 do resolved[i] = app.composer_attachments[ai]
+		else do resolved[i] = a
+	}
 	text := prompt
-	if strings.index(prompt, "[Image ") >= 0 {
+	if ref, ok := inline_ref_next(prompt, 0, resolved, quotes = quotes); ok {
 		sb := strings.builder_make_len_cap(0, len(prompt), context.temp_allocator)
 		p := 0
-		i := 0
-		for i < len(prompt) {
-			j := strings.index(prompt[i:], "[Image ")
-			if j < 0 do break
-			at := i + j
-			n, end := inline_ref_at(prompt, at)
-			if n >= 1 && n <= len(atts) && att_is_image_path(atts[n - 1]) && composer_inline_key_for(atts[n - 1]) < 0 && ci_att_index(app, atts[n - 1]) >= 0 {
-				if k := ci_new_key(atts[n - 1]); k >= 0 {
-					strings.write_string(&sb, prompt[p:at])
-					b := inline_tok_bytes(k)
-					strings.write_bytes(&sb, b[:])
-					p = end
+		for ok {
+			path := resolved[ref.idx]
+			if ai := ci_att_index(app, path); ai < 0 {
+				strings.write_string(&sb, prompt[p:ref.at])
+				strings.write_string(&sb, path)
+				p = ref.end
+			} else {
+				stored := app.composer_attachments[ai]
+				if composer_inline_key_for(stored) < 0 {
+					if k := ci_new_key(stored); k >= 0 {
+						strings.write_string(&sb, prompt[p:ref.at])
+						b := inline_tok_bytes(k)
+						strings.write_bytes(&sb, b[:])
+						p = ref.end
+					}
 				}
 			}
-			i = max(end, at + 1)
+			ref, ok = inline_ref_next(prompt, ref.end, resolved, quotes = quotes)
 		}
 		strings.write_string(&sb, prompt[p:])
 		text = strings.to_string(sb)
 	}
 	_ = field_append_text(f, text, true)
+	ci_renumber(app)
+	composer_inline_baseline(f)
+}
+
+// The box's text replaced by one with tokens made just now.
+composer_inline_set_text :: proc(app: ^App_State, text: string) {
+	f := &app.composer_field
+	text := strings.clone(text, context.temp_allocator) // it may point into the box
+	field_clear(f)
+	_ = field_append_text(f, text, true)
+	ci_renumber(app)
 	composer_inline_baseline(f)
 }

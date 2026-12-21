@@ -39,8 +39,9 @@ enum {
 
 /* .phase on DIRI_EV_KEY_DOWN; DIRI_EV_TEXT carries only DIRI_KEY_PHASE_REPEAT. 0: a key with no release to come (a menu item clicked, a synthetic key). */
 enum {
-    DIRI_KEY_PHASE_HELD = 1,   /* a real key press: a DIRI_EV_KEY_UP follows when it is let go */
-    DIRI_KEY_PHASE_REPEAT = 2, /* the key repeating while held */
+    DIRI_KEY_PHASE_HELD = 1,        /* a real key press: a DIRI_EV_KEY_UP follows when it is let go */
+    DIRI_KEY_PHASE_REPEAT = 2,      /* the key repeating while held */
+    DIRI_KEY_PHASE_MOD_RELEASE = 4, /* a modifier key (Ctrl) was released; key = DIRI_KEY_UNKNOWN */
 };
 
 enum {
@@ -96,6 +97,7 @@ enum {
     DIRI_KEY_S = 50,
     DIRI_KEY_MENU_WELCOME = 44, // Help › Welcome to Diri (menu only, no physical key)
     DIRI_KEY_MENU_WHATS_NEW = 51, // Help › What's New (menu only, no physical key)
+    DIRI_KEY_PERIOD = 52,
 };
 
 typedef struct {
@@ -107,7 +109,22 @@ typedef struct {
     char text[64];
     int32_t text_len;
     int32_t phase; // scroll gesture phase (DIRI_SCROLL_PHASE_*); 0 when the platform does not say
+    double timestamp_s; // when it happened, on diri_os_media_time's clock (a joined event: the latest); 0: unknown
 } DiriEvent;
+
+/* Events waiting for a frame. It grows, so nothing that went down is left without its release, and
+   a frame takes them by swapping buffers: what arrives while that frame runs (a file panel's modal
+   loop pumps the run loop) is kept for the next one. */
+typedef struct {
+    DiriEvent *buf[2];
+    int32_t cap[2];
+    int32_t n, write; // events in buf[write]
+} DiriEvQueue;
+DiriEvent *diri_evq_push(DiriEvQueue *q, int32_t kind); // zeroed but for kind and timestamp_s; never NULL
+DiriEvent *diri_evq_last(DiriEvQueue *q, int32_t kind); // the newest, when it is of this kind
+const DiriEvent *diri_evq_take(DiriEvQueue *q, int32_t *n); // valid until the take after this one
+DiriEvQueue *diri_evq_new(void); // tests
+void diri_evq_free(DiriEvQueue *q);
 
 enum {
     DIRI_SCROLL_PHASE_NONE = 0,
@@ -116,6 +133,7 @@ enum {
     DIRI_SCROLL_PHASE_ENDED = 3,
     DIRI_SCROLL_PHASE_CANCELLED = 4,
     DIRI_SCROLL_PHASE_MOMENTUM = 5,
+    DIRI_SCROLL_PHASE_NOTCH = 6, // a mouse wheel's click (macOS): scroll_physics.odin eases it
 };
 
 typedef struct {
@@ -151,6 +169,7 @@ typedef struct {
 int32_t diri_os_anim_fps(void);
 int32_t diri_pacing_link_fps(bool needs_frame, bool want_anim, int32_t anim_fps, int32_t display_fps, double ms_since_input);
 int32_t diri_pacing_on_tick(bool needs_frame, bool want_anim, int32_t anim_fps, int32_t display_fps, double ms_since_frame);
+float diri_pacing_dt(double since_s, bool was_animating, int32_t display_fps);
 bool diri_pacing_drain(double wait_ms, double work_ms, double vsync_ms, double ms_since_drain);
 double diri_pacing_input_delay_ms(int32_t link_fps, bool link_running, int32_t display_fps, double ms_since_frame);
 bool diri_pacing_wake_immediate(bool link_running, int32_t display_fps, double ms_since_frame);
@@ -186,6 +205,9 @@ bool diri_os_headless_take_timer(void);
 void diri_os_headless_live_counts(int32_t *out_wakes4, int32_t *out_loop_wakes);
 void diri_os_proc_usage(double *out_cpu_ms, uint64_t *out_idle_wakeups, uint64_t *out_interrupt_wakeups);
 float diri_os_footprint_mb(void);      // phys_footprint of this process (bench)
+void diri_os_mem_pressure_start(void); // macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE listener
+int32_t diri_os_mem_pressure_poll(uint32_t *out_seq); // 0=normal, 1=warn, 2=critical (atomic)
+uint64_t diri_os_proc_tree_rss_bytes(const int32_t *root_pids, int32_t count, uint64_t *out_rss_bytes);
 double diri_os_uptime_ms(void);         // ms since the platform constructor ran (bench)
 void *diri_vm_alloc(size_t size);       // zero-filled anonymous pages (bg_temp.odin)
 void diri_vm_free(void *p, size_t size);     // hand freed-but-cached malloc pages back to the OS
@@ -265,21 +287,30 @@ typedef struct {
     float u0, v0, u1, v1;     // glyph atlas, when glyph
     float clip[4], fade[4];   // the quad's: x y w h, and y0 y1 size ab (w or size 0 = none)
     uint64_t key;
-    const float *opacity, *dx, *dy;
+    const float *opacity, *dx, *dy, *angle; // angle: radians, clockwise around its middle
     int32_t steps, glyph;
     float period;
 } DiriSprite;
 void diri_os_sprites_set(const DiriSprite *sprites, int32_t n);
 int32_t diri_os_sprites_count(void);
 bool diri_os_marks_supported(void);
-double diri_os_media_time(void); // CACurrentMediaTime: the working mark's one clock
+double diri_os_media_time(void); // CACurrentMediaTime: the clock of frames and events, read now
+double diri_os_frame_time(void); // the same clock, fixed for the frame being built (its vsync when one drove it); now outside a frame
 void diri_os_headless_images_async(void);
+void diri_os_headless_images_hold(bool on);
 double diri_os_headless_gpu_ms(int32_t quad_count, float logical_w, float logical_h, float sx, float sy, float sw, float sh, int32_t reps);
 void diri_os_marks_set(const DiriMark *marks, int32_t n);
 /* Archived rows crumbling (archive_dissolve.odin): n rows of 8 floats (x, y, w, h, q0, q1, progress,
    seed) and the ember colour, for the frame the app just built. */
 void diri_os_dissolve_set(const float *rows, int32_t n, const float *ember);
 void diri_os_marks_test_attach(float w, float h);
+/* Tests (macOS): a view in a window never shown. push queues an event as AppKit's handlers do; frame
+   runs one frame of it through `fn` without presenting and returns how many events it was given. */
+bool diri_os_test_view_open(float w, float h);
+void diri_os_test_view_push(int32_t kind);
+int32_t diri_os_test_view_frame(bool (*fn)(const DiriEvent *ev, int32_t n, float dt));
+bool diri_os_test_view_wants_frame(void);
+void diri_os_test_view_close(void);
 int32_t diri_os_marks_frames(float *out_xywh, uint64_t *out_keys, int32_t cap, int32_t *out_builds);
 typedef bool (*DiriPumpFn)(void);
 void diri_os_set_pump_fn(DiriPumpFn fn);
@@ -292,11 +323,15 @@ int32_t diri_os_widths_load(const char *path);
 bool diri_os_widths_save(const char *path, int32_t min_new);
 void diri_os_run(const char *title, int32_t width, int32_t height, DiriFrameFn frame_fn);
 // font_style: 0=UI Regular, 1=UI Medium, 2=UI Semibold, 3=Mono Tabular, ..., 10=Terminal
+// origin_x: where the text will be drawn (points). Glyph x comes back relative to it, with the
+// subpixel phase taken from the absolute position, so a glyph lands on the same pixel however
+// its line is split into differently coloured runs.
 int32_t diri_os_shape_text(
     const char *utf8,
     int32_t utf8_len,
     float size_pt,
     int32_t font_style,
+    float origin_x,
     DiriShapedGlyph *out_glyphs,
     int32_t max_glyphs,
     float *out_width
@@ -322,6 +357,7 @@ void diri_os_set_ui_zoom(float zoom);
 void diri_os_menu_set_key(int32_t key, uint32_t mods, const char *equiv, uint32_t equiv_mods, bool as_made);
 float diri_os_get_ui_zoom(void);
 float diri_os_pixel_scale(void); // device pixels per logical point, zoom included
+uint32_t diri_os_atlas_gen(void); // bumps whenever the glyph atlas is reset
 float diri_os_first_frame_ms(void);
 void diri_os_begin_titlebar_drag(void);
 /* The window's own buttons, where the app draws them (window_chrome.odin). macOS draws its own. */
@@ -372,6 +408,8 @@ int32_t diri_os_fd_write(int32_t fd, const uint8_t *buf, int32_t len);
 void diri_os_fd_watches_rearm(void);
 void diri_os_set_anim_fps(int32_t fps);
 void diri_os_open_url(const char *url);
+// The name of the app that opens web links ("Safari"). Returns its length, 0 when not known.
+int32_t diri_os_default_browser_name(char *out, int32_t cap);
 #ifdef __APPLE__
 void diri_os_open_url_background(const char *url);
 #endif
@@ -427,6 +465,8 @@ void    diri_os_clear_dropped_paths(void);
 int32_t diri_os_pick_files(char *out_buf, int32_t cap);
 int32_t diri_os_probe_path(const char *path);
 int32_t diri_os_pick_folder(char *out_buf, int32_t cap);
+int32_t diri_os_save_file(const char *default_name, const char *ext, char *out_buf, int32_t cap);
+int32_t diri_os_pick_file(const char *ext, char *out_buf, int32_t cap);
 int64_t diri_os_local_day_start_unix(void);
 
 typedef struct {
@@ -445,6 +485,7 @@ int32_t diri_os_agy_load_conversations(
 );
 // Async image atlas loader for Markdown ![alt](url) previews:
 // Returns 1 if ready (populates out_w/out_h/u0..v1), 0 if loading, -1 if failed.
+uint32_t diri_os_image_gen(void); // changes whenever an image finishes loading
 int32_t diri_os_image_slot(
     const char *url,
     float *out_w,
@@ -462,6 +503,37 @@ int32_t diri_os_zoom_image(const char *path, float *out_w, float *out_h);
 // puts frame `idx` in the place diri_os_image_slot gave the file; returns the frame there now.
 int32_t diri_os_image_frames(const char *path, float *out_delays_ms, int32_t cap);
 int32_t diri_os_image_show_frame(const char *path, int32_t idx);
+int32_t diri_os_image_update_rgba(
+    const char *key,
+    const uint8_t *rgba,
+    int32_t w,
+    int32_t h,
+    float *out_u0,
+    float *out_v0,
+    float *out_u1,
+    float *out_v1
+);
+
+// Native Phone pane bridge (src/phone_pane_bridge.m)
+int32_t diri_os_phone_list_windows(uint8_t *out_json, int32_t cap);
+int32_t diri_os_phone_capture_window(
+    uint32_t wid, float crop_x, float crop_y, float crop_w, float crop_h,
+    uint8_t *out_rgba, int32_t max_bytes, int32_t *out_w, int32_t *out_h,
+    uint64_t prev_hash, uint64_t *out_hash
+);
+int32_t diri_os_phone_decode_bytes(
+    const uint8_t *bytes, int32_t byte_len,
+    uint8_t *out_rgba, int32_t max_bytes, int32_t *out_w, int32_t *out_h,
+    uint64_t prev_hash, uint64_t *out_hash
+);
+bool diri_os_phone_save_crop_png(
+    const uint8_t *rgba, int32_t w, int32_t h,
+    float nx, float ny, float nw, float nh, const char *out_path
+);
+bool diri_os_phone_post_click(uint32_t wid, float wx_norm, float wy_norm);
+bool diri_os_phone_post_swipe(uint32_t wid, float x0_norm, float y0_norm, float x1_norm, float y1_norm, int32_t duration_ms);
+bool diri_os_phone_post_text(uint32_t wid, const char *utf8);
+bool diri_os_phone_post_shortcut(uint32_t wid, uint16_t keycode, uint32_t mod_flags);
 
 // Hardware-decoded AVPlayer video playback bridge (src/video_bridge.m)
 bool    diri_os_video_open(const char *path);
@@ -469,6 +541,7 @@ void    diri_os_video_close(void);
 void    diri_os_video_set_playing(bool playing);
 void    diri_os_video_seek_ms(double ms);
 void    diri_os_video_set_rate(float rate);
+void    diri_os_video_set_muted(bool muted);
 bool    diri_os_video_poll(double *out_time_ms, double *out_dur_ms, float *out_w, float *out_h, bool *out_playing);
 void    diri_os_reveal_in_finder(const char *path);
 

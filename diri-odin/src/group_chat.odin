@@ -116,7 +116,9 @@ group_settle_child_turn :: proc(s: ^Store_State, child_id: string, text: string,
 	m := &s.threads[pi].messages[bi]
 	group_settle_block(m, text, worked_secs, err)
 	// An agent tagged it: that agent gets the reply, or the failure. The person's own tags only show.
-	m.mention.relay = m.mention.reply_to_sender != "You" && (len(strings.trim_space(text)) > 0 || len(err) > 0)
+	// Words from the person went into work its parent gave it: what came of that is still the parent's.
+	asked := m.mention.reply_to_sender != "You" || (m.mention.direct && s.threads[ci].turn_by == s.threads[ci].parent_id)
+	m.mention.relay = asked && (len(strings.trim_space(text)) > 0 || len(err) > 0)
 	s.threads[pi].updated_at = diri_now_unix()
 	return true
 }
@@ -189,6 +191,10 @@ group_relative :: proc(d: ^Daemon, th: ^Store_Thread, by: string) -> bool {
 // is only asking something.
 group_task_from :: proc(th: ^Store_Thread, by: string) {
 	if len(by) > 0 && by != th.parent_id do return
+	if len(by) > 0 && len(th.result) > 0 { // new work: the last result isn't its answer (session_result.odin)
+		delete(th.result)
+		th.result = ""
+	}
 	if th.task_by == by do return
 	delete(th.task_by)
 	th.task_by = strings.clone(by)
@@ -293,17 +299,30 @@ daemon_relay_pump :: proc(d: ^Daemon) {
 	}
 }
 
+// Who a relay turn runs as: the chat's model, at the effort its process runs at, if one is up (the
+// app keeps the person's choice); else the CLI's.
+@(private = "file")
+group_relay_spec :: proc(d: ^Daemon, th: ^Store_Thread) -> Model_Spec {
+	spec := model_spec_by_id(len(th.model_id) > 0 ? th.model_id : DEFAULT_MODEL_ID)
+	if ji := daemon_find_job(d, th.id); ji >= 0 do spec.effort = d.jobs[ji].live.effort
+	return spec
+}
+
+// Something comes before the replies `tidx`'s agent hasn't had, so they don't start a turn now.
+group_relay_waits :: proc(d: ^Daemon, tidx: int) -> bool {
+	th := &d.state.threads[tidx]
+	if th.relay_held || th.closed_bg || th.running || th.limit.resume_at > 0 || th.auto.at > 0 do return true
+	for &q in th.queued do if len(q.by) == 0 do return true // the person's message goes first and takes them
+	return live_choose(d, th, group_relay_spec(d, th), th.cwd, false) == .Queue // a turn of its own is still on
+}
+
 // Starts a turn answering the replies `tidx`'s agent hasn't had, when nothing comes first.
 daemon_relay_turn :: proc(d: ^Daemon, tidx: int) -> bool {
 	th := &d.state.threads[tidx]
 	at := group_relay_due(th)
-	if at < 0 || th.relay_held || th.closed_bg || th.running || th.limit.resume_at > 0 do return false
-	for &q in th.queued do if len(q.by) == 0 do return false // the person's message goes first and takes them
-	spec := model_spec_by_id(len(th.model_id) > 0 ? th.model_id : DEFAULT_MODEL_ID)
-	// The effort its process runs at, if one is up (the app keeps the person's choice); else the CLI's.
-	if ji := daemon_find_job(d, th.id); ji >= 0 do spec.effort = d.jobs[ji].live.effort
+	if at < 0 || group_relay_waits(d, tidx) do return false
+	spec := group_relay_spec(d, th)
 	cwd := strings.clone(th.cwd, context.temp_allocator)
-	if live_choose(d, th, spec, cwd, false) == .Queue do return false // a turn of its own is still on
 	text := group_relay_text(&d.state, tidx)
 	if len(text) == 0 {
 		group_relay_taken(&d.state, th.id)
@@ -394,7 +413,7 @@ daemon_tag_agent_op :: proc(d: ^Daemon, client_fd: i32, obj: json.Object) {
 	}
 	posted_prompt := false
 	if main_too {
-		posted_prompt = .Queue != daemon_submit(d, pidx, model_spec_by_id(parent_model), prompt, req_cwd, atts, send_wants_steer(d, "auto"))
+		posted_prompt = .Queue != daemon_submit(d, pidx, model_spec_by_id(parent_model), prompt, req_cwd, atts, send_wants_steer())
 		pidx = store_find_thread(&d.state, parent_id_owned)
 	}
 	result_sid := parent_id_owned
@@ -427,7 +446,7 @@ daemon_tag_agent_op :: proc(d: ^Daemon, client_fd: i32, obj: json.Object) {
 			inject_at(&d.state.threads, ins, Store_Thread{
 				id         = fmt.aprintf("t-%d-%d", diri_now_unix(), d.next_seq),
 				parent_id  = strings.clone(parent_id_owned),
-				kind       = strings.clone("chat"),
+				kind       = .Chat,
 				group_idx  = gidx,
 				title      = fmt.aprintf("%s · %s", handle, clean_provisional_title(preview_owned, context.temp_allocator)),
 				cwd        = strings.clone(req_cwd),
@@ -472,7 +491,7 @@ daemon_tag_agent_op :: proc(d: ^Daemon, client_fd: i32, obj: json.Object) {
 				},
 			}
 			for att in atts do append(&pmsg.attachments, strings.clone(att))
-			if len(pmsg.attachments) > 0 do pmsg.att_refs = ATT_REFS_V1 // inline_images.odin
+			pmsg.att_refs = att_refs_for(pmsg.text, len(pmsg.attachments)) // inline_images.odin
 			append(&pth.messages, pmsg)
 		}
 		group_post_block(pth, child_id, spec.id, sender_lbl, preview_owned, diri_now_unix())

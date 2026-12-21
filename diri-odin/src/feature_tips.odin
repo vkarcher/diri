@@ -6,14 +6,17 @@ import "core:math"
 import "core:os"
 import "core:strings"
 
-// ── Feature tips: quiet, self-retiring Corner Pocket hints ───────────────────
-// Surfaces hidden Diri Odin capabilities (pinch-to-Canvas, hold ⌘T launch ring,
-// sidebar row swipe, scheduled prompts, Computer Use, split shell) one at a time,
-// only when relevant, and never again once tried or dismissed.
+// ── Feature tips: quiet, self-retiring hints ─────────────────────────────────
+// Surfaces what Diri can do one at a time, when it has just become useful, and never again once
+// tried or dismissed. The gestures (pinch-to-Canvas, hold ⌘T, row swipe, split shell) show a small
+// picture of the app; what the first-run pages used to explain (@ another agent, agents starting
+// agents, events, another computer) and scheduling and computer use are drawn with the ribbon
+// (feature_tips_ribbon.odin). The first comes after the first answer; then at most one a day.
 //
-// Placement: top-right of the active workspace sheet, just below the toolbar,
-// leaving the sidebar footer to Update_Note and keeping clear of the composer,
-// approval cards, and native browser views (WKWebView sits above Metal).
+// Placement: above the sidebar's footer, where the update note opens (update_ready.odin). A tip is
+// about the app, not the session on screen, so it never sits over a pane. The session list gets
+// shorter for it and its rows don't move. An update that is ready goes first; with the sidebar
+// hidden the tip waits.
 //
 // Persistence: never auto-fades — a person may step away from their computer and
 // come back to see it. Instead it plays two calm cycles of its miniature gesture
@@ -27,31 +30,35 @@ Feature_Tip_Id :: enum u8 {
 	Scheduled,
 	Computer_Use,
 	Split_Shell,
+	// What the old welcome pages showed, now said when it is useful (feature_tips_ribbon.odin).
+	Tag_Agent, // after the first answer: @ another agent about it
+	Many_Agents, // after a long task: an agent can start others
+	Events, // once scheduling is known: start agents on events
+	Remote, // after the Mac slept with an agent working: run on another computer
 }
 
 Feature_Tip_Set :: bit_set[Feature_Tip_Id; u16]
 
-FT_COOLDOWN_SEC   :: i64(48 * 3600) // at most one tip every two days
-FT_WARMUP_SEC     :: f32(45.0)      // keep launch calm
-FT_TYPE_QUIET_SEC :: f32(2.0)       // never pop in while typing
+FT_COOLDOWN_SEC   :: i64(24 * 3600) // at most one tip a day
+FT_LONG_TURN_SEC  :: f64(180)       // a task this long is worth splitting
+FT_WARMUP_SEC     :: 45.0      // keep launch calm
+FT_TYPE_QUIET_SEC :: 2.0       // never pop in while typing
 FT_CYCLE_SEC      :: f32(3.2)       // one calm loop of the miniature gesture stage
 FT_LOOPS_INITIAL  :: 2              // play twice on appear, then rest at 0 Hz
 FT_LOOPS_HOVER    :: 1              // hover replays one loop, then rests at 0 Hz
 
-FT_CARD_MIN_W  :: f32(248.0)
-FT_CARD_MAX_W  :: f32(296.0)
-FT_CARD_H      :: f32(58.0)
-FT_CARD_R      :: f32(14.0)
-FT_PAD         :: f32(9.0)
+FT_PAD         :: f32(10.0)
 FT_STAGE_W     :: f32(48.0)
 FT_STAGE_H     :: f32(40.0)
 FT_STAGE_R     :: f32(8.0)
 FT_GAP         :: f32(10.0)
 FT_CLOSE_SZ    :: f32(20.0)
-FT_EDGE_X      :: f32(16.0)
-FT_EDGE_Y      :: f32(16.0)
-FT_MIN_SHEET_W :: f32(520.0)
-FT_MIN_SHEET_H :: f32(240.0)
+FT_TITLE_PT    :: f32(12.5)
+FT_TITLE_LINE  :: f32(17.0)
+FT_SUB_PT      :: f32(11.5)
+FT_SUB_LINE    :: f32(15.0)
+FT_STAGE_MIN_W :: f32(200.0) // a narrower sidebar shows only the words
+FT_MIN_WIN_H   :: f32(480.0) // a shorter window keeps its rows
 
 Ft_Hit :: enum u8 {
 	None,
@@ -64,14 +71,17 @@ Feature_Tips :: struct {
 	path:          string, // "" = no disk I/O (tests, headless renders)
 	used:          Feature_Tip_Set,
 	dismissed:     Feature_Tip_Set,
+	shown:         Feature_Tip_Set, // came up at least once (for telling "did it after the tip" from "knew it")
 	last_shown_at: i64,
 	disabled:      bool,
 
 	// Live state
+	clicking:         bool, // the tip's own click is marking it used: counted as a click, not as doing it
 	has_active:       bool,
 	active:           Feature_Tip_Id,
 	drawn_tip:        Feature_Tip_Id, // kept during fade-out after dismiss/use
 	vis:              Spring,         // 0 = hidden, 1 = visible
+	h:                f32,            // its height at the sidebar's width
 	press:            Ft_Hit,
 	press_sp:         Spring,
 	card_r:           Rect,
@@ -89,21 +99,28 @@ Feature_Tips :: struct {
 	last_active_agent: int,
 	session_switches:  int,
 	new_taps:          int,
-	last_key_at:       f32,
-	started_at:        f32,
+	last_key_at:       f64,
+	started_at:        f64,
 	started_init:      bool,
+	working:           int, // agents working at the last frame
+	turns_done:        int, // turns that finished while the app was open
+	busy_since:        f64, // when the agents last went from none to some working
+	long_turns:        int, // of those, ones that ran past FT_LONG_TURN_SEC
+	slept_mid_turn:    bool, // the computer slept while an agent here was working
+	sleep:             Sleep_Watch,
+	kids_seen_n:       int, // agent_count when children were last counted
 }
 
 g_ftips: Feature_Tips
-g_ftips_clock: f32 = -1       // >= 0 in tests / headless renders
+g_ftips_clock: f64 = -1       // >= 0 in tests / headless renders
 g_ftips_unix: i64 = -1        // >= 0 in tests
 g_ftips_force_reduce: bool    // tests / headless renders
 
 // Settings › General row title and tooltip.
 FT_SETTING := [Locale][2]string{
-	.EN = {"Feature tips", "Subtle hints for gestures and shortcuts"},
-	.ES = {"Consejos", "Sugerencias sutiles para gestos y atajos"},
-	.ZH = {"功能提示", "手势与快捷键的轻提示"},
+	.EN = {"Feature tips", "One hint at a time, when it is useful"},
+	.ES = {"Consejos", "Una sugerencia a la vez, cuando sirve"},
+	.ZH = {"功能提示", "在用得上时，一次一条提示"},
 }
 
 @(private = "file")
@@ -115,6 +132,10 @@ ft_id_key :: proc(id: Feature_Tip_Id) -> string {
 	case .Scheduled:     return "scheduled"
 	case .Computer_Use:  return "computer_use"
 	case .Split_Shell:   return "split_shell"
+	case .Tag_Agent:     return "tag_agent"
+	case .Many_Agents:   return "many_agents"
+	case .Events:        return "events"
+	case .Remote:        return "remote"
 	}
 	return ""
 }
@@ -133,9 +154,13 @@ ft_rest_phase :: proc(id: Feature_Tip_Id) -> f32 {
 	case .Pinch_Canvas:  return 0.54 // 2×2 tile cluster with subtle pinch dots
 	case .Launch_Ring:   return 0.64 // open radial ring with one slice highlighted
 	case .Sidebar_Swipe: return 0.28 // middle row slid left revealing settle stop
-	case .Scheduled:     return 0.66 // clock swept + scheduled row arrived
-	case .Computer_Use:  return 0.50 // perimeter light rounding the top-right corner
+	case .Scheduled:     return 0.7  // a line a day, looped at nine
+	case .Computer_Use:  return 0.85 // rings round the window
 	case .Split_Shell:   return 0.64 // chat beside dark terminal split
+	case .Tag_Agent:     return 0.75 // two strands landed on the other agent
+	case .Many_Agents:   return 0.7  // three lanes open
+	case .Events:        return 0.8  // the ribbon has run on
+	case .Remote:        return 0.9  // running round the other computer
 	}
 	return 0.5
 }
@@ -143,6 +168,16 @@ ft_rest_phase :: proc(id: Feature_Tip_Id) -> f32 {
 ft_actionable :: proc(id: Feature_Tip_Id) -> bool {
 	_ = id
 	return true
+}
+
+// What clicking "Agents can start agents" starts the message with.
+ft_many_prompt :: proc(loc: Locale) -> string {
+	switch loc {
+	case .EN: return "Split this across a few agents: "
+	case .ES: return "Reparte esto entre varios agentes: "
+	case .ZH: return "把这个分给几个智能体："
+	}
+	return ""
 }
 
 // The keys in a tip are the command's own, as this system writes them, so a rebinding shows.
@@ -153,12 +188,16 @@ ft_copy :: proc(loc: Locale, id: Feature_Tip_Id) -> (title, sub: string) {
 		switch loc {
 		case .EN:
 			switch id {
-			case .Pinch_Canvas:  return "Pinch to see all sessions", len(zoom) > 0 ? f("Two fingers out, or %s", zoom) : "Two fingers out"
-			case .Launch_Ring:   return f("Hold %s to pick", ring), "Chat, terminal, note, or browser"
-			case .Sidebar_Swipe: return "Swipe a row to settle", "Right for unread, left to settle"
-			case .Scheduled:     return "Schedule a prompt", "Run recurring work on its own"
-			case .Computer_Use:  return "Let agents use your apps", "Browser or desktop apps"
-			case .Split_Shell:   return "Open a shell beside chat", f("Press %s — agents see your split", shell)
+			case .Pinch_Canvas:  return "Pinch for all sessions", len(zoom) > 0 ? f("Two fingers out, or %s", zoom) : "Two fingers out"
+			case .Launch_Ring:   return f("Hold %s to pick", ring), "Chat, shell, note, browser"
+			case .Sidebar_Swipe: return "Swipe a row to close", "Right: unread. Left: close"
+			case .Scheduled:     return "Schedule a prompt", "For work that repeats"
+			case .Computer_Use:  return "Let agents use apps", "Browser or desktop apps"
+			case .Split_Shell:   return "Shell beside a chat", f("%s, and agents see it", shell)
+			case .Tag_Agent:     return "Ask another agent", "Type @ and its name"
+			case .Many_Agents:   return "Agents can start agents", "Ask it to split the work"
+			case .Events:        return "Start agents on events", "A webhook, a file or Slack"
+			case .Remote:        return "Keep going while you sleep", "Run on another computer"
 			}
 		case .ES:
 			switch id {
@@ -168,6 +207,10 @@ ft_copy :: proc(loc: Locale, id: Feature_Tip_Id) -> (title, sub: string) {
 			case .Scheduled:     return "Programa un mensaje", "Tareas periódicas en segundo plano"
 			case .Computer_Use:  return "Deja que usen tus apps", "Navegador o escritorio"
 			case .Split_Shell:   return "Abre una terminal al lado", f("Pulsa %s — el agente ve tu división", shell)
+			case .Tag_Agent:     return "Pregunta a otro agente", "Escribe @ y su nombre"
+			case .Many_Agents:   return "Un agente inicia otros", "Pídele que reparta el trabajo"
+			case .Events:        return "Inicia agentes con eventos", "Un webhook, un archivo o Slack"
+			case .Remote:        return "Sigue mientras duermes", "En otro ordenador"
 			}
 		case .ZH:
 			switch id {
@@ -177,6 +220,10 @@ ft_copy :: proc(loc: Locale, id: Feature_Tip_Id) -> (title, sub: string) {
 			case .Scheduled:     return "定时运行提示词", "按计划自动执行重复任务"
 			case .Computer_Use:  return "让代理操作你的应用", "控制浏览器或桌面应用"
 			case .Split_Shell:   return "在对话旁打开终端", f("按 %s，代理能看到分屏内容", shell)
+			case .Tag_Agent:     return "问另一个智能体", "输入 @ 和它的名字"
+			case .Many_Agents:   return "智能体可以启动智能体", "让它把工作分出去"
+			case .Events:        return "由事件启动智能体", "Webhook、文件或 Slack 消息"
+			case .Remote:        return "睡觉时也继续", "在另一台电脑上运行会话"
 			}
 		}
 	} else {
@@ -184,11 +231,15 @@ ft_copy :: proc(loc: Locale, id: Feature_Tip_Id) -> (title, sub: string) {
 		case .EN:
 			switch id {
 			case .Pinch_Canvas:  return "Zoom out to all sessions", f("Press %s anytime", zoom)
-			case .Launch_Ring:   return f("Hold %s to pick", ring), "Chat, terminal, note, or browser"
-			case .Sidebar_Swipe: return "Swipe a row to settle", "Right for unread, left to settle"
-			case .Scheduled:     return "Schedule a prompt", "Run recurring work on its own"
-			case .Computer_Use:  return "Let agents use your apps", "Browser or desktop apps"
-			case .Split_Shell:   return "Open a shell beside chat", f("Press %s — agents see your split", shell)
+			case .Launch_Ring:   return f("Hold %s to pick", ring), "Chat, shell, note, browser"
+			case .Sidebar_Swipe: return "Swipe a row to close", "Right: unread. Left: close"
+			case .Scheduled:     return "Schedule a prompt", "For work that repeats"
+			case .Computer_Use:  return "Let agents use apps", "Browser or desktop apps"
+			case .Split_Shell:   return "Shell beside a chat", f("%s, and agents see it", shell)
+			case .Tag_Agent:     return "Ask another agent", "Type @ and its name"
+			case .Many_Agents:   return "Agents can start agents", "Ask it to split the work"
+			case .Events:        return "Start agents on events", "A webhook, a file or Slack"
+			case .Remote:        return "Keep going while you sleep", "Run on another computer"
 			}
 		case .ES:
 			switch id {
@@ -198,6 +249,10 @@ ft_copy :: proc(loc: Locale, id: Feature_Tip_Id) -> (title, sub: string) {
 			case .Scheduled:     return "Programa un mensaje", "Tareas periódicas en segundo plano"
 			case .Computer_Use:  return "Deja que usen tus apps", "Navegador o escritorio"
 			case .Split_Shell:   return "Abre una terminal al lado", f("Pulsa %s — el agente ve tu división", shell)
+			case .Tag_Agent:     return "Pregunta a otro agente", "Escribe @ y su nombre"
+			case .Many_Agents:   return "Un agente inicia otros", "Pídele que reparta el trabajo"
+			case .Events:        return "Inicia agentes con eventos", "Un webhook, un archivo o Slack"
+			case .Remote:        return "Sigue mientras duermes", "En otro ordenador"
 			}
 		case .ZH:
 			switch id {
@@ -207,6 +262,10 @@ ft_copy :: proc(loc: Locale, id: Feature_Tip_Id) -> (title, sub: string) {
 			case .Scheduled:     return "定时运行提示词", "按计划自动执行重复任务"
 			case .Computer_Use:  return "让代理操作你的应用", "控制浏览器或桌面应用"
 			case .Split_Shell:   return "在对话旁打开终端", f("按 %s，代理能看到分屏内容", shell)
+			case .Tag_Agent:     return "问另一个智能体", "输入 @ 和它的名字"
+			case .Many_Agents:   return "智能体可以启动智能体", "让它把工作分出去"
+			case .Events:        return "由事件启动智能体", "Webhook、文件或 Slack 消息"
+			case .Remote:        return "睡觉时也继续", "在另一台电脑上运行会话"
 			}
 		}
 	}
@@ -245,6 +304,14 @@ ft_save :: proc(f: ^Feature_Tips) {
 		first = false
 		json_write_str(&sb, ft_id_key(id))
 	}
+	strings.write_string(&sb, `],"shown":[`)
+	first = true
+	for id in Feature_Tip_Id {
+		if id not_in f.shown do continue
+		if !first do strings.write_byte(&sb, ',')
+		first = false
+		json_write_str(&sb, ft_id_key(id))
+	}
 	fmt.sbprintf(&sb, `],"last_shown_at":%d,"disabled":%s}`, f.last_shown_at, f.disabled ? "true" : "false")
 	tmp := fmt.tprintf("%s.tmp", f.path)
 	if os.write_entire_file(tmp, transmute([]u8)strings.to_string(sb)) == nil {
@@ -272,6 +339,13 @@ ft_load :: proc(f: ^Feature_Tips, path: string) {
 		for item in arr {
 			if s, sok := item.(json.String); sok {
 				if id, pok := ft_id_parse(s); pok do f.dismissed += {id}
+			}
+		}
+	}
+	if arr, aok := o["shown"].(json.Array); aok {
+		for item in arr {
+			if s, sok := item.(json.String); sok {
+				if id, pok := ft_id_parse(s); pok do f.shown += {id}
 			}
 		}
 	}
@@ -303,6 +377,8 @@ feature_tips_set_enabled :: proc(on: bool) {
 feature_tips_mark_used :: proc(id: Feature_Tip_Id) {
 	f := &g_ftips
 	changed := id not_in f.used
+	// Telemetry (analytics.odin): did it after the tip came up, or knew it before it ever did.
+	if changed && !f.clicking && len(f.path) > 0 do ft_mark(id, id in f.shown ? "used" : "knew")
 	f.used += {id}
 	if f.has_active && f.active == id {
 		f.has_active = false
@@ -321,7 +397,7 @@ feature_tips_note_key :: proc(app: ^App_State) {
 }
 
 @(private = "file")
-ft_now :: proc(app: ^App_State) -> f32 {
+ft_now :: proc(app: ^App_State) -> f64 {
 	return g_ftips_clock >= 0 ? g_ftips_clock : app.elapsed_sec
 }
 
@@ -351,9 +427,50 @@ ft_has_any_split :: proc(app: ^App_State) -> bool {
 
 @(private = "file")
 ft_sync_implicit_usage :: proc(app: ^App_State) {
+	f := &g_ftips
 	if len(g_sched_ui.list) > 0 do feature_tips_mark_used(.Scheduled)
 	if g_bext.status == .Connected do feature_tips_mark_used(.Computer_Use)
 	if ft_has_any_split(app) do feature_tips_mark_used(.Split_Shell)
+	if len(app.client.events.sources) > 0 do feature_tips_mark_used(.Events)
+	if len(g_remote.hosts) > 0 do feature_tips_mark_used(.Remote)
+	// Children: one means another agent was asked something, several from one parent mean an agent
+	// started them. Counted again only when the list changes.
+	if app.agent_count != f.kids_seen_n {
+		f.kids_seen_n = app.agent_count
+		for i in 0 ..< app.agent_count {
+			a := &app.agents[i]
+			if remote_agent_is(a) do feature_tips_mark_used(.Remote)
+			if a.parent_id_len == 0 do continue
+			feature_tips_mark_used(.Tag_Agent)
+			kids := 0
+			pid := string(a.parent_id_buf[:a.parent_id_len])
+			for j in 0 ..< app.agent_count {
+				b := &app.agents[j]
+				if b.parent_id_len > 0 && string(b.parent_id_buf[:b.parent_id_len]) == pid do kids += 1
+			}
+			if kids >= 2 do feature_tips_mark_used(.Many_Agents)
+		}
+	}
+}
+
+// What the agents are doing, once a frame: turns that end, long ones, and a sleep in the middle.
+@(private = "file")
+ft_watch_turns :: proc(app: ^App_State, now: f64) {
+	f := &g_ftips
+	w := 0
+	for i in 0 ..< app.agent_count {
+		a := &app.agents[i]
+		if row_working(a) && !remote_agent_is(a) do w += 1
+	}
+	if w > 0 && f.working == 0 do f.busy_since = now
+	if w < f.working {
+		f.turns_done += f.working - w
+		if w == 0 && now - f.busy_since >= FT_LONG_TURN_SEC do f.long_turns += 1
+	}
+	when !ODIN_TEST {
+		if g_ftips_clock < 0 && sleep_watch(&f.sleep, diri_now_unix(), diri_awake_ms()) > 0 && f.working > 0 do f.slept_mid_turn = true
+	}
+	f.working = w
 }
 
 @(private = "file")
@@ -363,6 +480,16 @@ ft_eligible :: proc(f: ^Feature_Tips, id: Feature_Tip_Id) -> bool {
 
 ft_pick_candidate :: proc(f: ^Feature_Tips, app: ^App_State) -> (Feature_Tip_Id, bool) {
 	n := app.agent_count
+	// Said when it just became useful, before the ones that wait for habits.
+	if ft_eligible(f, .Remote) && f.slept_mid_turn {
+		return .Remote, true
+	}
+	if ft_eligible(f, .Tag_Agent) && f.turns_done >= 1 {
+		return .Tag_Agent, true
+	}
+	if ft_eligible(f, .Many_Agents) && f.long_turns >= 1 {
+		return .Many_Agents, true
+	}
 	if ft_eligible(f, .Pinch_Canvas) && n >= 3 && f.session_switches >= 3 {
 		return .Pinch_Canvas, true
 	}
@@ -383,11 +510,23 @@ ft_pick_candidate :: proc(f: ^Feature_Tips, app: ^App_State) -> (Feature_Tip_Id,
 	if ft_eligible(f, .Computer_Use) && n >= 3 {
 		return .Computer_Use, true
 	}
+	if ft_eligible(f, .Events) && n >= 5 && .Scheduled in (f.used | f.dismissed) {
+		return .Events, true
+	}
 	return .Pinch_Canvas, false
+}
+
+// A one-time fact about a tip for usage analytics: `tip.<key>.<what>`.
+ft_mark :: proc(id: Feature_Tip_Id, what: string) {
+	analytics_mark(fmt.tprintf("tip.%s.%s", ft_id_key(id), what))
 }
 
 // Show a specific tip immediately (also used by tests and headless renders).
 feature_tips_show :: proc(f: ^Feature_Tips, id: Feature_Tip_Id, now_unix: i64, save := true) {
+	if save {
+		f.shown += {id}
+		ft_mark(id, "shown")
+	}
 	f.has_active = true
 	f.active = id
 	f.drawn_tip = id
@@ -410,6 +549,7 @@ ft_dismiss :: proc(f: ^Feature_Tips) {
 	if !f.has_active do return
 	id := f.active
 	f.dismissed += {id}
+	if len(f.path) > 0 do ft_mark(id, "dismissed")
 	f.has_active = false
 	f.vis.target = 0
 	f.anim_playing = false
@@ -418,25 +558,31 @@ ft_dismiss :: proc(f: ^Feature_Tips) {
 
 // ── Layout & frame step ──────────────────────────────────────────────────────
 
-ft_card_rect :: proc(sheet: Rect, hdr_h: f32, comp_r: Rect, loc: Locale, id: Feature_Tip_Id) -> (card, close_r: Rect) {
-	title, sub := ft_copy(loc, id)
-	tw := max(measure_text(title, 12.5, .Medium), measure_text(sub, 11.5, .Regular))
-	need_w := FT_PAD + FT_STAGE_W + FT_GAP + tw + FT_CLOSE_SZ + FT_PAD + 6.0
-	max_w := min(FT_CARD_MAX_W, max(FT_CARD_MIN_W, sheet.w - FT_EDGE_X * 2))
-	w := clamp(need_w, FT_CARD_MIN_W, max_w)
-	x := sheet.x + sheet.w - w - FT_EDGE_X
-	// Bottom-right corner of the sheet; when the composer's right edge reaches into this width,
-	// lift cleanly above the composer so send/mic controls and top message bubbles stay untouched.
-	y := sheet.y + sheet.h - FT_CARD_H - FT_EDGE_Y
-	if comp_r.h > 0 && comp_r.x + comp_r.w > x - 14.0 {
-		y = max(sheet.y + hdr_h + 12.0, comp_r.y - FT_CARD_H - 14.0)
-	}
-	card = Rect{x, y, w, FT_CARD_H}
-	close_r = Rect{card.x + card.w - FT_CLOSE_SZ - 6.0, card.y + 6.0, FT_CLOSE_SZ, FT_CLOSE_SZ}
-	return
+// What the words get beside the stage, if there is one.
+@(private = "file")
+ft_text_w :: proc(w: f32) -> (tw: f32, stage: bool) {
+	stage = w >= FT_STAGE_MIN_W
+	return max(60, w - FT_PAD * 2 - (stage ? FT_STAGE_W + FT_GAP : 0)), stage
 }
 
-feature_tips_frame :: proc(app: ^App_State, sheet: Rect, hdr_h: f32, comp_r: Rect, mx, my: f32, can_show: bool, dt: f32) -> (anim: bool) {
+ft_height :: proc(loc: Locale, id: Feature_Tip_Id, w: f32) -> f32 {
+	title, sub := ft_copy(loc, id)
+	tw, stage := ft_text_w(w)
+	_, h1 := measure_text_wrapped(title, tw - FT_CLOSE_SZ + 4, FT_TITLE_PT, FT_TITLE_LINE, .Medium)
+	_, h2 := measure_text_wrapped(sub, tw, FT_SUB_PT, FT_SUB_LINE)
+	return max(stage ? FT_STAGE_H : 0, h1 + 1 + h2) + FT_PAD * 2
+}
+
+// Height it takes from the bottom of the session list.
+feature_tips_list_inset :: proc() -> f32 {
+	a := clamp(g_ftips.vis.value, 0, 1)
+	return a <= 0.004 ? 0 : (g_ftips.h + UN_GAP) * a
+}
+
+// Once per frame, before the sidebar is laid out. `w` is the width its rows get; `place` = the sidebar is
+// open and nothing else is there; `quiet` = now is a moment to come up (a menu that opens later doesn't
+// send it away, so the rows stay put).
+feature_tips_frame :: proc(app: ^App_State, w: f32, mx, my: f32, place, quiet: bool, dt: f32) -> (anim: bool) {
 	f := &g_ftips
 	now := ft_now(app)
 	if !f.started_init {
@@ -453,14 +599,14 @@ feature_tips_frame :: proc(app: ^App_State, sheet: Rect, hdr_h: f32, comp_r: Rec
 		f.last_active_agent = app.active_agent
 	}
 
+	ft_watch_turns(app, now)
 	ft_sync_implicit_usage(app)
 	f.reduce = ft_reduce_motion()
 
-	room_ok := sheet.w >= FT_MIN_SHEET_W && (sheet.h - hdr_h) >= FT_MIN_SHEET_H
-	visible_ok := !f.disabled && can_show && room_ok
+	visible_ok := !f.disabled && place
 
 	// Never pop in while the person is actively typing or during startup warmup.
-	if visible_ok && !f.has_active && f.vis.value <= 0.01 {
+	if visible_ok && quiet && !f.has_active && f.vis.value <= 0.01 {
 		quiet_ok := (now - f.started_at) >= FT_WARMUP_SEC && (now - f.last_key_at) >= FT_TYPE_QUIET_SEC
 		u_now := ft_unix()
 		cool_ok := f.last_shown_at == 0 || (u_now - f.last_shown_at) >= FT_COOLDOWN_SEC
@@ -490,11 +636,13 @@ feature_tips_frame :: proc(app: ^App_State, sheet: Rect, hdr_h: f32, comp_r: Rec
 	}
 
 	tip_id := f.has_active ? f.active : f.drawn_tip
-	f.card_r, f.close_r = ft_card_rect(sheet, hdr_h, comp_r, app.locale, tip_id)
+	f.h = ft_height(app.locale, tip_id, w)
 
+	// Where the last frame drew it; this one's draw sets it again.
 	was_hov := f.card_hov
-	f.card_hov = visible_ok && f.has_active && rect_contains(f.card_r, mx, my)
+	f.card_hov = quiet && visible_ok && f.has_active && rect_contains(f.card_r, mx, my)
 	f.close_hov = f.card_hov && rect_contains(f.close_r, mx, my)
+	f.card_r, f.close_r = {}, {}
 
 	// Re-hovering a resting tip replays one calm cycle of the gesture animation, then returns to 0 Hz.
 	if f.card_hov && !was_hov && !f.anim_playing && !f.reduce && f.has_active {
@@ -539,8 +687,8 @@ feature_tips_hover_pointer :: proc(x, y: f32) -> bool {
 	return false
 }
 
-feature_tips_mouse_down :: proc(app: ^App_State, x, y: f32) -> bool {
-	if app.beh.overlay_count > 0 do return false
+feature_tips_mouse_down :: proc(app: ^App_State, sidebar_shown: bool, x, y: f32) -> bool {
+	if !sidebar_shown || app.beh.overlay_count > 0 do return false
 	h := ft_hit(x, y)
 	if h == .None do return false
 	g_ftips.press = h
@@ -564,7 +712,10 @@ feature_tips_mouse_up :: proc(app: ^App_State, win_w, win_h, x, y: f32) -> bool 
 	case .Card:
 		if !f.has_active || !ft_actionable(f.active) do return true
 		id := f.active
+		if len(f.path) > 0 do ft_mark(id, "clicked")
+		f.clicking = true
 		feature_tips_mark_used(id)
+		f.clicking = false
 		ft_run_action(app, id, win_w, win_h)
 	}
 	return true
@@ -592,6 +743,15 @@ ft_run_action :: proc(app: ^App_State, id: Feature_Tip_Id, win_w, win_h: f32) {
 		cua_onboarding_open(app, .Full, win_w, win_h)
 	case .Split_Shell:
 		_ = terminal_open_here(app, true)
+	case .Tag_Agent:
+		// The @ goes in the message box, and the names come up under it.
+		_ = field_append_text(&app.composer_field, "@", true)
+	case .Many_Agents:
+		_ = field_append_text(&app.composer_field, ft_many_prompt(app.locale), true)
+	case .Events:
+		settings_open_tab(app, .Events, compute_settings_geom(app, win_w, win_h).dlg_r, g_ftips.card_r)
+	case .Remote:
+		settings_open_tab(app, .Hosts, compute_settings_geom(app, win_w, win_h).dlg_r, g_ftips.card_r)
 	}
 }
 
@@ -626,40 +786,49 @@ ft_draw_surface_alpha :: proc(dl: ^Draw_List, r: Rect, radius: f32, th: ^Theme, 
 	draw_rect(dl, r, ft_a(fill, a), radius, ft_a(border, a), 1.0)
 }
 
-feature_tips_draw :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, mx, my: f32, blocked: bool) {
+// Part of the sidebar, drawn with it: the same quiet fill as the update note.
+feature_tips_draw :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, loc: Locale, th: ^Theme, mx, my: f32, blocked: bool) {
+	f := &g_ftips
+	if f.vis.value <= 0.004 || f.h <= 0 do return
+	x := sg.usage_r.x
+	ft_draw_at(dl, Rect{x, sg.footer_r.y - f.h, sg.settings_r.x + sg.settings_r.w - x, f.h}, loc, th, blocked)
+}
+
+ft_place :: proc(f: ^Feature_Tips, r: Rect) {
+	f.card_r = r
+	f.close_r = Rect{r.x + r.w - FT_CLOSE_SZ - 5.0, r.y + 5.0, FT_CLOSE_SZ, FT_CLOSE_SZ}
+}
+
+ft_draw_at :: proc(dl: ^Draw_List, at: Rect, loc: Locale, th: ^Theme, blocked: bool) {
 	f := &g_ftips
 	a := clamp(f.vis.value, 0, 1)
-	if a <= 0.004 || f.card_r.w <= 0 do return
-
 	tip_id := f.has_active ? f.active : f.drawn_tip
-	r := f.card_r
-	if !f.reduce {
-		r.y += (1.0 - a) * 6.0
+	r := at
+	ft_place(f, r)
+	if !f.reduce do r.y += (1.0 - a) * 6.0
+	if f.press == .Card && ft_actionable(tip_id) do r = rect_scale_center(r, 1.0 - 0.015 * f.press_sp.value)
+
+	draw_rect(dl, r, ft_a(th.hover_fill, a), UN_RADIUS)
+	if !blocked && f.card_hov && !f.close_hov && ft_actionable(tip_id) do draw_rect(dl, r, ft_a(th.hover_fill, a * 0.6), UN_RADIUS)
+
+	tx := r.x + FT_PAD
+	tw, has_stage := ft_text_w(r.w)
+	if has_stage {
+		stage := Rect{tx, r.y + FT_PAD, FT_STAGE_W, FT_STAGE_H}
+		draw_rect(dl, stage, ft_a(surface_color(th, th.dark ? 1 : 0), a), FT_STAGE_R, ft_a(th.border, a * 0.65), 1.0)
+		ft_draw_stage(dl, stage, tip_id, f.anim_phase, th, a)
+		tx += FT_STAGE_W + FT_GAP
 	}
-	if f.press == .Card && ft_actionable(tip_id) {
-		r = rect_scale_center(r, 1.0 - 0.015 * f.press_sp.value)
-	}
 
-	action_hov := !blocked && f.card_hov && !f.close_hov && ft_actionable(tip_id)
-	ft_draw_surface_alpha(dl, r, FT_CARD_R, th, a, action_hov)
-
-	// Left: miniature procedural gesture stage.
-	stage := Rect{r.x + FT_PAD, r.y + (r.h - FT_STAGE_H) * 0.5, FT_STAGE_W, FT_STAGE_H}
-	stage_bg := surface_color(th, th.dark ? 1 : 0)
-	draw_rect(dl, stage, ft_a(stage_bg, a), FT_STAGE_R, ft_a(th.border, a * 0.65), 1.0)
-	ft_draw_stage(dl, stage, tip_id, f.anim_phase, th, a)
-
-	// Middle: two clean lines of sentence-case copy (zero eyebrow, zero badge, zero emoji).
-	title, sub := ft_copy(app.locale, tip_id)
-	tx := stage.x + stage.w + FT_GAP
-	tw := max(0, (r.x + r.w - FT_CLOSE_SZ - 10.0) - tx)
-	title_box := Rect{tx, r.y + 11.0, tw, 18.0}
-	sub_box := Rect{tx, r.y + 30.0, tw, 16.0}
-	draw_text_ellipsized(dl, title, tx, title_box, tw, 12.5, ft_a(th.text, a), .Medium)
-	draw_text_ellipsized(dl, sub, tx, sub_box, tw, 11.5, ft_a(th.text_secondary, a), .Regular)
+	title, sub := ft_copy(loc, tip_id)
+	_, h1 := measure_text_wrapped(title, tw - FT_CLOSE_SZ + 4, FT_TITLE_PT, FT_TITLE_LINE, .Medium)
+	_, h2 := measure_text_wrapped(sub, tw, FT_SUB_PT, FT_SUB_LINE)
+	ty := r.y + (r.h - h1 - h2 - 1) * 0.5
+	draw_text_wrapped(dl, title, tx, ty, tw - FT_CLOSE_SZ + 4, FT_TITLE_PT, FT_TITLE_LINE, ft_a(th.text, a), .Medium)
+	draw_text_wrapped(dl, sub, tx, ty + h1 + 1, tw, FT_SUB_PT, FT_SUB_LINE, ft_a(th.text_secondary, a))
 
 	// Top-right: quiet close button (subtle at rest, crisp on hover).
-	cr := Rect{r.x + r.w - FT_CLOSE_SZ - 6.0, r.y + 6.0, FT_CLOSE_SZ, FT_CLOSE_SZ}
+	cr := Rect{r.x + r.w - FT_CLOSE_SZ - 5.0, r.y + 5.0, FT_CLOSE_SZ, FT_CLOSE_SZ}
 	if !blocked && f.close_hov {
 		cr_s := f.press == .Close ? rect_scale_center(cr, 1.0 - 0.06 * f.press_sp.value) : cr
 		draw_rect(dl, cr_s, ft_a(th.hover_fill, a), cr_s.h * 0.5)
@@ -680,9 +849,13 @@ ft_draw_stage :: proc(dl: ^Draw_List, s: Rect, id: Feature_Tip_Id, p: f32, th: ^
 	case .Pinch_Canvas:  ft_anim_pinch(dl, s, p, th, a)
 	case .Launch_Ring:   ft_anim_ring(dl, s, p, th, a)
 	case .Sidebar_Swipe: ft_anim_swipe(dl, s, p, th, a)
-	case .Scheduled:     ft_anim_scheduled(dl, s, p, th, a)
-	case .Computer_Use:  ft_anim_cua(dl, s, p, th, a)
+	case .Scheduled:     ftr_draw_scheduled(dl, s, p, th, a)
+	case .Computer_Use:  ftr_draw_cua(dl, s, p, th, a)
 	case .Split_Shell:   ft_anim_split(dl, s, p, th, a)
+	case .Tag_Agent:     ftr_draw_tag(dl, s, p, th, a)
+	case .Many_Agents:   ftr_draw_many(dl, s, p, th, a)
+	case .Events:        ftr_draw_events(dl, s, p, th, a)
+	case .Remote:        ftr_draw_remote(dl, s, p, th, a)
 	}
 }
 
@@ -845,76 +1018,6 @@ ft_anim_swipe :: proc(dl: ^Draw_List, s: Rect, p: f32, th: ^Theme, a: f32) {
 	mr := Rect{rx + dx, my, rw, rh}
 	draw_rect(dl, mr, ft_a(row_bg, a), 2.5, ft_a(th.border_strong, a * 0.85), 0.75)
 	draw_rect(dl, Rect{mr.x + 3.0, mr.y + 3.0, rw * 0.56, 1.5}, ft_a(th.text, a * 0.75), 0.75)
-}
-
-// 4. Scheduled prompt: minimal clock sweeps clockwise and spawns a quiet new session row beside it.
-@(private = "file")
-ft_anim_scheduled :: proc(dl: ^Draw_List, s: Rect, p: f32, th: ^Theme, a: f32) {
-	cy := s.y + s.h * 0.5
-	clock_cx := s.x + 14.5
-	clock_r := f32(7.5)
-	sweep := ft_smooth(p, 0.10, 0.52)
-	row_in := ft_smooth(p, 0.44, 0.66) * (1.0 - ft_smooth(p, 0.86, 0.98))
-
-	// Minimal clock circle
-	draw_rect(
-		dl,
-		Rect{clock_cx - clock_r, cy - clock_r, clock_r * 2, clock_r * 2},
-		ft_a(surface_color(th, th.dark ? 3 : 7), a),
-		clock_r,
-		ft_a(th.border_strong, a * 0.9),
-		1.1,
-	)
-	// Center pivot + static vertical hour hand + sweeping minute dot/hand
-	draw_rect(dl, Rect{clock_cx - 0.75, cy - 4.2, 1.5, 4.6}, ft_a(th.text_secondary, a * 0.85), 0.75)
-	ang := ft_mix(-math.PI * 0.9, -math.PI * 0.15, sweep)
-	hx := clock_cx + math.cos(ang) * 4.2
-	hy := cy + math.sin(ang) * 4.2
-	draw_rect(dl, Rect{hx - 1.1, hy - 1.1, 2.2, 2.2}, ft_a(th.text, a * 0.9), 1.1)
-
-	// Spawned session card arriving on the right
-	if row_in > 0.02 {
-		rx := s.x + 25.5
-		ry := cy - 5.5 + (1.0 - row_in) * 4.0
-		rr := Rect{rx, ry, 17.5, 11.0}
-		draw_rect(dl, rr, ft_a(surface_color(th, th.dark ? 3 : 7), a * row_in), 3.0, ft_a(th.border_strong, a * row_in * 0.85), 0.9)
-		draw_rect(dl, Rect{rx + 3.0, ry + 4.0, 3.0, 3.0}, ft_a(th.status_active, a * row_in), 1.5)
-		draw_rect(dl, Rect{rx + 7.5, ry + 4.75, 7.0, 1.5}, ft_a(th.text_secondary, a * row_in * 0.8), 0.75)
-	}
-}
-
-// 5. Computer Use: mini browser/app frame with a smooth travelling perimeter edge light and button press.
-@(private = "file")
-ft_anim_cua :: proc(dl: ^Draw_List, s: Rect, p: f32, th: ^Theme, a: f32) {
-	cx, cy := s.x + s.w * 0.5, s.y + s.h * 0.5
-	win := Rect{cx - 17.0, cy - 11.5, 34.0, 23.0}
-	accent := theme_tok(th, .Link)
-
-	draw_rect(dl, win, ft_a(surface_color(th, th.dark ? 3 : 7), a), 4.5, ft_a(th.border, a), 1.0)
-	// Tiny traffic-light dots + title divider
-	for i in 0 ..< 3 {
-		draw_rect(dl, Rect{win.x + 3.5 + f32(i) * 3.0, win.y + 3.2, 1.8, 1.8}, ft_a(th.text_muted, a * 0.55), 0.9)
-	}
-	draw_rect(dl, Rect{win.x + 1.0, win.y + 6.8, win.w - 2.0, 0.75}, ft_a(th.border, a * 0.8), 0)
-
-	// Content lines + tiny target button inside the window
-	click_pulse := ft_smooth(p, 0.42, 0.50) * (1.0 - ft_smooth(p, 0.54, 0.64))
-	draw_rect(dl, Rect{win.x + 4.0, win.y + 10.5, 13.0, 2.0}, ft_a(th.text_muted, a * 0.45), 1.0)
-	draw_rect(dl, Rect{win.x + 4.0, win.y + 14.5, 9.0, 2.0}, ft_a(th.text_muted, a * 0.35), 1.0)
-	btn := Rect{win.x + 20.5, win.y + 11.5, 9.5, 6.0}
-	btn_fill := mix_rgb(th.hover_fill, accent, click_pulse * 0.65, ft_mix(0.9, 0.85, click_pulse))
-	draw_rect(dl, rect_scale_center(btn, 1.0 - 0.08 * click_pulse), ft_a(btn_fill, a), 2.0, ft_a(accent, a * (0.35 + 0.55 * click_pulse)), 0.75)
-
-	// Travelling perimeter light sweep orbiting the rounded frame edges (echoing CUA's browser edge light).
-	perim := 2.0 * (win.w + win.h)
-	head := math.mod(p * 1.05 + 0.12, 1.0) * perim
-	for k in 0 ..< 8 {
-		d := math.mod(head - f32(k) * 1.25 + perim, perim)
-		px, py := ft_rect_perim_pt(win, d)
-		ka := a * (1.0 - f32(k) / 8.0)
-		sz := ft_mix(2.4, 1.4, f32(k) / 7.0)
-		draw_rect(dl, Rect{px - sz * 0.5, py - sz * 0.5, sz, sz}, ft_a(accent, ka * 0.9), sz * 0.5)
-	}
 }
 
 @(private = "file")

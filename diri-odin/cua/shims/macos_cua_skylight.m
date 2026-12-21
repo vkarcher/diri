@@ -40,6 +40,7 @@ typedef CFArrayRef (*fn_SLSCopyManagedDisplaySpaces)(CGSConnectionID cid);
 typedef CFArrayRef (*fn_SLSCopySpacesForWindows)(CGSConnectionID cid, uint32_t mask, CFArrayRef wids);
 typedef int32_t (*fn_SLSWindowIsOrderedIn)(CGSConnectionID cid, uint32_t wid, bool *out_ordered_in);
 typedef int32_t (*fn_SLSOrderWindow)(CGSConnectionID cid, uint32_t wid, int32_t mode, uint32_t relative_to_wid);
+typedef int32_t (*fn_SLSMoveWindow)(CGSConnectionID cid, uint32_t wid, const CGPoint *point);
 typedef int32_t (*fn_SLSGetWindowBounds)(CGSConnectionID cid, uint32_t wid, CGRect *out_rect);
 typedef CFTypeRef (*fn_SLSWindowQueryWindows)(CGSConnectionID cid, CFArrayRef wids, int32_t count);
 typedef CFTypeRef (*fn_SLSWindowQueryResultCopyWindows)(CFTypeRef query);
@@ -68,6 +69,7 @@ typedef struct {
     fn_SLSCopySpacesForWindows           copy_spaces_for_windows;
     fn_SLSWindowIsOrderedIn              window_is_ordered_in;
     fn_SLSOrderWindow                    order_window;
+    fn_SLSMoveWindow                     move_window;
     fn_SLSGetWindowBounds                get_window_bounds;
     fn_SLSHWCaptureWindowList            hw_capture_window_list;
     fn_SLSWindowQueryWindows             query_windows;
@@ -120,6 +122,10 @@ static void cua_sl_init(void) {
         g_sl.order_window                = (fn_SLSOrderWindow)dlsym(sym_src, "SLSOrderWindow");
         if (!g_sl.order_window) {
             g_sl.order_window            = (fn_SLSOrderWindow)dlsym(sym_src, "CGSOrderWindow");
+        }
+        g_sl.move_window                 = (fn_SLSMoveWindow)dlsym(sym_src, "SLSMoveWindow");
+        if (!g_sl.move_window) {
+            g_sl.move_window             = (fn_SLSMoveWindow)dlsym(sym_src, "CGSMoveWindow");
         }
         g_sl.get_window_bounds           = (fn_SLSGetWindowBounds)dlsym(sym_src, "SLSGetWindowBounds");
         if (!g_sl.get_window_bounds) {
@@ -417,6 +423,15 @@ bool cua_sl_order_window_above(uint32_t wid, uint32_t relative_to_wid) {
     return g_sl.order_window(cid, wid, 1 /* kCGSOrderAbove */, relative_to_wid) == 0;
 }
 
+// Moves `wid` to `point` in CG global display coordinates without activating its app.
+bool cua_sl_move_window(uint32_t wid, CGPoint point) {
+    cua_sl_init();
+    if (wid == 0 || !g_sl.main_cid || !g_sl.move_window) return false;
+    CGSConnectionID cid = g_sl.main_cid();
+    if (cid == 0) return false;
+    return g_sl.move_window(cid, wid, &point) == 0;
+}
+
 // Fast (~2-5 us, zero-allocation) WindowServer bounds query in CG screen points (top-left origin).
 // Returns false if the SPI is unavailable or `wid` no longer exists.
 bool cua_sl_get_window_bounds(uint32_t wid, CGRect *out_rect) {
@@ -535,7 +550,7 @@ AXUIElementRef cua_sl_find_off_space_ax_window(int32_t pid, uint32_t target_wid)
     return NULL;
 }
 
-// ── Process Fingerprinting & Toolkit Detection ───────────────────────────────
+// ── Process Fingerprinting, Toolkit Detection & 64-Entry PID Metadata Cache ─
 
 uint64_t cua_sl_proc_start_token(int32_t pid) {
     if (pid <= 0) return 0;
@@ -545,62 +560,20 @@ uint64_t cua_sl_proc_start_token(int32_t pid) {
     return ((uint64_t)info.pbi_start_tvsec << 20) ^ (uint64_t)info.pbi_start_tvusec;
 }
 
-bool cua_sl_pid_is_chromium_family(int32_t pid, const char *bundle_id) {
-    if (bundle_id && bundle_id[0]) {
-        if (strcasestr(bundle_id, "chrom") || strcasestr(bundle_id, "electron") ||
-            strcasestr(bundle_id, "brave") || strcasestr(bundle_id, "helium") ||
-            strcasestr(bundle_id, "vivaldi") || strcasestr(bundle_id, "edgemac") ||
-            strcasestr(bundle_id, "arc") || strcasestr(bundle_id, "dia") ||
-            strcasestr(bundle_id, "vscode") || strcasestr(bundle_id, "cursor") ||
-            strcasestr(bundle_id, "slack") || strcasestr(bundle_id, "discord") ||
-            strcasestr(bundle_id, "notion") || strcasestr(bundle_id, "figma") ||
-            strcasestr(bundle_id, "linear") || strcasestr(bundle_id, "obsidian") ||
-            strcasestr(bundle_id, "spotify") || strcasestr(bundle_id, "anki")) {
-            return true;
-        }
-    }
-    if (pid <= 0) return false;
-    char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidpath((int)pid, pathbuf, sizeof(pathbuf)) <= 0) return false;
-    // Check Contents/Frameworks for Electron, CEF, or QtWebEngine.
-    char *contents = strstr(pathbuf, "/Contents/MacOS/");
-    if (!contents) return false;
-    size_t prefix_len = (size_t)(contents - pathbuf);
-    if (prefix_len + 96 >= sizeof(pathbuf)) return false;
-
-    char probe[PROC_PIDPATHINFO_MAXSIZE + 128];
-    snprintf(probe, sizeof(probe), "%.*s/Contents/Frameworks/Electron Framework.framework", (int)prefix_len, pathbuf);
-    if (access(probe, F_OK) == 0) return true;
-    snprintf(probe, sizeof(probe), "%.*s/Contents/Frameworks/Chromium Embedded Framework.framework", (int)prefix_len, pathbuf);
-    if (access(probe, F_OK) == 0) return true;
-    snprintf(probe, sizeof(probe), "%.*s/Contents/Frameworks/QtWebEngineCore.framework", (int)prefix_len, pathbuf);
-    if (access(probe, F_OK) == 0) return true;
-    return false;
+static bool bid_is_chromium_family(const char *bid) {
+    if (!bid || !bid[0]) return false;
+    return strcasestr(bid, "chrom") || strcasestr(bid, "electron") ||
+           strcasestr(bid, "brave") || strcasestr(bid, "helium") ||
+           strcasestr(bid, "vivaldi") || strcasestr(bid, "edgemac") ||
+           strcasestr(bid, "arc") || strcasestr(bid, "dia") ||
+           strcasestr(bid, "vscode") || strcasestr(bid, "cursor") ||
+           strcasestr(bid, "slack") || strcasestr(bid, "discord") ||
+           strcasestr(bid, "notion") || strcasestr(bid, "figma") ||
+           strcasestr(bid, "linear") || strcasestr(bid, "obsidian") ||
+           strcasestr(bid, "spotify") || strcasestr(bid, "anki");
 }
 
-static void cua_sl_copy_bundle_id(int32_t pid, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    if (pid <= 0) return;
-    @autoreleasepool {
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        NSString *bid = app.bundleIdentifier;
-        if (bid && bid.length > 0) {
-            strlcpy(out, bid.UTF8String, cap);
-        }
-    }
-}
-
-// Apps with custom WebKit/Gecko/Metal/GPUI/iWork input loops that ignore PID-posted
-// background mouse/keyboard events unless their NSWindow receives synthetic background
-// ApplicationActivated + make-key records (never steals frontmost focus).
-bool cua_sl_pid_needs_key_prime(int32_t pid, const char *bundle_id) {
-    char buf[160];
-    const char *bid = bundle_id;
-    if (!bid || !bid[0]) {
-        cua_sl_copy_bundle_id(pid, buf, sizeof(buf));
-        bid = buf;
-    }
+static bool bid_needs_key_prime(const char *bid) {
     if (!bid || !bid[0]) return false;
     return strcasestr(bid, "com.apple.Safari") != NULL ||
            strcasestr(bid, "org.mozilla.") != NULL ||
@@ -616,15 +589,7 @@ bool cua_sl_pid_needs_key_prime(int32_t pid, const char *bundle_id) {
            strcasestr(bid, "com.apple.ScreenContinuity") != NULL;
 }
 
-// Apps whose keyDown/Metal input handlers inspect virtual keycodes (or read only
-// event.characters[0]) and drop batched keycode=0 Unicode CGEvent chunks.
-bool cua_sl_pid_needs_physical_keys(int32_t pid, const char *bundle_id) {
-    char buf[160];
-    const char *bid = bundle_id;
-    if (!bid || !bid[0]) {
-        cua_sl_copy_bundle_id(pid, buf, sizeof(buf));
-        bid = buf;
-    }
+static bool bid_needs_physical_keys(const char *bid) {
     if (!bid || !bid[0]) return false;
     return strcasestr(bid, "com.apple.calculator") != NULL ||
            strcasestr(bid, "dev.zed.") != NULL ||
@@ -634,18 +599,281 @@ bool cua_sl_pid_needs_physical_keys(int32_t pid, const char *bundle_id) {
            strcasestr(bid, "com.github.wez.wezterm") != NULL;
 }
 
-bool cua_hal_is_security_prompt_pid(int32_t pid) {
+static bool bid_is_security_prompt(const char *bid) {
+    if (!bid || !bid[0]) return false;
+    return strcmp(bid, "com.apple.SecurityAgent") == 0 ||
+           strcmp(bid, "com.apple.LocalAuthentication.UIAgent") == 0 ||
+           strcmp(bid, "com.apple.CoreAuthUI") == 0 ||
+           strcmp(bid, "com.apple.UserNotificationCenter") == 0;
+}
+
+static bool bid_is_gecko(const char *bid) {
+    if (!bid || !bid[0]) return false;
+    return strncasecmp(bid, "org.mozilla.", 12) == 0 ||
+           strncasecmp(bid, "app.zen-browser.", 16) == 0 ||
+           strncasecmp(bid, "org.waterfox.", 13) == 0 ||
+           strncasecmp(bid, "org.zotero.", 11) == 0;
+}
+
+static bool bid_is_iwork_or_excel(const char *bid) {
+    if (!bid || !bid[0]) return false;
+    return strncasecmp(bid, "com.apple.iWork.", 16) == 0 ||
+           strcasecmp(bid, "com.microsoft.Excel") == 0;
+}
+
+static bool bid_is_web_host(const char *bid, bool is_chromium, bool is_gecko) {
+    if (is_chromium || is_gecko) return true;
+    if (!bid || !bid[0]) return false;
+    return strcasestr(bid, "com.apple.Safari") != NULL ||
+           strcasestr(bid, "com.apple.WebKit") != NULL ||
+           strcasestr(bid, "com.apple.mail") != NULL ||
+           strcasestr(bid, "com.apple.Notes") != NULL ||
+           strcasestr(bid, "com.apple.helpviewer") != NULL ||
+           strcasestr(bid, "com.apple.news") != NULL ||
+           strcasestr(bid, "com.apple.iBooksX") != NULL ||
+           strcasestr(bid, "com.apple.AppStore") != NULL ||
+           strcasestr(bid, "com.apple.Music") != NULL ||
+           strcasestr(bid, "com.apple.podcasts") != NULL ||
+           strcasestr(bid, "com.apple.TV") != NULL ||
+           strcasestr(bid, "com.microsoft.Outlook") != NULL ||
+           strcasestr(bid, "com.kagi.kagimacOS") != NULL ||
+           strcasestr(bid, "webview") != NULL ||
+           strcasestr(bid, "browser") != NULL;
+}
+
+static bool pid_bundle_has_embedded_chromium(int32_t pid) {
     if (pid <= 0) return false;
-    @autoreleasepool {
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        NSString *bid = app.bundleIdentifier ?: @"";
-        if ([bid isEqualToString:@"com.apple.SecurityAgent"] ||
-            [bid isEqualToString:@"com.apple.LocalAuthentication.UIAgent"] ||
-            [bid isEqualToString:@"com.apple.CoreAuthUI"] ||
-            [bid isEqualToString:@"com.apple.UserNotificationCenter"]) {
+    char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath((int)pid, pathbuf, sizeof(pathbuf)) <= 0) return false;
+    char *contents = strstr(pathbuf, "/Contents/MacOS/");
+    if (!contents) return false;
+    size_t prefix_len = (size_t)(contents - pathbuf);
+    if (prefix_len + 96 >= sizeof(pathbuf)) return false;
+
+    char probe[PROC_PIDPATHINFO_MAXSIZE + 128];
+    snprintf(probe, sizeof(probe), "%.*s/Contents/Frameworks/Electron Framework.framework", (int)prefix_len, pathbuf);
+    if (access(probe, F_OK) == 0) return true;
+    snprintf(probe, sizeof(probe), "%.*s/Contents/Frameworks/Chromium Embedded Framework.framework", (int)prefix_len, pathbuf);
+    if (access(probe, F_OK) == 0) return true;
+    snprintf(probe, sizeof(probe), "%.*s/Contents/Frameworks/QtWebEngineCore.framework", (int)prefix_len, pathbuf);
+    if (access(probe, F_OK) == 0) return true;
+    return false;
+}
+
+#define CUA_PID_META_CAP 64
+
+typedef struct {
+    int32_t  pid;
+    uint64_t proc_start;
+    bool     is_chromium;
+    bool     needs_key_prime;
+    bool     needs_physical_keys;
+    bool     is_security_prompt;
+    bool     is_iphone_mirror;
+    bool     is_web_host;
+    bool     is_iwork_or_excel;
+    bool     is_gecko;
+    bool     is_finder;
+    char     bundle_id[128];
+} CuaPidMetaEntry;
+
+static pthread_mutex_t g_pid_meta_mu = PTHREAD_MUTEX_INITIALIZER;
+static CuaPidMetaEntry g_pid_meta[CUA_PID_META_CAP];
+static uint32_t        g_pid_meta_cursor = 0;
+
+static bool cua_sl_pid_meta_get(int32_t pid, uint64_t known_start, const char *hint_bundle_id, CuaPidMetaEntry *out) {
+    if (!out || pid <= 0) return false;
+    uint64_t pstart = (known_start != 0) ? known_start : cua_sl_proc_start_token(pid);
+
+    pthread_mutex_lock(&g_pid_meta_mu);
+    for (uint32_t i = 0; i < CUA_PID_META_CAP; i++) {
+        if (g_pid_meta[i].pid == pid && g_pid_meta[i].proc_start == pstart && pstart != 0) {
+            *out = g_pid_meta[i];
+            pthread_mutex_unlock(&g_pid_meta_mu);
             return true;
         }
-        return false;
+    }
+    pthread_mutex_unlock(&g_pid_meta_mu);
+
+    CuaPidMetaEntry e;
+    memset(&e, 0, sizeof(e));
+    e.pid = pid;
+    e.proc_start = pstart;
+
+    char owner_buf[128] = {0};
+    if (hint_bundle_id && hint_bundle_id[0]) {
+        strlcpy(e.bundle_id, hint_bundle_id, sizeof(e.bundle_id));
+    } else {
+        @autoreleasepool {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (app) {
+                NSString *bid = app.bundleIdentifier;
+                if (bid && bid.length > 0) {
+                    strlcpy(e.bundle_id, bid.UTF8String, sizeof(e.bundle_id));
+                }
+                NSString *nm = app.localizedName;
+                if (nm && nm.length > 0) {
+                    strlcpy(owner_buf, nm.UTF8String, sizeof(owner_buf));
+                }
+            }
+        }
+    }
+
+    e.is_chromium         = bid_is_chromium_family(e.bundle_id) || pid_bundle_has_embedded_chromium(pid);
+    e.is_gecko            = bid_is_gecko(e.bundle_id);
+    e.is_iwork_or_excel   = bid_is_iwork_or_excel(e.bundle_id);
+    e.is_web_host         = bid_is_web_host(e.bundle_id, e.is_chromium, e.is_gecko);
+    e.needs_key_prime     = bid_needs_key_prime(e.bundle_id);
+    e.needs_physical_keys = bid_needs_physical_keys(e.bundle_id);
+    e.is_security_prompt  = bid_is_security_prompt(e.bundle_id);
+    e.is_iphone_mirror    = (strcmp(e.bundle_id, "com.apple.ScreenContinuity") == 0) ||
+                            (strcmp(e.bundle_id, "com.apple.dt.Devices") == 0) ||
+                            (strcmp(owner_buf, "iPhone Mirroring") == 0) ||
+                            (strcmp(owner_buf, "Device Hub") == 0);
+    e.is_finder           = (strcasecmp(e.bundle_id, "com.apple.finder") == 0);
+
+    if (pstart != 0) {
+        pthread_mutex_lock(&g_pid_meta_mu);
+        uint32_t slot = g_pid_meta_cursor++ % CUA_PID_META_CAP;
+        g_pid_meta[slot] = e;
+        pthread_mutex_unlock(&g_pid_meta_mu);
+    }
+    *out = e;
+    return true;
+}
+
+bool cua_sl_get_pid_meta(
+    int32_t pid,
+    uint64_t proc_start,
+    const char *hint_bundle_id,
+    char *bundle_out,
+    size_t bundle_cap,
+    bool *out_chromium,
+    bool *out_web_host,
+    bool *out_iwork_or_excel,
+    bool *out_gecko,
+    bool *out_iphone_mirror,
+    bool *out_finder
+) {
+    if (bundle_out && bundle_cap > 0) bundle_out[0] = '\0';
+    CuaPidMetaEntry e;
+    if (!cua_sl_pid_meta_get(pid, proc_start, hint_bundle_id, &e)) return false;
+    if (bundle_out && bundle_cap > 0) strlcpy(bundle_out, e.bundle_id, bundle_cap);
+    if (out_chromium)       *out_chromium       = e.is_chromium;
+    if (out_web_host)       *out_web_host       = e.is_web_host;
+    if (out_iwork_or_excel) *out_iwork_or_excel = e.is_iwork_or_excel;
+    if (out_gecko)          *out_gecko          = e.is_gecko;
+    if (out_iphone_mirror)  *out_iphone_mirror  = e.is_iphone_mirror;
+    if (out_finder)         *out_finder         = e.is_finder;
+    return true;
+}
+
+bool cua_sl_pid_is_chromium_family(int32_t pid, const char *bundle_id) {
+    if (pid > 0) {
+        CuaPidMetaEntry e;
+        if (cua_sl_pid_meta_get(pid, 0, bundle_id, &e)) return e.is_chromium;
+    }
+    return bid_is_chromium_family(bundle_id);
+}
+
+// Apps with custom WebKit/Gecko/Metal/GPUI/iWork input loops that ignore PID-posted
+// background mouse/keyboard events unless their NSWindow receives synthetic background
+// ApplicationActivated + make-key records (never steals frontmost focus).
+bool cua_sl_pid_needs_key_prime(int32_t pid, const char *bundle_id) {
+    if (pid > 0) {
+        CuaPidMetaEntry e;
+        if (cua_sl_pid_meta_get(pid, 0, bundle_id, &e)) return e.needs_key_prime;
+    }
+    return bid_needs_key_prime(bundle_id);
+}
+
+// Apps whose keyDown/Metal input handlers inspect virtual keycodes (or read only
+// event.characters[0]) and drop batched keycode=0 Unicode CGEvent chunks.
+bool cua_sl_pid_needs_physical_keys(int32_t pid, const char *bundle_id) {
+    if (pid > 0) {
+        CuaPidMetaEntry e;
+        if (cua_sl_pid_meta_get(pid, 0, bundle_id, &e)) return e.needs_physical_keys;
+    }
+    return bid_needs_physical_keys(bundle_id);
+}
+
+bool cua_sl_pid_is_iphone_mirror(int32_t pid) {
+    if (pid <= 0) return false;
+    CuaPidMetaEntry e;
+    return cua_sl_pid_meta_get(pid, 0, NULL, &e) && e.is_iphone_mirror;
+}
+
+bool cua_sl_pid_is_finder(int32_t pid) {
+    if (pid <= 0) return false;
+    CuaPidMetaEntry e;
+    return cua_sl_pid_meta_get(pid, 0, NULL, &e) && e.is_finder;
+}
+
+void cua_sl_pid_copy_bundle_id(int32_t pid, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (pid <= 0) return;
+    CuaPidMetaEntry e;
+    if (cua_sl_pid_meta_get(pid, 0, NULL, &e)) {
+        strlcpy(out, e.bundle_id, cap);
+    }
+}
+
+bool cua_hal_is_security_prompt_pid(int32_t pid) {
+    if (pid <= 0) return false;
+    CuaPidMetaEntry e;
+    return cua_sl_pid_meta_get(pid, 0, NULL, &e) && e.is_security_prompt;
+}
+
+// ── Screen-Lock Session Detection & On-Screen Same-PID Sibling Inspection ───
+
+bool cua_hal_is_screen_locked(void) {
+    @autoreleasepool {
+        CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+        if (!dict) return false;
+        bool locked = false;
+        NSDictionary *ns = (__bridge NSDictionary *)dict;
+        id val = ns[@"CGSSessionScreenIsLocked"];
+        if (val && [val respondsToSelector:@selector(boolValue)]) {
+            locked = [val boolValue];
+        }
+        CFRelease(dict);
+        return locked;
+    }
+}
+
+// Inspects WindowServer's on-screen window list across EVERY layer and size for `pid`
+// (excluding only desktop wallpaper/icon elements) so floating palettes, sheets, Find
+// bars, popovers, and tiny panels owned by the same PID are never missed while locked.
+// Sets `*out_target_onscreen` true iff `target_window_id` is present for `pid`, and
+// returns the count of OTHER on-screen windows for `pid` (or -1 if the query fails).
+int32_t cua_hal_locked_on_screen_siblings(int32_t pid, uint32_t target_window_id, bool *out_target_onscreen) {
+    if (out_target_onscreen) *out_target_onscreen = false;
+    if (pid <= 0 || target_window_id == 0) return -1;
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!list) return -1;
+        bool target_seen = false;
+        int32_t siblings = 0;
+        CFIndex n = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < n; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+            int32_t owner_pid = [info[(id)kCGWindowOwnerPID] intValue];
+            if (owner_pid != pid) continue;
+            uint32_t wid = [info[(id)kCGWindowNumber] unsignedIntValue];
+            if (wid == 0) continue;
+            if (wid == target_window_id) {
+                target_seen = true;
+            } else {
+                siblings++;
+            }
+        }
+        CFRelease(list);
+        if (out_target_onscreen) *out_target_onscreen = target_seen;
+        return siblings;
     }
 }
 

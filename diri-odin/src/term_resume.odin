@@ -12,7 +12,7 @@ import "core:strings"
 
 // The last "claude … --resume <id>" line shown in terminal session `idx`, or "".
 term_resume_command :: proc(app: ^App_State, idx: int) -> string {
-	if idx < 0 || idx >= app.agent_count || app.agents[idx].kind != .Terminal do return ""
+	if idx < 0 || idx >= app.agent_count || row_kind(&app.agents[idx]) != .Terminal do return ""
 	return term_resume_scan(app_term_for_agent(app, idx))
 }
 

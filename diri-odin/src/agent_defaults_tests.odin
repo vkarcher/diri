@@ -258,7 +258,7 @@ test_agent_defaults_and_sched_effort_ui_frames :: proc(t: ^testing.T) {
 		diri_os_wake_owner_only(false)
 		for g_app.beh.overlay_count > 0 do behavior_dismiss_top(&g_app.beh)
 		g_set_gen.sub = .None
-		g_app.settings_tab = 0
+		g_app.settings_tab = .General
 		g_sched_ui.page = .None
 		g_sched_ed.open, g_sched_ed.pop = false, .None
 		g_app.dark_mode = true
@@ -325,7 +325,7 @@ test_agent_defaults_and_sched_effort_ui_frames :: proc(t: ^testing.T) {
 	effort_select(.Codex, .Medium)
 
 	_ = behavior_open_overlay(&g_app.beh, Overlay_Layer{id = ID_SETTINGS_DIALOG, kind = .Modal})
-	g_app.settings_tab = 0
+	g_app.settings_tab = .General
 	settings_open_sub(&g_app, .Agents)
 	settle(&f)
 	testing.expect_value(t, g_set_gen.sub, Settings_Sub.Agents)
@@ -342,6 +342,39 @@ test_agent_defaults_and_sched_effort_ui_frames :: proc(t: ^testing.T) {
 	shot(&f, png, has_png, "01b-settings-agents-menu")
 	_ = frame(&f, Event{kind = .Key_Down, key = .Escape})
 	settle(&f, 6)
+
+	// The text boxes take ⌘A ⌘C ⌘V ⌘X ⌘Z, and each change is saved (#1488).
+	{
+		sync.mutex_lock(&g_clip_test_mu)
+		defer sync.mutex_unlock(&g_clip_test_mu)
+		diri_os_clipboard_use_private(true)
+		defer diri_os_clipboard_use_private(false)
+		press :: proc(f: ^F, key: Key_Code, mods := MOD_CMD) {_ = frame(f, Event{kind = .Key_Down, key = key, mods = mods})}
+		clip_is :: proc(want: string) -> bool {
+			buf: [256]u8
+			n := int(diri_os_clipboard_get(raw_data(buf[:]), i32(len(buf))))
+			return string(buf[:max(n, 0)]) == want
+		}
+		click(&f, px + pw - ctl_w * 0.5, row_base + 50 + SETTINGS_GENERAL_PITCH * 2 + 17)
+		press(&f, .A)
+		press(&f, .C)
+		testing.expect(t, clip_is("~/.local/bin/claude"), "⌘C copies the path")
+		pasted := "/opt/tools/bin/claude\n" // as copied from a terminal, with its line end
+		diri_os_clipboard_set(raw_data(pasted), i32(len(pasted)))
+		press(&f, .V)
+		testing.expect_value(t, agent_defaults_binary_path(.Claude), "/opt/tools/bin/claude")
+		settle(&f, 4)
+		shot(&f, png, has_png, "01c-settings-agents-pasted")
+		press(&f, .Z)
+		testing.expect_value(t, agent_defaults_binary_path(.Claude), "~/.local/bin/claude")
+		press(&f, .Z, MOD_CMD | MOD_SHIFT)
+		testing.expect_value(t, agent_defaults_binary_path(.Claude), "/opt/tools/bin/claude")
+		press(&f, .A)
+		press(&f, .X)
+		testing.expect_value(t, agent_defaults_binary_path(.Claude), "")
+		testing.expect_value(t, g_app.composer_field.len, 0)
+		press(&f, .Escape, 0)
+	}
 
 	g_app.dark_mode = false
 	settle(&f, 10)
@@ -462,4 +495,41 @@ test_agent_defaults_binary_env_enable_and_diag :: proc(t: ^testing.T) {
 	diag := agent_diag_probe_sync(.Codex)
 	testing.expect_value(t, diag.state, Agent_Diag_State.Custom_Missing)
 	testing.expect(t, diag.custom)
+}
+
+// Grok's argv already waits for the login-shell PATH (shell_env.odin): a custom binary path replaces
+// the program after the wrapper, never the wrapper itself, and a PATH set in the defaults wins.
+@(test)
+test_agent_defaults_custom_bin_behind_login_path_wrapper :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	agent_defaults_reset_test()
+	defer agent_defaults_reset_test()
+	prev_pub, prev_wait := g_shell_env_test_publish, g_shell_env_test_wait_only
+	defer {
+		g_shell_env_test_publish = prev_pub
+		g_shell_env_test_wait_only = prev_wait
+	}
+	g_shell_env_test_publish = "/tmp/diri-test-login-path"
+	g_shell_env_test_wait_only = true
+
+	grok := Grok_Cli_Info{path = "/opt/grok/bin/grok"}
+	argv := grok_acp_argv(.Ask, nil, grok)
+	testing.expect(t, cli_argv_wrapped_at(argv[:], 2), "grok waits for the PATH")
+
+	agent_defaults_set_binary_path(.Grok, "/opt/custom/bin/grok")
+	testing.expect(t, agent_defaults_apply_argv(.Grok, &argv))
+	testing.expect(t, cli_argv_wrapped_at(argv[:], 2), "the wrapper stays in front")
+	testing.expect_value(t, string(argv[2 + CLI_WAIT_PATH_ARGS - 1]), "/opt/custom/bin") // its dir goes first on PATH
+	testing.expect_value(t, string(argv[2 + CLI_WAIT_PATH_ARGS]), "/opt/custom/bin/grok")
+	wrappers := 0
+	for a in argv do if a != nil && string(a) == CLI_WAIT_PATH_NAME do wrappers += 1
+	testing.expect_value(t, wrappers, 1)
+
+	agent_defaults_set_env_vars(.Grok, "PATH=/only/here")
+	argv2 := grok_acp_argv(.Ask, nil, grok)
+	testing.expect(t, agent_defaults_apply_argv(.Grok, &argv2))
+	for a in argv2 do if a != nil do testing.expect(t, string(a) != CLI_WAIT_PATH_NAME, "a PATH from the defaults is used as is")
+	prog := -1
+	for a, i in argv2 do if a != nil && string(a) == "/opt/custom/bin/grok" do prog = i
+	testing.expect(t, prog > 0 && string(argv2[prog - 1]) != "/opt/custom/bin", "no leftover wrapper args")
 }

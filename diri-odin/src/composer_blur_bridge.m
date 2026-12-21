@@ -10,6 +10,8 @@
 //   - After IDLE_RELEASE_FRAMES consecutive frames without blur regions, strip textures are dropped.
 #import <Metal/Metal.h>
 #include <math.h>
+#include <os/lock.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "composer_blur_bridge.h"
 #include "../build/composer_blur_src.h"
@@ -24,6 +26,7 @@ typedef struct {
     float dissolve_n;
     float origin[2];
     float sharp_fade[2];
+    float sharp_fade_top[4]; // y_end, ramp_h, dark (glyph ink), 0
     float ember[4];
     float dissolve[16][8];
 } CBlurQuadUniforms;
@@ -37,7 +40,7 @@ typedef struct {
     float step[2];
     float uv_max[2];
     float scale;
-    float pad_;
+    float sigma;
 } CBlurAxisU;
 
 typedef struct {
@@ -54,6 +57,8 @@ typedef struct {
     float crossfade_h;
     float bg_rgb[3];
     float dark_mode;
+    float top_strength;
+    float veil;
 } CBlurCompU;
 
 static DiriComposerBlurRegion g_regions[DIRI_COMPOSER_BLUR_MAX];
@@ -63,67 +68,139 @@ static int32_t g_idle_frames = 0;
 static id<MTLRenderPipelineState> g_pipe_down = nil;
 static id<MTLRenderPipelineState> g_pipe_axis = nil;
 static id<MTLRenderPipelineState> g_pipe_comp = nil;
-static bool g_pipes_tried = false;
+static os_unfair_lock g_pipe_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_pipes_state = 0; // 0 = uninitialized, 1 = ready, -1 = failed
 
 static id<MTLTexture> g_tex_a[DIRI_COMPOSER_BLUR_MAX];
 static id<MTLTexture> g_tex_h[DIRI_COMPOSER_BLUR_MAX];
 static id<MTLTexture> g_tex_scratch = nil;
+static uint64_t g_cblur_h0[DIRI_COMPOSER_BLUR_MAX];
+static uint64_t g_cblur_h1[DIRI_COMPOSER_BLUR_MAX];
+static bool g_cblur_valid[DIRI_COMPOSER_BLUR_MAX];
+
+static inline uint64_t cblur_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static void cblur_hash_region(
+    const DiriComposerBlurRegion *r,
+    const void *quad_bytes,
+    size_t byte_len,
+    uint64_t tex_gen,
+    NSUInteger ta_w,
+    NSUInteger ta_h,
+    NSUInteger th_w,
+    NSUInteger th_h,
+    uint64_t *out0,
+    uint64_t *out1
+) {
+    uint64_t h0 = 0xcbf29ce484222325ULL ^ tex_gen;
+    uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)byte_len;
+    uint32_t meta[8];
+    memcpy(&meta[0], r->strip, sizeof(r->strip));
+    memcpy(&meta[4], &r->blur_scale, sizeof(float));
+    meta[5] = (uint32_t)((ta_w & 0xFFFFu) | ((ta_h & 0xFFFFu) << 16));
+    meta[6] = (uint32_t)((th_w & 0xFFFFu) | ((th_h & 0xFFFFu) << 16));
+    meta[7] = r->veil > 0.0f ? 1u : 0u; // another kernel; the count is in byte_len
+    for (int k = 0; k < 4; k++) {
+        uint64_t w;
+        memcpy(&w, &meta[k * 2], sizeof(w));
+        h0 = (h0 ^ w) * 0x100000001b3ULL;
+        h1 = cblur_mix64(h1 ^ w);
+    }
+    const uint8_t *p = (const uint8_t *)quad_bytes;
+    size_t n64 = byte_len / 8u;
+    for (size_t k = 0; k < n64; k++) {
+        uint64_t w;
+        memcpy(&w, p + k * 8u, sizeof(w));
+        h0 = (h0 ^ w) * 0x100000001b3ULL;
+        h1 = (h1 + w) * 0x9e3779b185ebca87ULL;
+        h1 ^= h1 >> 29;
+    }
+    for (size_t k = n64 * 8u; k < byte_len; k++) {
+        h0 = (h0 ^ p[k]) * 0x100000001b3ULL;
+        h1 = (h1 ^ ((uint64_t)p[k] << 7)) * 0x9e3779b185ebca87ULL;
+    }
+    *out0 = cblur_mix64(h0);
+    *out1 = cblur_mix64(h1);
+}
 
 static NSUInteger quant_up(NSUInteger v) {
     if (v < CBLUR_TEX_QUANT) return CBLUR_TEX_QUANT;
     return ((v + CBLUR_TEX_QUANT - 1u) / CBLUR_TEX_QUANT) * CBLUR_TEX_QUANT;
 }
 
-static id<MTLTexture> ensure_tex(id<MTLDevice> dev, id<MTLTexture> cur, NSUInteger req_w, NSUInteger req_h) {
+static id<MTLTexture> ensure_tex(id<MTLDevice> dev, id<MTLTexture> cur, NSUInteger req_w, NSUInteger req_h, MTLPixelFormat fmt) {
     NSUInteger w = quant_up(req_w);
     NSUInteger h = quant_up(req_h);
     // Keep current texture if it fits and isn't more than 2x oversized (avoids thrashing on resize/spring).
     if (cur && cur.width >= req_w && cur.height >= req_h && cur.width <= w * 2u && cur.height <= h * 2u) {
         return cur;
     }
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     return [dev newTextureWithDescriptor:td];
 }
 
 void diri_cblur_prepare(id<MTLDevice> dev) {
-    if (g_pipes_tried || !dev) return;
-    g_pipes_tried = true;
+    if (!dev || atomic_load_explicit(&g_pipes_state, memory_order_acquire) != 0) return;
+    os_unfair_lock_lock(&g_pipe_lock);
+    if (atomic_load_explicit(&g_pipes_state, memory_order_relaxed) != 0) {
+        os_unfair_lock_unlock(&g_pipe_lock);
+        return;
+    }
+    int final_state = -1;
     dispatch_data_t data = dispatch_data_create(DIRI_CBLUR_METALLIB, DIRI_CBLUR_METALLIB_LEN, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     id<MTLLibrary> lib = [dev newLibraryWithData:data error:NULL];
-    if (!lib) return;
+    if (lib) {
+        id<MTLFunction> pass_vs = [lib newFunctionWithName:@"cblur_pass_vs"];
+        id<MTLFunction> down_fs = [lib newFunctionWithName:@"cblur_down_fs"];
+        id<MTLFunction> axis_fs = [lib newFunctionWithName:@"cblur_axis_fs"];
+        id<MTLFunction> comp_vs = [lib newFunctionWithName:@"cblur_comp_vs"];
+        id<MTLFunction> comp_fs = [lib newFunctionWithName:@"cblur_comp_fs"];
+        if (pass_vs && down_fs && axis_fs && comp_vs && comp_fs) {
+            MTLRenderPipelineDescriptor *pd_down = [[MTLRenderPipelineDescriptor alloc] init];
+            pd_down.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float; // 8 bits shows steps in a wide, dark blur
+            pd_down.vertexFunction = pass_vs;
+            pd_down.fragmentFunction = down_fs;
 
-    id<MTLFunction> pass_vs = [lib newFunctionWithName:@"cblur_pass_vs"];
-    id<MTLFunction> down_fs = [lib newFunctionWithName:@"cblur_down_fs"];
-    id<MTLFunction> axis_fs = [lib newFunctionWithName:@"cblur_axis_fs"];
-    id<MTLFunction> comp_vs = [lib newFunctionWithName:@"cblur_comp_vs"];
-    id<MTLFunction> comp_fs = [lib newFunctionWithName:@"cblur_comp_fs"];
-    if (!pass_vs || !down_fs || !axis_fs || !comp_vs || !comp_fs) return;
+            MTLRenderPipelineDescriptor *pd_axis = [[MTLRenderPipelineDescriptor alloc] init];
+            pd_axis.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            pd_axis.vertexFunction = pass_vs;
+            pd_axis.fragmentFunction = axis_fs;
 
-    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            // Composite shader blends premultiplied blurred chat over the translucent sheet.
+            MTLRenderPipelineDescriptor *pd_comp = [[MTLRenderPipelineDescriptor alloc] init];
+            pd_comp.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            pd_comp.vertexFunction = comp_vs;
+            pd_comp.fragmentFunction = comp_fs;
+            pd_comp.colorAttachments[0].blendingEnabled = YES;
+            pd_comp.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+            pd_comp.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            pd_comp.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            pd_comp.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
 
-    pd.vertexFunction = pass_vs;
-    pd.fragmentFunction = down_fs;
-    g_pipe_down = [dev newRenderPipelineStateWithDescriptor:pd error:NULL];
-
-    pd.fragmentFunction = axis_fs;
-    g_pipe_axis = [dev newRenderPipelineStateWithDescriptor:pd error:NULL];
-
-    // Composite shader blends premultiplied blurred chat over the translucent sheet.
-    pd.vertexFunction = comp_vs;
-    pd.fragmentFunction = comp_fs;
-    pd.colorAttachments[0].blendingEnabled = YES;
-    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    g_pipe_comp = [dev newRenderPipelineStateWithDescriptor:pd error:NULL];
+            MTLRenderPipelineDescriptor *descs[3] = { pd_down, pd_axis, pd_comp };
+            id<MTLRenderPipelineState> psos[3] = { nil, nil, nil };
+            if (diri_metal_build_cached_psos(dev, "cblur", DIRI_CBLUR_METALLIB, DIRI_CBLUR_METALLIB_LEN, descs, psos, 3)) {
+                g_pipe_down = psos[0];
+                g_pipe_axis = psos[1];
+                g_pipe_comp = psos[2];
+                final_state = 1;
+            }
+        }
+    }
+    atomic_store_explicit(&g_pipes_state, final_state, memory_order_release);
+    os_unfair_lock_unlock(&g_pipe_lock);
 }
 
 bool diri_os_composer_blur_ready(void) {
-    return !g_pipes_tried || (g_pipe_down != nil && g_pipe_axis != nil && g_pipe_comp != nil);
+    return atomic_load_explicit(&g_pipes_state, memory_order_acquire) != -1;
 }
 
 void diri_os_composer_blur_set(const DiriComposerBlurRegion *regions, int32_t count) {
@@ -148,6 +225,7 @@ void diri_os_composer_blur_release(void) {
     for (int i = 0; i < DIRI_COMPOSER_BLUR_MAX; i++) {
         g_tex_a[i] = nil;
         g_tex_h[i] = nil;
+        g_cblur_valid[i] = false;
     }
     g_tex_scratch = nil;
 }
@@ -184,10 +262,12 @@ bool diri_cblur_encode_prepasses(
     id<MTLTexture> video_tex,
     id<MTLTexture> zoom_tex,
     id<MTLSamplerState> zoom_samp,
-    float backing_scale
+    float backing_scale,
+    uint64_t tex_gen,
+    bool dark
 ) {
     if (g_region_count <= 0 || !dev || !quad_pipe || !quad_buf) return false;
-    if (!g_pipes_tried) diri_cblur_prepare(dev);
+    if (atomic_load_explicit(&g_pipes_state, memory_order_acquire) == 0) diri_cblur_prepare(dev);
     if (!g_pipe_down || !g_pipe_axis || !g_pipe_comp) return false;
     (void)backing_scale;
 
@@ -195,11 +275,18 @@ bool diri_cblur_encode_prepasses(
     for (int i = g_region_count; i < DIRI_COMPOSER_BLUR_MAX; i++) {
         g_tex_a[i] = nil;
         g_tex_h[i] = nil;
+        g_cblur_valid[i] = false;
     }
+
+    const uint8_t *qbase = (const uint8_t *)[quad_buf contents];
+    size_t qbuf_len = (size_t)[quad_buf length];
+    // DiriQuad is 28 floats = 112 bytes (platform.h).
+    const size_t qstride = 28u * sizeof(float);
 
     for (int32_t i = 0; i < g_region_count; i++) {
         const DiriComposerBlurRegion *r = &g_regions[i];
-        int32_t inst_count = r->q1 - r->q0;
+        int32_t from = r->veil > 0.0f ? r->veil_q0 : r->q0;
+        int32_t inst_count = r->q1 - from;
         if (inst_count <= 0 || r->strip[2] < 2.0f || r->strip[3] < 2.0f) continue;
 
         // 1x logical capture texture (~half Retina linear = 1/4 pixels) + 0.5x logical blur pair.
@@ -210,14 +297,33 @@ bool diri_cblur_encode_prepasses(
         if (hw < 2u) hw = 2u;
         if (hh < 2u) hh = 2u;
 
-        g_tex_a[i] = ensure_tex(dev, g_tex_a[i], aw, ah);
-        g_tex_h[i] = ensure_tex(dev, g_tex_h[i], hw, hh);
-        g_tex_scratch = ensure_tex(dev, g_tex_scratch, hw, hh);
+        id<MTLTexture> prev_a = g_tex_a[i];
+        id<MTLTexture> prev_h = g_tex_h[i];
+        g_tex_a[i] = ensure_tex(dev, g_tex_a[i], aw, ah, MTLPixelFormatBGRA8Unorm);
+        g_tex_h[i] = ensure_tex(dev, g_tex_h[i], hw, hh, MTLPixelFormatRGBA16Float);
+        g_tex_scratch = ensure_tex(dev, g_tex_scratch, hw, hh, MTLPixelFormatRGBA16Float);
         if (!g_tex_a[i] || !g_tex_h[i] || !g_tex_scratch) return false;
+        if (g_tex_a[i] != prev_a || g_tex_h[i] != prev_h) {
+            g_cblur_valid[i] = false;
+        }
 
         id<MTLTexture> ta = g_tex_a[i];
         id<MTLTexture> th = g_tex_h[i];
         id<MTLTexture> ts = g_tex_scratch;
+
+        // Skip all 4 offscreen blur prepasses when this strip's input quads and textures are
+        // bit-identical to the cached tex_a/tex_h (e.g. radial menu or hover animations over a
+        // stationary scrolled chat). tex_gen == 0 disables caching (e.g. live playing video).
+        bool can_cache = (tex_gen != 0 && qbase != NULL && from >= 0 &&
+                          (size_t)r->q1 * qstride <= qbuf_len);
+        uint64_t h0 = 0, h1 = 0;
+        if (can_cache) {
+            cblur_hash_region(r, qbase + (size_t)from * qstride, (size_t)inst_count * qstride,
+                              tex_gen, ta.width, ta.height, th.width, th.height, &h0, &h1);
+            if (g_cblur_valid[i] && g_cblur_h0[i] == h0 && g_cblur_h1[i] == h1) {
+                continue;
+            }
+        }
 
         // Pass 1: Render ONLY this chat pane's message quads [q0..q1) into tex_a on transparent (0,0,0,0).
         {
@@ -242,6 +348,7 @@ bool diri_cblur_encode_prepasses(
             u.origin[1] = r->strip[1];
             u.sharp_fade[0] = 0.0f;
             u.sharp_fade[1] = 0.0f;
+            u.sharp_fade_top[2] = dark ? 1.0f : 0.0f; // glyph ink (shader.metal glyph_ink)
 
             [enc setRenderPipelineState:quad_pipe];
             [enc setVertexBuffer:quad_buf offset:0 atIndex:0];
@@ -258,7 +365,7 @@ bool diri_cblur_encode_prepasses(
                     vertexStart:0
                     vertexCount:4
                   instanceCount:(NSUInteger)inst_count
-                   baseInstance:(NSUInteger)r->q0];
+                   baseInstance:(NSUInteger)from];
             [enc endEncoding];
         }
 
@@ -285,6 +392,7 @@ bool diri_cblur_encode_prepasses(
         }
 
         float bscale = r->blur_scale > 0.05f ? r->blur_scale : 1.0f;
+        float sigma = r->veil > 0.0f ? r->blur_scale * 0.5f : 0.0f; // points to half-size texels
 
         // Pass 3: Horizontal 11-texel Gaussian (tex_h -> tex_scratch).
         {
@@ -301,6 +409,7 @@ bool diri_cblur_encode_prepasses(
                 .step   = { 1.0f / (float)th.width, 0.0f },
                 .uv_max = { (float)hw / (float)th.width, (float)hh / (float)th.height },
                 .scale  = bscale,
+                .sigma  = sigma,
             };
             [enc setRenderPipelineState:g_pipe_axis];
             [enc setFragmentBytes:&au length:sizeof(au) atIndex:0];
@@ -324,12 +433,21 @@ bool diri_cblur_encode_prepasses(
                 .step   = { 0.0f, 1.0f / (float)ts.height },
                 .uv_max = { (float)hw / (float)ts.width, (float)hh / (float)ts.height },
                 .scale  = bscale,
+                .sigma  = sigma,
             };
             [enc setRenderPipelineState:g_pipe_axis];
             [enc setFragmentBytes:&au length:sizeof(au) atIndex:0];
             [enc setFragmentTexture:ts atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             [enc endEncoding];
+        }
+
+        if (can_cache) {
+            g_cblur_h0[i] = h0;
+            g_cblur_h1[i] = h1;
+            g_cblur_valid[i] = true;
+        } else {
+            g_cblur_valid[i] = false;
         }
     }
     return true;
@@ -356,6 +474,8 @@ void diri_cblur_draw_composite(id<MTLRenderCommandEncoder> enc, int32_t idx, flo
         .crossfade_h  = r->crossfade_h,
         .bg_rgb       = { r->bg_rgb[0], r->bg_rgb[1], r->bg_rgb[2] },
         .dark_mode    = r->dark_mode,
+        .top_strength = r->top_strength,
+        .veil         = r->veil,
     };
 
     [enc setRenderPipelineState:g_pipe_comp];
