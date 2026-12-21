@@ -506,6 +506,7 @@ scan_codex_dir :: proc(res: ^Discovery_Result, dir_path: string, depth: int, hea
 		} else if e.type == .Regular && strings.has_suffix(e.name, ".jsonl") {
 			scanned_files^ += 1
 			head := read_file_head(e.fullpath, head_buf)
+			if strings.contains(head, `"source":"exec"`) do continue // `codex exec`: a script ran it, not the user
 			if cwd, ok := extract_json_cwd(head); ok && len(cwd) > 1 {
 				p := find_or_add_project(res, cwd)
 				if p != nil {
