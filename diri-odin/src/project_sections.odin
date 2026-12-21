@@ -391,7 +391,6 @@ psec_changed :: proc(app: ^App_State) {
 	psec_write()
 }
 
-@(private = "file")
 psec_write :: proc() {
 	when ODIN_TEST do return
 	if g_psec_writing {

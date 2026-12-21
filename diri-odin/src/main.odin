@@ -246,6 +246,7 @@ Ctx_Target_Kind :: enum {
 	Split,   // toolbar's split button (toolbar.odin); target_idx = the split
 	Section, // project_sections.odin: a section header; target_idx = the section
 	Account, // ccp_account.odin: the Claude account in the sidebar footer
+	Profile, // profiles.odin: the profile row at the top of the sidebar; target_idx = the profile shown
 }
 
 Ctx_Action :: enum {
@@ -287,9 +288,13 @@ Ctx_Action :: enum {
 	Use_Account,        // ccp_account.odin: arg = the account
 	Section_To_Profile, // profiles.odin: arg = the profile
 	Session_To_Profile, // profiles.odin: arg = the profile
+	Show_Profile,       // profiles.odin: arg = the profile
+	New_Profile,        // profiles.odin
+	Rename_Profile,     // profiles.odin: arg = the profile
+	Delete_Profile,     // profiles.odin: arg = the profile
 }
 
-CTX_MENU_MAX :: 12
+CTX_MENU_MAX :: 16 // the profile menu: nine profiles and five actions
 
 Ctx_Menu_Item :: struct {
 	action:      Ctx_Action,
@@ -3165,6 +3170,8 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 		psec_folder_ctx_items(app, app.ctx_menu.target_idx, out, &n)
 	case .Account:
 		ccp_ctx_items(app, out, &n)
+	case .Profile:
+		prof_menu_items(app, out, &n)
 	}
 	return n
 }
@@ -3199,12 +3206,16 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 	case .Move_Up:
 		if app.ctx_menu.target_kind == .Agent {
 			move_session_in_project(app, app.ctx_menu.target_idx, -1)
+		} else if app.ctx_menu.target_kind == .Profile {
+			prof_move(app, arg, -1)
 		} else if app.ctx_menu.target_kind == .Group {
 			reorder_project_group(app, app.ctx_menu.target_idx, psec_neighbor(app, app.ctx_menu.target_idx, -1))
 		}
 	case .Move_Down:
 		if app.ctx_menu.target_kind == .Agent {
 			move_session_in_project(app, app.ctx_menu.target_idx, 1)
+		} else if app.ctx_menu.target_kind == .Profile {
+			prof_move(app, arg, 1)
 		} else if app.ctx_menu.target_kind == .Group {
 			reorder_project_group(app, app.ctx_menu.target_idx, psec_neighbor(app, app.ctx_menu.target_idx, 1))
 		}
@@ -3280,6 +3291,14 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 		if app.ctx_menu.target_kind == .Section do psec_set_profile(app, app.ctx_menu.target_idx, arg)
 	case .Session_To_Profile:
 		if app.ctx_menu.target_kind == .Agent do prof_move_session(app, app.ctx_menu.target_idx, arg)
+	case .Show_Profile:
+		prof_go(app, arg)
+	case .New_Profile:
+		prof_create(app)
+	case .Rename_Profile:
+		rename_start_profile(app, arg)
+	case .Delete_Profile:
+		prof_delete(app, arg)
 	case .Copy_Resume_Command:
 		if app.ctx_menu.target_kind == .Agent {
 			if cmd := term_resume_command(app, app.ctx_menu.target_idx); len(cmd) > 0 do diri_os_clipboard_set(raw_data(cmd), i32(len(cmd)))
@@ -3693,7 +3712,7 @@ compute_sidebar_geom_in_box :: proc(app: ^App_State, content_x, top_y, full_w, b
 	row_h := sm.row_h
 	row_step := row_h + 2.0
 
-	if prof_enabled() { // profiles.odin
+	if len(g_prof.names) > 0 { // profiles.odin: shown even with one profile, whose menu adds the next
 		sg.rows[sg.row_count] = Sidebar_Hit_Row{.Profiles, -1, -1, Rect{inner_x, y, inner_w, row_h}}
 		sg.row_count += 1
 		y += row_step + 4.0
@@ -3927,7 +3946,7 @@ draw_sidebar_contents :: proc(
 			switch row.kind {
 			case .Profiles:
 				if row.r.y + row.r.h < vp_top || row.r.y > vp_bot do continue
-				prof_draw_switch(dl, app, row.r, th, sm, mx, my, blocked || is_floating)
+				prof_draw_row(dl, app, row.r, th, sm)
 			case .Search:
 				if row.r.y + row.r.h < vp_top || row.r.y > vp_bot do continue
 				draw_search_icon(dl, icon_cx, mid_y, th.text_muted)
@@ -5075,6 +5094,11 @@ app_frame :: proc "c" (
 				opened_ctx := false
 				for ri in 0 ..< sg.row_count {
 					row := sg.rows[ri]
+					if row.kind == .Profiles && rect_contains(row.r, ev.x, ev.y) { // profiles.odin
+						g_app.ctx_menu = Ctx_Menu_State{target_kind = .Profile, target_idx = g_prof.active, pos_x = ev.x, pos_y = ev.y}
+						opened_ctx = true
+						break
+					}
 					if row.kind == .Agent && rect_contains(row.r, ev.x, ev.y) {
 						sbsel_ctx_prepare(&g_app, &sg, ri) // sidebar_select.odin: bulk menu inside a selection
 						g_app.ctx_menu = Ctx_Menu_State{
@@ -5496,8 +5520,8 @@ app_frame :: proc "c" (
 					sbc_close_key(&g_app, &sg) // sidebar_close.odin
 				}
 				continue
-			case .Profile_1, .Profile_2:
-				prof_switch(&g_app, int(kc) - int(Key_Cmd.Profile_1)) // profiles.odin
+			case .Profile_1, .Profile_2, .Profile_3, .Profile_4, .Profile_5, .Profile_6, .Profile_7, .Profile_8, .Profile_9:
+				prof_go(&g_app, int(kc) - int(Key_Cmd.Profile_1)) // profiles.odin
 				continue
 			case .Session_1 ..= .Session_9:
 				for g_app.beh.overlay_count > 0 {
@@ -6280,8 +6304,17 @@ app_frame :: proc "c" (
 								}
 							case .New_Chat:
 								start_new_chat_home(&g_app)
-							case .Profiles:
-								prof_switch(&g_app, prof_switch_hit(row.r, ev.x)) // profiles.odin
+							case .Profiles: // profiles.odin: its menu, under it
+								g_app.ctx_menu = Ctx_Menu_State{target_kind = .Profile, target_idx = g_prof.active}
+								ctx_count = build_ctx_menu_items(&g_app, &ctx_items)
+								ctx_h = f32(ctx_count) * 30.0 + 12.0
+								ctx_x = clamp(row.r.x, 8.0, max(8.0, width - ctx_w - 8.0))
+								ctx_y = clamp(row.r.y + row.r.h + 4.0, 8.0, max(8.0, height - ctx_h - 8.0))
+								ctx_popup_r = Rect{ctx_x, ctx_y, ctx_w, ctx_h}
+								g_app.ctx_menu.pos_x, g_app.ctx_menu.pos_y = ctx_x, ctx_y
+								if behavior_open_overlay(&g_app.beh, Overlay_Layer{id = ID_CONTEXT_MENU, kind = .Dropdown, bounds = ctx_popup_r, roving_count = i32(ctx_count), roving_index = 0}) {
+									trigger_overlay_entrance(&g_app)
+								}
 							case .Agent:
 								if rename_double_click(&g_app, row.agent_idx, ev, row.r.x + 32 + (sg.sbg.meta[ri].depth > 0 ? 17 + f32(sg.sbg.meta[ri].depth - 1) * 14 : 0), row.r.x + row.r.w - 60, rename_pt(&g_app)) {
 									// session_rename.odin
@@ -6797,7 +6830,7 @@ app_frame :: proc "c" (
 		anim |= spring_step(&g_app.agents[ai].y_off_sp, dt, 0.15)
 	}
 	anim |= sb_swipe_tick(&g_app, dt) // sidebar_swipe.odin: a released row springs home
-	anim |= prof_swipe_tick(dt) // profiles.odin: the list follows a profile swipe
+	anim |= prof_swipe_tick(&g_app, dt) // profiles.odin: the list follows a profile swipe or slides to another profile
 	fw_anim := spring_step(&g_app.full_width_sp, dt, 0.16)
 	anim |= fw_anim
 	anim |= spring_step(&g_app.split_vis.morph_sp, dt, 0.15)
@@ -6986,7 +7019,7 @@ app_frame :: proc "c" (
 				if active_sg.rows[ri].kind == .Split {
 					hov_split = active_sg.rows[ri].split_idx
 					hov_split_r = active_sg.rows[ri].r
-				} else if active_sg.rows[ri].kind != .Profiles && !(active_sg.rows[ri].kind == .Agent && ad_dissolving(active_sg.rows[ri].agent_idx)) { // archive_dissolve.odin; the profile switch hovers its parts itself
+				} else if !(active_sg.rows[ri].kind == .Agent && ad_dissolving(active_sg.rows[ri].agent_idx)) { // archive_dissolve.odin
 					sb_hit_r = active_sg.rows[ri].r
 					sb_hit = true
 				}
@@ -8358,7 +8391,8 @@ app_frame :: proc "c" (
 				} else if rov {
 					tcol = th.text
 				}
-				draw_text_ellipsized(&dl, item.label, ir.x + 10, ir, max(0, ir.w - 20), 12.5, tcol, .Regular)
+				draw_text_ellipsized(&dl, item.label, ir.x + 10, ir, max(0, ir.w - (g_app.ctx_menu.target_kind == .Profile ? 48 : 20)), 12.5, tcol, .Regular)
+				if g_app.ctx_menu.target_kind == .Profile do prof_menu_decor(&dl, item, ir, &th) // profiles.odin
 			}
 			dl.clip = old
 
@@ -9255,7 +9289,7 @@ main :: proc() {
 	feature_tips_init() // feature_tips.odin: load used/dismissed tips
 	project_collapse_load() // project_collapse.odin: which projects are collapsed
 	psec_load()             // project_sections.odin: the sidebar's sections
-	prof_load()             // profiles.odin: Pro and Perso
+	if prof_load() do prof_settle_folders() // profiles.odin: Pro and Perso
 	diri1_rest_seed_window() // diri1_import_rest.odin: Diri 1.0's window frame, once, before the window opens
 	defer destroy_all_terminals(&g_app)
 	defer destroy_all_browsers(&g_app)

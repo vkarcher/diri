@@ -19,6 +19,7 @@ ID_SESSION_RENAME :: Widget_Id(190)
 Session_Rename :: struct {
 	on:         bool,
 	folder:     int, // 1 + the sidebar folder being renamed (project_sections.odin); 0 = a session
+	profile:    int, // 1 + the profile being renamed in the sidebar's top row (profiles.odin)
 	id_buf:     [64]u8,
 	id_len:     int,
 	field:      Text_Field,
@@ -48,7 +49,7 @@ rename_active :: proc() -> bool {
 }
 
 rename_is :: proc(a: ^Agent_Thread) -> bool {
-	return g_rename.on && g_rename.folder == 0 && agent_id(a) == rename_id()
+	return g_rename.on && g_rename.folder == 0 && g_rename.profile == 0 && agent_id(a) == rename_id()
 }
 
 rename_start :: proc(app: ^App_State, idx: int) -> bool {
@@ -64,6 +65,13 @@ rename_start :: proc(app: ^App_State, idx: int) -> bool {
 	return true
 }
 
+// Renaming profile `p` in the sidebar's top row (profiles.odin).
+rename_start_profile :: proc(app: ^App_State, p: int) {
+	if p < 0 || p >= len(g_prof.names) || (g_rename.on && g_rename.profile == p + 1) do return
+	rename_begin(app, g_prof.names[p], 0)
+	g_rename.profile = p + 1
+}
+
 // Renaming sidebar folder `si` in its header.
 rename_start_folder :: proc(app: ^App_State, si: int) {
 	if si < 0 || si >= len(g_psec) || (g_rename.on && g_rename.folder == si + 1) do return
@@ -77,6 +85,7 @@ rename_begin :: proc(app: ^App_State, old: string, folder: int) {
 	if s.on do rename_end(app, true)
 	s.on, s.drag, s.seen, s.peeked = true, false, false, false
 	s.folder = folder
+	s.profile = 0
 	s.missed = 0
 	s.r = {}
 	s.serial += 1
@@ -108,7 +117,9 @@ rename_end :: proc(app: ^App_State, save: bool) {
 	if !s.on do return
 	text := strings.trim_space(field_str(&s.field))
 	changed := save && field_str(&s.field) != string(s.old[:s.old_len])
-	if s.folder > 0 {
+	if s.profile > 0 {
+		if changed do prof_rename(app, s.profile - 1, text) // profiles.odin
+	} else if s.folder > 0 {
 		if changed do psec_rename(app, s.folder - 1, text)
 	} else if i := find_agent_idx_by_id(app, rename_id()); changed && i >= 0 {
 		session_rename(app, i, text)
@@ -229,7 +240,7 @@ rename_draw :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, tx: f32, th: ^Them
 // What an emptied name goes back to.
 @(private = "file")
 rename_placeholder :: proc(app: ^App_State) -> string {
-	if g_rename.folder > 0 do return string(g_rename.old[:g_rename.old_len]) // a folder keeps a name
+	if g_rename.folder > 0 || g_rename.profile > 0 do return string(g_rename.old[:g_rename.old_len]) // a folder or profile keeps a name
 	i := find_agent_idx_by_id(app, rename_id())
 	if i < 0 do return ""
 	a := &app.agents[i]

@@ -248,6 +248,7 @@ test_update_row_frames :: proc(t: ^testing.T) {
 	// Every state. Once drawn, nothing keeps drawing.
 	for s in Updater_Status {
 		g_un = {}
+		g_app.settings_scroll.moved_at = 0 // the settings scrollbar fades on the wall clock, which could land mid-settle
 		say(s)
 		_ = frame(&f, Event{kind = .Mouse_Move, x = 5, y = 5})
 		more := settle(&f)

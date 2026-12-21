@@ -6,15 +6,17 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 
-// Profiles (vkarcher fork): Pro and Perso, each a set of sidebar folders and sessions. The sidebar
-// lists only the active profile's; the other's sessions keep running and signal when they need you.
+// Profiles (vkarcher fork): Pro, Perso and any the person adds, each a set of sidebar folders and
+// sessions. The sidebar lists only the active profile's; the others' sessions keep running and signal
+// when they need you. The row at the top of the sidebar opens a menu to show, add, rename, reorder and
+// delete profiles; ⌃1 to ⌃9 show them in order.
 // Kept in ~/.diri-odin/profiles.json:
 //   {"version":1,"profiles":["Pro","Perso"],"active":"Perso","last":{"Pro":"<id>"},"sessions":{"<id>":"Pro"}}
 // A folder names its profile in sections.json ("profile"; none = the last profile). A session in a
 // folder is in the folder's profile; any other is in the profile it was first listed under, kept in
 // "sessions". A child rides with its parent.
 
-PROF_MAX :: 4
+PROF_MAX :: 9 // one per ⌃ digit
 
 Prof_State :: struct {
 	names:    [dynamic]string,
@@ -23,6 +25,7 @@ Prof_State :: struct {
 	sessions: map[string]int,  // session id -> profile, for sessions outside folders
 	dot:      [PROF_MAX]Sbg_Dot, // the strongest signal of each profile's sessions (sbg_rebuild)
 	pending:  string, // the session last selected, resolved at the next rebuild (prof_filter)
+	unread:   bool, // profiles.json exists but could not be read: it is left as it is
 }
 
 g_prof: Prof_State
@@ -31,7 +34,9 @@ prof_file :: proc() -> string {
 	return fmt.tprintf("%s/profiles.json", diri_data_dir(context.temp_allocator))
 }
 
-prof_load :: proc() {
+// False when profiles.json exists but could not be read: the defaults then stand in without being
+// written into the folders (prof_settle_folders).
+prof_load :: proc() -> (trusted: bool) {
 	context.allocator = runtime.heap_allocator()
 	defer if len(g_prof.names) == 0 {
 		append(&g_prof.names, strings.clone("Pro"), strings.clone("Perso"))
@@ -39,10 +44,32 @@ prof_load :: proc() {
 	}
 	path := prof_file()
 	fi, ferr := os.lstat(path, context.temp_allocator)
-	if ferr != nil || fi.type != .Regular || fi.size > 1 << 20 do return
+	if ferr != nil {
+		g_prof.unread = os.exists(path)
+		return !g_prof.unread
+	}
+	if fi.type != .Regular || fi.size > 1 << 20 {
+		g_prof.unread = true
+		return false
+	}
 	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
-	if err != nil do return
+	if err != nil {
+		g_prof.unread = true
+		return false
+	}
 	prof_parse(data)
+	return len(g_prof.names) > 0
+}
+
+// After prof_load: a folder without a profile (made before profiles) is written into the last one, so
+// adding a profile at the end does not move it.
+prof_settle_folders :: proc() {
+	changed := false
+	for &sec in g_psec do if prof_index(sec.profile) < 0 {
+		prof_set_str(&sec.profile, g_prof.names[len(g_prof.names) - 1])
+		changed = true
+	}
+	if changed do psec_write()
 }
 
 prof_parse :: proc(data: []u8) {
@@ -108,6 +135,7 @@ prof_json :: proc(allocator := context.temp_allocator) -> string {
 
 prof_save :: proc() {
 	when ODIN_TEST do return
+	if g_prof.unread do return
 	body := prof_json()
 	_ = diri_atomic_write_file(strings.clone_to_cstring(prof_file(), context.temp_allocator), raw_data(body), i32(len(body)))
 }
@@ -164,7 +192,7 @@ prof_of_agent :: proc(app: ^App_State, idx: int) -> int {
 // sbg_rebuild, once parents are known: files new sessions under the active profile, hides the other
 // profiles' rows, and keeps each profile's strongest signal for the switch.
 prof_filter :: proc(app: ^App_State) {
-	if !prof_enabled() do return
+	if len(g_prof.names) == 0 do return // recorded with one profile too, or the next one made would take them
 	prof_resolve_pending(app)
 	c := &app.sbg
 	g_prof.dot = {}
@@ -184,9 +212,16 @@ prof_filter :: proc(app: ^App_State) {
 	if added do prof_save()
 }
 
-// Shows profile `p`: its last session, or the home screen when it has none.
+// Shows profile `p` at once: its last session, or the home screen when it has none.
 prof_switch :: proc(app: ^App_State, p: int) {
 	if p < 0 || p >= len(g_prof.names) || p == g_prof.active do return
+	prof_show(app, p)
+}
+
+@(private = "file")
+prof_show :: proc(app: ^App_State, p: int) {
+	if g_rename.on do rename_end(app, true) // session_rename.odin: the row being renamed is about to go
+	prof_cancel_slide()
 	g_prof.active = p
 	prof_save()
 	sbg_mark_dirty(app, true)
@@ -221,6 +256,7 @@ prof_resolve_pending :: proc(app: ^App_State) {
 	if idx < 0 do return
 	p := prof_of_agent(app, idx)
 	if p == g_prof.active && g_prof.last[p] == id do return
+	if p != g_prof.active do prof_cancel_slide() // the session picked wins over a slide under way
 	g_prof.active = p
 	prof_set_str(&g_prof.last[p], id)
 	prof_save()
@@ -246,41 +282,9 @@ prof_follow_selection :: proc(app: ^App_State) {
 // "Move to <profile>" for every profile but the one shown, at action `act`.
 prof_ctx_items :: proc(app: ^App_State, act: Ctx_Action, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	for name, p in g_prof.names {
-		if p == g_prof.active || n^ >= CTX_MENU_MAX - 1 do continue
+		if p == g_prof.active || n^ >= CTX_MENU_MAX - 4 do continue // Snooze, Unsplit and Close still follow
 		out[n^] = Ctx_Menu_Item{act, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], name), false, p}
 		n^ += 1
-	}
-}
-
-// ── The switch at the top of the sidebar ────────────────────────────────────
-
-// The profile under `x` in the switch drawn at `r`.
-prof_switch_hit :: proc(r: Rect, x: f32) -> int {
-	n := len(g_prof.names)
-	if n == 0 || r.w <= 0 do return -1
-	return clamp(int((x - r.x) / (r.w / f32(n))), 0, n - 1)
-}
-
-// "Pro | Perso": the active part filled, a dot on another part whose sessions need you.
-prof_draw_switch :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, th: ^Theme, sm: Size_Metrics, mx, my: f32, blocked: bool) {
-	n := len(g_prof.names)
-	if n < 2 do return
-	draw_rect(dl, r, surface_color(th, 1), r.h * 0.5, th.border, 1.0)
-	pw := r.w / f32(n)
-	hov := !blocked && rect_contains(r, mx, my) ? prof_switch_hit(r, mx) : -1
-	for name, p in g_prof.names {
-		pr := Rect{r.x + pw * f32(p) + 2, r.y + 2, pw - 4, r.h - 4}
-		if p == g_prof.active {
-			draw_rect(dl, pr, th.active_fill, pr.h * 0.5)
-		} else if p == hov {
-			draw_rect(dl, pr, th.hover_fill, pr.h * 0.5)
-		}
-		tw := measure_text(name, sm.body_pt - 0.5, .Medium)
-		tx := pr.x + (pr.w - tw) * 0.5
-		draw_text_centered_y(dl, name, tx, pr, sm.body_pt - 0.5, p == g_prof.active ? th.text : th.text_secondary, .Medium)
-		if d := g_prof.dot[p]; p != g_prof.active && d >= .Unread {
-			draw_rect(dl, Rect{tx + tw + 5, pr.y + pr.h * 0.5 - 3, 6, 6}, sbg_dot_color(d, th), 3)
-		}
 	}
 }
 
@@ -292,6 +296,8 @@ prof_draw_switch :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, th: ^Theme, s
 PROF_SWIPE_COMMIT :: f32(0.30) // share of the sidebar width that switches on release
 
 Prof_Swipe :: struct {
+	goal:  int, // 1 + the profile the list is sliding to; it is shown once the old list is half out
+	w:     f32, // the sidebar width when that slide began
 	mode:  Sb_Swipe_Mode,
 	acc_x: f32,
 	acc_y: f32,
@@ -322,6 +328,12 @@ prof_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok:
 	case .Began:
 		s.mode, s.acc_x, s.acc_y, s.raw, s.ate, s.armed = .Scrolling, 0, 0, 0, false, false
 		s.off.target = 0 // a gesture whose end never came must not keep the list shifted
+		if s.goal > 0 { // a slide still under way ends now
+			p := s.goal - 1
+			s.goal = 0
+			prof_switch(app, p)
+			s.off = spring_init(0)
+		}
 		if !list_ok || !rect_contains(sg.list_vp_r, ev.x, ev.y) || app.sb_drag.active do return false
 		s.mode = .Deciding
 		fallthrough
@@ -352,10 +364,7 @@ prof_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok:
 		s.mode = .Idle
 		if was != .Swiping do return false
 		s.off.target = 0
-		if s.armed && Scroll_Phase(ev.phase) == .Ended {
-			prof_switch(app, prof_swipe_target(s.raw))
-			s.off.value += s.raw < 0 ? w : -w // the new list comes in from the other side
-		}
+		if s.armed && Scroll_Phase(ev.phase) == .Ended do prof_go(app, prof_swipe_target(s.raw))
 		s.armed = false
 		if sb_swipe_reduce_motion() do s.off = spring_init(0)
 		return true
@@ -363,14 +372,204 @@ prof_swipe_event :: proc(app: ^App_State, sg: ^Sidebar_Geom, ev: Event, list_ok:
 	return false
 }
 
-// Springs the list into place. True while it moves.
-prof_swipe_tick :: proc(dt: f32) -> bool {
+// Shows profile `p` like turning a page: the list slides out toward the side the profile is on, and
+// the new one follows it in. Clicks, ⌃ digits, the menu and a released swipe all come here.
+prof_go :: proc(app: ^App_State, p: int) {
 	s := &g_prof_swipe
-	if s.mode == .Swiping do return false
-	return spring_step(&s.off, dt, 0.22)
+	if p < 0 || p >= len(g_prof.names) do return
+	if p == g_prof.active {
+		prof_cancel_slide()
+		return
+	}
+	if sb_swipe_reduce_motion() || !app.sidebar_open {
+		prof_switch(app, p)
+		return
+	}
+	s.goal = p + 1
+	s.w = max(app.sidebar_width, 120)
+	s.off.target = p > g_prof.active ? -s.w : s.w
+	diri_os_request_render()
 }
 
+// Springs the list into place, showing the profile a slide goes to once the old list is half out.
+// True while it moves.
+prof_swipe_tick :: proc(app: ^App_State, dt: f32) -> bool {
+	s := &g_prof_swipe
+	if s.mode == .Swiping do return false
+	moving := spring_step(&s.off, dt, s.goal > 0 ? 0.12 : 0.24)
+	if s.goal > 0 && (abs(s.off.value) >= s.w * 0.5 || !moving) {
+		p := s.goal - 1
+		s.goal = 0
+		if p != g_prof.active && p < len(g_prof.names) {
+			shift := p > g_prof.active ? s.w : -s.w // the new list sits one width further, on the far side
+			prof_switch(app, p)
+			s.off.value += shift
+		}
+		s.off.target = 0
+		moving = true
+	}
+	return moving
+}
+
+// A slide under way stops and the list springs back in place.
+@(private = "file")
+prof_cancel_slide :: proc() {g_prof_swipe.goal, g_prof_swipe.off.target = 0, 0}
+
 prof_swipe_offset :: proc() -> f32 {return g_prof_swipe.off.value}
+
+
+// ── Adding, renaming, ordering and deleting profiles ───────────────────────
+
+// "New profile": "Profile 3", shown at once with its name ready to type.
+prof_create :: proc(app: ^App_State) {
+	if len(g_prof.names) >= PROF_MAX do return
+	name := ""
+	for k := len(g_prof.names) + 1; ; k += 1 {
+		name = fmt.tprintf(PROF_NEW_NAME[app.locale], k)
+		if prof_index(name) < 0 do break
+	}
+	append(&g_prof.names, strings.clone(name, runtime.heap_allocator()))
+	prof_switch(app, len(g_prof.names) - 1)
+	rename_start_profile(app, len(g_prof.names) - 1)
+}
+
+// Names profile `p`; an empty name or one another profile has is refused. Its folders follow.
+prof_rename :: proc(app: ^App_State, p: int, name: string) {
+	if p < 0 || p >= len(g_prof.names) do return
+	t := clip_utf8(strings.trim_space(name), PSEC_NAME_MAX)
+	if len(t) == 0 || prof_index(t) >= 0 do return // its own name included
+	old := g_prof.names[p]
+	for &sec in g_psec do if sec.profile == old do prof_set_str(&sec.profile, t)
+	g_prof.names[p] = strings.clone(t, runtime.heap_allocator())
+	delete(old, runtime.heap_allocator())
+	psec_write()
+	prof_save()
+	sbg_mark_dirty(app, true)
+}
+
+// Moves profile `p` one place up (d = -1) or down (d = 1), with its ⌃ digit.
+prof_move :: proc(app: ^App_State, p, d: int) {
+	q := p + d
+	if p < 0 || q < 0 || p >= len(g_prof.names) || q >= len(g_prof.names) do return
+	g_prof.names[p], g_prof.names[q] = g_prof.names[q], g_prof.names[p]
+	g_prof.last[p], g_prof.last[q] = g_prof.last[q], g_prof.last[p]
+	for _, &v in g_prof.sessions {
+		if v == p do v = q
+		else if v == q do v = p
+	}
+	if g_prof.active == p do g_prof.active = q
+	else if g_prof.active == q do g_prof.active = p
+	g_prof_notice.until = 0
+	prof_cancel_slide()
+	prof_save()
+	sbg_mark_dirty(app, true)
+}
+
+// Deletes profile `p`. Nothing closes: its folders and sessions go to the profile before it (the next
+// one for the first), which is shown when `p` was.
+prof_delete :: proc(app: ^App_State, p: int) {
+	n := len(g_prof.names)
+	if n < 2 || p < 0 || p >= n do return
+	h0 := p == 0 ? 1 : p - 1 // the heir, before `p` is gone
+	for &sec in g_psec do if sec.profile == g_prof.names[p] do prof_set_str(&sec.profile, g_prof.names[h0])
+	if len(g_prof.last[h0]) == 0 do g_prof.last[h0], g_prof.last[p] = g_prof.last[p], ""
+	heir := h0 > p ? h0 - 1 : h0
+	for _, &v in g_prof.sessions {
+		if v == p do v = heir
+		else if v > p do v -= 1
+	}
+	shown := g_prof.active == p
+	delete(g_prof.names[p], runtime.heap_allocator())
+	ordered_remove(&g_prof.names, p)
+	delete(g_prof.last[p], runtime.heap_allocator())
+	for i in p ..< PROF_MAX - 1 do g_prof.last[i] = g_prof.last[i + 1] // dots: prof_filter recounts them
+	g_prof.last[PROF_MAX - 1] = ""
+	if g_prof.active > p do g_prof.active -= 1
+	g_prof_notice.until = 0
+	prof_cancel_slide()
+	psec_write()
+	if shown {
+		prof_show(app, heir)
+	} else {
+		prof_save()
+		sbg_mark_dirty(app, true)
+	}
+}
+
+// ── The profile row at the top of the sidebar ──────────────────────────────
+// Like the rows under it: the profile's letter, its name, a dot when another profile needs you, and the
+// up-down chevrons of a menu. A click (or right-click) opens prof_menu_items under it.
+
+prof_draw_row :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, th: ^Theme, sm: Size_Metrics) {
+	name := prof_name(g_prof.active)
+	cx, cy := r.x + 16, r.y + r.h * 0.5
+	fill := th.text
+	fill[3] = th.dark ? 0.10 : 0.08
+	draw_rect(dl, Rect{cx - 7, cy - 7, 14, 14}, fill, 4.0)
+	buf: [8]u8
+	letter := project_style_letter(name, &buf)
+	lw := measure_text(letter, 9.5, .Semibold)
+	draw_text_centered_y(dl, letter, cx - lw * 0.5, Rect{cx - 7, cy - 7, 14, 14}, 9.5, th.text_secondary, .Semibold)
+	tx := r.x + 32
+	if g_rename.on && g_rename.profile == g_prof.active + 1 {
+		rename_draw(dl, app, r, tx, th) // session_rename.odin
+		return
+	}
+	right := r.x + r.w - 16
+	draw_chevrons_up_down(dl, right, cy, th.text_muted)
+	dot := Sbg_Dot.None
+	for d, p in g_prof.dot[:len(g_prof.names)] do if p != g_prof.active && d > dot do dot = d
+	end := right - 12
+	if dot >= .Unread {
+		draw_rect(dl, Rect{end - 6, cy - 3, 6, 6}, sbg_dot_color(dot, th), 3)
+		end -= 14
+	}
+	draw_text_ellipsized(dl, name, tx, r, max(0, end - tx), sm.body_pt - 0.5, th.text, .Medium)
+}
+
+// The row's menu: every profile (the shown one checked), then what can be done to the shown one.
+prof_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	add :: proc(out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int, it: Ctx_Menu_Item) {
+		if n^ >= CTX_MENU_MAX do return
+		out[n^] = it
+		n^ += 1
+	}
+	a := g_prof.active
+	for name, p in g_prof.names do add(out, n, Ctx_Menu_Item{.Show_Profile, name, false, p})
+	if len(g_prof.names) < PROF_MAX do add(out, n, Ctx_Menu_Item{.New_Profile, PROF_STRINGS[app.locale][.New], false, 0})
+	add(out, n, Ctx_Menu_Item{.Rename_Profile, fmt.tprintf(PROF_STRINGS[app.locale][.Rename], prof_name(a)), false, a})
+	if a > 0 do add(out, n, Ctx_Menu_Item{.Move_Up, tr(app.locale, .Ctx_Move_Up), false, a})
+	if a < len(g_prof.names) - 1 do add(out, n, Ctx_Menu_Item{.Move_Down, tr(app.locale, .Ctx_Move_Down), false, a})
+	if len(g_prof.names) > 1 do add(out, n, Ctx_Menu_Item{.Delete_Profile, fmt.tprintf(PROF_STRINGS[app.locale][.Delete], prof_name(a)), true, a})
+}
+
+// The menu's right side for profile item `it`: a check on the shown profile, the ⌃ digit on the others.
+prof_menu_decor :: proc(dl: ^Draw_List, it: Ctx_Menu_Item, ir: Rect, th: ^Theme) {
+	if it.action != .Show_Profile do return
+	if it.arg == g_prof.active {
+		draw_text_right(dl, "✓", ir, 10, 12.0, th.text_secondary, .Regular)
+	} else {
+		draw_text_right(dl, keys_label(Key_Cmd(int(Key_Cmd.Profile_1) + it.arg)), ir, 10, 11.5, th.text_muted, .Regular)
+	}
+}
+
+Prof_String :: enum {
+	New,
+	Rename,
+	Delete,
+}
+
+PROF_STRINGS := [Locale][Prof_String]string {
+	.EN = {.New = "New profile", .Rename = "Rename %s", .Delete = "Delete %s"},
+	.ES = {.New = "Nuevo perfil", .Rename = "Renombrar %s", .Delete = "Eliminar %s"},
+	.ZH = {.New = "新建资料", .Rename = "重命名%s", .Delete = "删除%s"},
+}
+
+PROF_NEW_NAME := [Locale]string {
+	.EN = "Profile %d",
+	.ES = "Perfil %d",
+	.ZH = "资料 %d",
+}
 
 // ── A passing notice when the other profile needs you ───────────────────────
 // Bottom right of the window, styled like the feature tips: "<session>" over "Waiting in Pro". A click

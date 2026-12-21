@@ -35,8 +35,7 @@ old_shortcut :: proc(ev: Event, dialog: bool) -> (cmd: Key_Cmd, early: bool) {
 	}
 	if m == MOD_CTRL { // profiles.odin, added after the table: ⌃1 / ⌃2 show a profile
 		#partial switch ev.key {
-		case .Num_1: return .Profile_1, false
-		case .Num_2: return .Profile_2, false
+		case .Num_1 ..= .Num_9: return Key_Cmd(int(Key_Cmd.Profile_1) + int(ev.key) - int(Key_Code.Num_1)), false
 		}
 	}
 	if !cmd_held do return .None, false

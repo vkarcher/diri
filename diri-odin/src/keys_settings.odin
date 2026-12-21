@@ -37,7 +37,7 @@ KEYS_ROW_ORDER := [?]Key_Cmd{
 	.Pane_Split_Right, .Pane_Split_Down, .Pane_Previous, .Pane_Next, .Pane_Left, .Pane_Right, .Pane_Up, .Pane_Down,
 	.Session_Previous, .Session_Next,
 	.Session_1, .Session_2, .Session_3, .Session_4, .Session_5, .Session_6, .Session_7, .Session_8, .Session_9,
-	.Profile_1, .Profile_2,
+	.Profile_1, .Profile_2, .Profile_3, .Profile_4, .Profile_5, .Profile_6, .Profile_7, .Profile_8, .Profile_9,
 	.Sidebar_Toggle, .Sidebar_Flip, .Theme_Toggle, .Zoom_In, .Zoom_Out, .Zoom_Reset,
 	.Canvas_Out, .Canvas_In, .Canvas_All,
 	.Settings_Open, .Settings_Keyboard,
@@ -177,7 +177,7 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Canvas_All = "Show all sessions",
 		.Settings_Open = "Settings",
 		.Settings_Keyboard = "Keyboard shortcuts",
-		.Profile_1 = "Show the first profile", .Profile_2 = "Show the second profile",
+		.Profile_1 = "Show profile 1", .Profile_2 = "Show profile 2", .Profile_3 = "Show profile 3", .Profile_4 = "Show profile 4", .Profile_5 = "Show profile 5", .Profile_6 = "Show profile 6", .Profile_7 = "Show profile 7", .Profile_8 = "Show profile 8", .Profile_9 = "Show profile 9",
 	},
 	.ES = {
 		.None = "",
@@ -217,7 +217,7 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Canvas_All = "Mostrar todas las sesiones",
 		.Settings_Open = "Ajustes",
 		.Settings_Keyboard = "Atajos de teclado",
-		.Profile_1 = "Mostrar el primer perfil", .Profile_2 = "Mostrar el segundo perfil",
+		.Profile_1 = "Mostrar el perfil 1", .Profile_2 = "Mostrar el perfil 2", .Profile_3 = "Mostrar el perfil 3", .Profile_4 = "Mostrar el perfil 4", .Profile_5 = "Mostrar el perfil 5", .Profile_6 = "Mostrar el perfil 6", .Profile_7 = "Mostrar el perfil 7", .Profile_8 = "Mostrar el perfil 8", .Profile_9 = "Mostrar el perfil 9",
 	},
 	.ZH = {
 		.None = "",
@@ -257,7 +257,7 @@ KEY_CMD_LABELS := [Locale][Key_Cmd]string {
 		.Canvas_All = "显示所有会话",
 		.Settings_Open = "设置",
 		.Settings_Keyboard = "键盘快捷键",
-		.Profile_1 = "显示第一个资料", .Profile_2 = "显示第二个资料",
+		.Profile_1 = "显示资料 1", .Profile_2 = "显示资料 2", .Profile_3 = "显示资料 3", .Profile_4 = "显示资料 4", .Profile_5 = "显示资料 5", .Profile_6 = "显示资料 6", .Profile_7 = "显示资料 7", .Profile_8 = "显示资料 8", .Profile_9 = "显示资料 9",
 	},
 }
 

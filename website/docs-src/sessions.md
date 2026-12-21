@@ -78,11 +78,13 @@ Click a folder's name to fold it. A folded folder still shows a dot when a sessi
 
 ## Profiles
 
-The sidebar shows one profile at a time, **Pro** or **Perso**, so work and personal sessions never share one long list. Sessions in the other profile keep running.
+The sidebar shows one profile at a time, so work and personal sessions never share one long list. Diri starts with **Pro** and **Perso**. Sessions in the other profiles keep running.
 
-Switch with the **Pro | Perso** control at the top of the sidebar, with <kbd>⌃</kbd><kbd>1</kbd> and <kbd>⌃</kbd><kbd>2</kbd>, or by swiping sideways with two fingers on the sidebar. Diri opens the last session you used in that profile.
+The row at the top of the sidebar names the profile you are in. Click it for the list of profiles, **New profile**, and to rename, reorder or delete the one shown. Deleting a profile closes nothing: its folders and sessions move to the profile before it. You can have up to nine.
 
-New sessions and folders go to the profile you are in. To move one, right-click it and choose **Move to Pro** or **Move to Perso**; a folder takes its sessions along. A dot on the control and a short notice in the corner tell you when a session in the other profile needs you. Search and <kbd>⌘</kbd><kbd>K</kbd> cover both profiles.
+Switch from that list, with <kbd>⌃</kbd><kbd>1</kbd> to <kbd>⌃</kbd><kbd>9</kbd> in the list's order, or by swiping sideways with two fingers on the sidebar. Diri opens the last session you used in that profile.
+
+New sessions and folders go to the profile you are in. To move one, right-click it and choose **Move to** and the profile; a folder takes its sessions along. A dot on the top row and a short notice in the corner tell you when a session in another profile needs you. Search and <kbd>⌘</kbd><kbd>K</kbd> cover every profile.
 
 ## Usage
 
