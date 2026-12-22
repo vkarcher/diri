@@ -8,9 +8,11 @@ import "core:strings"
 // The id, or the whole command an agent prints when it exits ("claude --resume <id>"), goes into the
 // home's box or into ⌘K. The home then offers the conversation in place of the agents, and Enter
 // resumes it instead of sending the text. It runs in a terminal in the conversation's folder, with the
-// command typed into the shell, so the active ccp account runs it (ccp_account.odin).
+// command typed into the shell as it was given, options included, so the active ccp account runs it
+// (ccp_account.odin).
 
 @(private = "file") RESUME_CHIP :: "fork:resume"
+@(private = "file") RESUME_TEXT_MAX :: 512
 
 Resume_State :: struct {
 	id:      [36]u8, // the conversation last looked up
@@ -18,6 +20,8 @@ Resume_State :: struct {
 	found:   bool, // its transcript is on this computer
 	cwd:     [ROW_PATH_CAP]u8, // where it resumes; the home folder when its own is not known
 	cwd_len: int,
+	cmd:     [RESUME_TEXT_MAX]u8, // the command given with the id, "" = the id alone
+	cmd_len: int,
 }
 
 when ODIN_TEST {
@@ -26,21 +30,28 @@ when ODIN_TEST {
 	g_resume: Resume_State
 }
 
-// The conversation id `text` holds: alone, or at the end of a command that resumes it. "" = neither.
-resume_id_in :: proc(text: string) -> string {
-	if len(text) > 512 do return "" // asked every frame
+// The conversation id `text` holds: alone, or in a command that resumes it, then returned on one line
+// too. "" = neither.
+resume_parse :: proc(text: string) -> (id, cmd: string) {
+	if len(text) > RESUME_TEXT_MAX do return // asked every frame
 	f := strings.fields(text, context.temp_allocator)
-	n := len(f)
-	if n == 0 || !claude_id_ok(f[n - 1]) do return ""
-	if n == 1 do return f[0]
-	if n < 3 || (f[0] != "claude" && f[0] != "codex") do return ""
-	return f[n - 2] == "--resume" || f[n - 2] == "-r" || f[n - 2] == "resume" ? f[n - 1] : ""
+	if len(f) == 1 && claude_id_ok(f[0]) do return f[0], ""
+	if len(f) < 3 || (f[0] != "claude" && f[0] != "codex") do return
+	for c in transmute([]u8)text do if c < ' ' && c != '\n' && c != '\r' && c != '\t' do return // it goes to a shell
+	for w, i in f[:len(f) - 1] do if (w == "--resume" || w == "-r" || w == "resume") && claude_id_ok(f[i + 1]) {
+		one, _ := strings.replace_all(strings.trim_space(text), "\r", "", context.temp_allocator)
+		one, _ = strings.replace_all(one, "\n", " ", context.temp_allocator) // copied where the terminal wrapped it
+		one, _ = strings.replace_all(one, "\t", " ", context.temp_allocator) // a tab would complete
+		return f[i + 1], one
+	}
+	return
 }
 
-// Fills g_resume for `id`. It reads the disk, so the last answer is kept unless `again`.
+// Fills g_resume for `id` and its command. It reads the disk, so the last answer is kept unless `again`.
 @(private = "file")
-resume_find :: proc(id: string, again := false) {
+resume_find :: proc(id, cmd: string, again := false) {
 	s := &g_resume
+	defer s.cmd_len = copy(s.cmd[:], cmd)
 	if !again && string(s.id[:]) == id do return
 	s^ = {agent = .Claude}
 	copy(s.id[:], id)
@@ -99,33 +110,35 @@ resume_open :: proc(app: ^App_State) {
 	cwd := string(s.cwd[:s.cwd_len])
 	idx := create_terminal_session(app, history_group_for_path(app, cwd), .Shell, cwd)
 	if idx < 0 do return
-	if ts := ensure_terminal_spawned(app, idx); ts != nil do term_write_str(ts, fmt.tprintf("%s %s\r", s.agent == .Codex ? "codex resume" : "claude --resume", id))
+	cmd := string(s.cmd[:s.cmd_len])
+	if len(cmd) == 0 do cmd = fmt.tprintf("%s %s", s.agent == .Codex ? "codex resume" : "claude --resume", id)
+	if ts := ensure_terminal_spawned(app, idx); ts != nil do term_write_str(ts, fmt.tprintf("%s\r", cmd))
 	select_agent(app, idx)
 }
 
 // ⌘K: a query that holds a conversation id offers to resume it.
 resume_cmd_append :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entry, n: int) -> int {
-	id := resume_id_in(query)
+	id, cmd := resume_parse(query)
 	if len(id) == 0 || n >= len(out) do return n
-	resume_find(id)
+	resume_find(id, cmd)
 	out[n] = Cmd_Entry{kind = .Resume_Conversation, agent_idx = -1, label = RESUME_LABEL[app.locale]}
 	return n + 1
 }
 
 // ── On the home ──────────────────────────────────────────────────────────────
 
-// The id in the home's box when it holds nothing else.
+// The id, and its command, in the home's box when it holds nothing else.
 @(private = "file")
-resume_home_id :: proc(app: ^App_State) -> string {
-	if !hd_on_home(app) || len(app.composer_attachments) > 0 || g_paste_chips.n > 0 || g_secret_chips.n > 0 do return ""
-	return resume_id_in(field_str(&app.composer_field))
+resume_home :: proc(app: ^App_State) -> (id, cmd: string) {
+	if !hd_on_home(app) || len(app.composer_attachments) > 0 || g_paste_chips.n > 0 || g_secret_chips.n > 0 do return
+	return resume_parse(field_str(&app.composer_field))
 }
 
 // compute_launchpad_geom: the conversation takes the place of the agents.
 resume_home_chip :: proc(app: ^App_State, lg: ^Launchpad_Geom) {
-	id := resume_home_id(app)
+	id, cmd := resume_home(app)
 	if len(id) == 0 || behavior_is_open(&app.beh, ID_CMD_MENU) do return // ⌘K may hold another id in g_resume
-	resume_find(id)
+	resume_find(id, cmd)
 	s := &g_resume
 	cwd := string(s.cwd[:s.cwd_len])
 	folder := cwd == os.get_env("HOME", context.temp_allocator) ? "~" : os.base(cwd)
@@ -137,9 +150,9 @@ resume_home_chip :: proc(app: ^App_State, lg: ^Launchpad_Geom) {
 // submit_prompt: true when the home's box held an id. One that is not on this computer stays in the box,
 // under a button that says so.
 resume_submit :: proc(app: ^App_State) -> bool {
-	id := resume_home_id(app)
+	id, cmd := resume_home(app)
 	if len(id) == 0 do return false
-	resume_find(id, true)
+	resume_find(id, cmd, true)
 	if !g_resume.found do return true
 	field_clear(&app.composer_field)
 	home_draft_note_start(app)

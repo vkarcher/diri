@@ -422,8 +422,18 @@ test_fork_claude_account :: proc(t: ^testing.T) {
 @(test)
 test_fork_resume_by_id :: proc(t: ^testing.T) {
 	ID :: "0b2c4d6e-8f01-4a23-b456-789abcdef012"
-	for good in ([]string{ID, "  " + ID + "\n", "claude --resume " + ID, "claude --model opus -r " + ID, "codex resume " + ID}) do testing.expect_value(t, resume_id_in(good), ID)
-	for bad in ([]string{"", "fix the login", "why does " + ID, "claude " + ID, ID + " please", "rm --resume " + ID, ID[1:]}) do testing.expect_value(t, resume_id_in(bad), "")
+	for good in ([]string{ID, "  " + ID + "\n", "claude --resume " + ID, "claude --model opus -r " + ID, "claude --resume " + ID + " --model opus", "codex resume " + ID}) {
+		id, _ := resume_parse(good)
+		testing.expect_value(t, id, ID)
+	}
+	for bad in ([]string{"", "fix the login", "why does " + ID, "claude " + ID, ID + " please", "rm --resume " + ID, "claude \x1b --resume " + ID, ID[1:]}) {
+		id, _ := resume_parse(bad)
+		testing.expect_value(t, id, "")
+	}
+	_, alone := resume_parse(ID)
+	testing.expect_value(t, alone, "")
+	_, wrapped := resume_parse("claude --name \"a  b\"\n--resume " + ID + "\n")
+	testing.expect_value(t, wrapped, "claude --name \"a  b\" --resume " + ID)
 	fk_run(t, "fork-resume", proc(t: ^testing.T) {
 		home := os.get_env("HOME", context.temp_allocator)
 		shell := os.get_env("SHELL", context.allocator) // frames empty the temp allocator
@@ -458,7 +468,7 @@ test_fork_resume_by_id :: proc(t: ^testing.T) {
 		testing.expect(t, g_app.agent_count == rows && g_app.composer_field.len == 36, "it stays in the box")
 
 		sc_key(.A, MOD_CMD)
-		pasted, _ := composer_paste_text(&g_app, "claude --resume " + ID, false)
+		pasted, _ := composer_paste_text(&g_app, "claude --dangerously-skip-permissions --resume " + ID, false)
 		testing.expect(t, !pasted, "text, not a chip")
 		sc_settle(3)
 		sc_shot("resume")
@@ -478,7 +488,7 @@ test_fork_resume_by_id :: proc(t: ^testing.T) {
 			}
 			time.sleep(20 * time.Millisecond)
 		}
-		testing.expect(t, strings.has_suffix(started, "/parser --resume " + ID), started)
+		testing.expect(t, strings.has_suffix(started, "/parser --dangerously-skip-permissions --resume " + ID), started)
 
 		start_new_chat_home(&g_app)
 		sc_settle(12)
