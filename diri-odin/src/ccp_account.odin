@@ -11,9 +11,6 @@ import "core:strings"
 // one. The sidebar footer shows it and switches it with `ccp use <name>`, so every terminal where
 // Claude is typed follows. Folder mappings (`ccp map`) are left to ccp's own commands, as the
 // `claude` function does. Without ccp, nothing shows.
-//
-// ⌘K with a conversation id offers to resume it: a terminal in the conversation's folder, with
-// `claude --resume <id>` typed into its shell, so the active account runs it.
 
 CCP_MAX :: 8
 @(private = "file") CCP_NAME_CAP :: 32
@@ -28,7 +25,6 @@ Ccp_State :: struct {
 	busy_at:    f64, // app.elapsed_sec when `ccp use` started; 0 = not running
 	err:        [160]u8, // why the last switch failed, "" = it did not
 	err_len:    int,
-	resume_id:  [36]u8, // ⌘K: the conversation id the query holds
 }
 
 when ODIN_TEST {
@@ -186,73 +182,7 @@ ccp_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^in
 	}
 }
 
-// ── Resuming a conversation by id ────────────────────────────────────────────
-
-// ⌘K: a query that is a conversation id offers to resume it.
-ccp_resume_cmd_append :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entry, n: int) -> int {
-	id := strings.trim_space(query)
-	if !claude_id_ok(id) || n >= len(out) do return n
-	copy(g_ccp.resume_id[:], id)
-	out[n] = Cmd_Entry{kind = .Resume_Conversation, agent_idx = -1, label = CCP_RESUME_LABEL[app.locale]}
-	return n + 1
-}
-
-// The terminal row already resuming conversation `sid`, or -1.
-@(private = "file")
-ccp_row_resuming :: proc(app: ^App_State, sid: string) -> int {
-	for i in 0 ..< app.agent_count {
-		a := &app.agents[i]
-		if row_kind(a) == .Terminal && !row_dup_hidden(a) && row_resume_id(a) == sid do return i
-	}
-	return -1
-}
-
-// A terminal in the conversation's folder (the home folder when its transcript is not found), with
-// the command typed into its shell.
-ccp_resume_open :: proc(app: ^App_State) {
-	id := strings.clone(string(g_ccp.resume_id[:]), context.temp_allocator)
-	if !claude_id_ok(id) do return
-	// shortcut: only rows Diri itself resumes are found; a conversation typed by hand into a shell
-	// gets a second tab. Match the running Claude's session id if that bites.
-	if i := ccp_row_resuming(app, id); i >= 0 {
-		if app.agents[i].archived do toggle_archive_session(app, i)
-		select_agent(app, i)
-		return
-	}
-	cwd := ""
-	if path, _ := dup_transcript_find(.Claude, id, ""); len(path) > 0 {
-		buf := make([]u8, 65536, context.temp_allocator)
-		if c, ok := extract_json_cwd(read_file_head(path, buf)); ok {
-			// Claude files a conversation under the folder it started in and resumes it from there;
-			// the transcript may name a folder below it, such as a worktree.
-			want := os.base(os.dir(path))
-			d := c
-			for {
-				if dup_claude_project_dir(d) == want {
-					c = d
-					break
-				}
-				up := os.dir(d)
-				if up == d || up == "." do break // the root: "/" or "C:\\"
-				d = up
-			}
-			if os.exists(c) do cwd = c
-		}
-	}
-	if len(cwd) == 0 do cwd = os.get_env("HOME", context.temp_allocator)
-	idx := create_terminal_session(app, history_group_for_path(app, cwd), .Shell, cwd)
-	if idx < 0 do return
-	if ts := ensure_terminal_spawned(app, idx); ts != nil do term_write_str(ts, fmt.tprintf("claude --resume %s\r", id))
-	select_agent(app, idx)
-}
-
 // ── Words ────────────────────────────────────────────────────────────────────
-
-CCP_RESUME_LABEL := [Locale]string {
-	.EN = "Resume conversation",
-	.ES = "Reanudar conversación",
-	.ZH = "恢复对话",
-}
 
 CCP_TIP := [Locale]string {
 	.EN = "Claude account for new sessions",

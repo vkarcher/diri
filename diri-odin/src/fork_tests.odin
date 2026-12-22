@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 
 // The fork's features through the real app_frame (headless Metal), on the made-up sessions of
 // sidebar_close_tests.odin: a..f in the project "parser", g and h in "website". They say whether an
@@ -26,7 +27,7 @@ fk_clear :: proc() {
 	for k in g_prof.sessions do delete(k, h)
 	delete(g_prof.sessions)
 	delete(g_prof.pending, h)
-	g_prof, g_prof_swipe, g_prof_notice, g_ccp = {}, {}, {}, {}
+	g_prof, g_prof_swipe, g_prof_notice, g_ccp, g_resume = {}, {}, {}, {}, {}
 	g_rename = {}
 }
 
@@ -413,6 +414,75 @@ test_fork_claude_account :: proc(t: ^testing.T) {
 		found := 0
 		for e in out[:build_command_entries(&g_app, "0b2c4d6e-8f01-4a23-b456-789abcdef012", &out)] do if e.kind == .Resume_Conversation do found += 1
 		testing.expect_value(t, found, 1)
+	})
+}
+
+// A conversation id in the home's box resumes that conversation, in the folder it started in. The shell
+// finds a `claude` that only writes down where and how it was started.
+@(test)
+test_fork_resume_by_id :: proc(t: ^testing.T) {
+	ID :: "0b2c4d6e-8f01-4a23-b456-789abcdef012"
+	for good in ([]string{ID, "  " + ID + "\n", "claude --resume " + ID, "claude --model opus -r " + ID, "codex resume " + ID}) do testing.expect_value(t, resume_id_in(good), ID)
+	for bad in ([]string{"", "fix the login", "why does " + ID, "claude " + ID, ID + " please", "rm --resume " + ID, ID[1:]}) do testing.expect_value(t, resume_id_in(bad), "")
+	fk_run(t, "fork-resume", proc(t: ^testing.T) {
+		home := os.get_env("HOME", context.temp_allocator)
+		shell := os.get_env("SHELL", context.allocator) // frames empty the temp allocator
+		os.set_env("SHELL", "/bin/bash")
+		defer {os.set_env("SHELL", shell); delete(shell)}
+		g_dup_claude_home, g_dup_codex_home = fmt.aprintf("%s/.claude", home), fmt.aprintf("%s/.codex", home)
+		defer {
+			delete(g_dup_claude_home)
+			delete(g_dup_codex_home)
+			g_dup_claude_home, g_dup_codex_home = "", ""
+		}
+		folder := fmt.tprintf("%s/parser", home)
+		filed := fmt.tprintf("%s/projects/%s", g_dup_claude_home, dup_claude_project_dir(folder))
+		log := fmt.aprintf("%s/started", home)
+		defer delete(log)
+		_ = os.make_directory_all(folder)
+		_ = os.make_directory_all(filed)
+		_ = os.write_entire_file(fmt.tprintf("%s/%s.jsonl", filed, ID), transmute([]u8)fmt.tprintf("{{\"type\":\"user\",\"cwd\":\"%s/src\",\"sessionId\":\"%s\"}}\n", folder, ID))
+		_ = os.write_entire_file(fmt.tprintf("%s/.bash_profile", home), transmute([]u8)fmt.tprintf("claude() {{ echo \"$PWD $*\" > '%s'; }}\n", log))
+
+		start_new_chat_home(&g_app)
+		sc_settle(12)
+		rows := g_app.agent_count
+		chip :: proc() -> Launchpad_Chip {return compute_launchpad_geom(&g_app, 300, 600, 200, 300).row1[0]}
+		testing.expect(t, chip().item.id != "fork:resume", "the agents, as long as there is no id")
+
+		// One that is not here says so, and sends nothing.
+		sc_text("1b2c4d6e-8f01-4a23-b456-789abcdef012")
+		sc_shot("resume-none")
+		testing.expect(t, strings.has_prefix(chip().item.label, "No conversation"))
+		sc_key(.Enter)
+		testing.expect(t, g_app.agent_count == rows && g_app.composer_field.len == 36, "it stays in the box")
+
+		sc_key(.A, MOD_CMD)
+		pasted, _ := composer_paste_text(&g_app, "claude --resume " + ID, false)
+		testing.expect(t, !pasted, "text, not a chip")
+		sc_settle(3)
+		sc_shot("resume")
+		testing.expect_value(t, chip().item.label, "Resume in parser")
+		sc_key(.Enter)
+		testing.expect_value(t, g_app.agent_count, rows + 1)
+		if g_app.agent_count != rows + 1 do return
+		idx := g_app.active_agent
+		defer close_session_at(&g_app, idx, false)
+		testing.expect(t, row_kind(&g_app.agents[idx]) == .Terminal && g_app.agents[idx].group == 0, "a terminal, in its project")
+		started := ""
+		for _ in 0 ..< 200 {
+			sc_frame()
+			if b, err := os.read_entire_file_from_path(log, context.temp_allocator); err == nil && len(b) > 0 {
+				started = strings.trim_space(string(b))
+				break
+			}
+			time.sleep(20 * time.Millisecond)
+		}
+		testing.expect(t, strings.has_suffix(started, "/parser --resume " + ID), started)
+
+		start_new_chat_home(&g_app)
+		sc_settle(12)
+		testing.expect_value(t, g_app.composer_field.len, 0) // the id does not come back as a draft
 	})
 }
 

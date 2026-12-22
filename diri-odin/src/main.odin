@@ -1296,6 +1296,7 @@ find_agent_idx_by_id :: proc(app: ^App_State, id: string) -> int {
 }
 
 execute_launcher_item :: proc(app: ^App_State, item: Launcher_Item, group_idx: int, open_in_split: bool = false) {
+	if resume_launch(app, item) do return // resume_by_id.odin
 	group_idx := group_idx
 	if item.kind == .Files && !files_pick_project(app, &group_idx) do return // file_links.odin
 	draft := split_focused_draft(app) // launched from a ⌘D pane: the session fills that pane
@@ -2435,6 +2436,7 @@ chat_send_cwd :: proc(st: ^Store_Thread, project: string) -> string {
 
 submit_prompt :: proc(app: ^App_State, prompt_in_raw: string, open_in_split: bool = false, mode: Maybe(Followup_Mode) = nil) {
 	prompt_in_raw := prompt_in_raw
+	if resume_submit(app) do return // resume_by_id.odin: the home's box holds a conversation id
 	// No daemon yet: a new session waits for it (si_dispatch), anything else stays in the box.
 	offline := app.client.expected && !daemon_client_connected(&app.client)
 	waiting := app.active_agent >= 0 && send_instant_find(&app.client, app_active_thread_id(app)) != nil // takes follow-ups
@@ -3320,7 +3322,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	n = prompt_stash_cmd_append(app, query, out, n) // prompt_stash.odin
 	n = privacy_cmd_append(app, query, out, n) // privacy_mode.odin
 	n = canvas_cmd_append(app, query, out, n) // canvas_menu.odin
-	n = ccp_resume_cmd_append(app, query, out, n) // ccp_account.odin
+	n = resume_cmd_append(app, query, out, n) // resume_by_id.odin
 	if lbl := tr(app.locale, .Update_Restart); update_staged() && contains_ci(lbl, query) && n < len(out) {
 		out[n] = Cmd_Entry{kind = .Restart_Update, agent_idx = -1, label = lbl}
 		n += 1
@@ -3375,7 +3377,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 execute_command :: proc(app: ^App_State, entry: Cmd_Entry, dlg_r, settings_r: Rect, open_in_split: bool = false) {
 	switch entry.kind {
 	case .Resume_Conversation:
-		ccp_resume_open(app) // ccp_account.odin
+		resume_open(app) // resume_by_id.odin
 	case .Rename_Session:
 		_ = rename_start(app, app.active_agent)
 	case .New_Chat:

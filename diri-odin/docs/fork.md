@@ -8,7 +8,8 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | --- | --- |
 | Profiles (Pro, Perso, ...), swipe, ⌃1 to ⌃9, notice when another profile needs you | `src/profiles.odin` |
 | Sidebar folders, tints, order by hand | `src/project_sections.odin` |
-| Claude account (ccp) in the footer, Claude started under it, ⌘K resume by id | `src/ccp_account.odin` |
+| Claude account (ccp) in the footer, Claude started under it | `src/ccp_account.odin` |
+| Resume a conversation from its id, on the home screen or in ⌘K | `src/resume_by_id.odin` |
 | Copy resume command in a terminal's menu | `src/term_resume.odin` |
 | Import skips scripted `codex exec` runs | one line in `src/discovery.odin` |
 | A terminal without a project opens in the home folder, not `/` | one line in `src/main.odin` |

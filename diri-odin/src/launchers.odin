@@ -367,6 +367,8 @@ compute_launchpad_geom :: proc(
 		lg.row1_count += 1
 	}
 
+	resume_home_chip(app, &lg) // resume_by_id.odin
+
 	// Row 2: Workspace tools (Terminal + Notes + Browser + Phone + Files)
 	tools := [5]Launcher_Item{
 		{kind = .Terminal, id = "tool:terminal", label = tr(app.locale, .Terminal_Row), installed = true},
