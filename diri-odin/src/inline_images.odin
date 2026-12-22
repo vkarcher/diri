@@ -573,6 +573,30 @@ inline_refs_to_runes :: proc(text: string, atts: []string, att_refs := ATT_REFS_
 	return strings.to_string(sb)
 }
 
+// The text for an agent that is not given `atts`: each one's path where it was, the rest at the end.
+inline_refs_to_paths :: proc(text: string, atts: []string, att_refs: int, allocator := context.temp_allocator) -> string {
+	if len(atts) == 0 do return text
+	sb := strings.builder_make_len_cap(0, len(text) + 64, allocator)
+	placed: u64
+	p := 0
+	ref, ok := inline_ref_next(text, 0, atts, att_refs)
+	for ok {
+		strings.write_string(&sb, text[p:ref.at])
+		strings.write_string(&sb, atts[ref.idx])
+		if ref.idx < 64 do placed |= 1 << u64(ref.idx)
+		p = ref.end
+		ref, ok = inline_ref_next(text, p, atts, att_refs)
+	}
+	strings.write_string(&sb, text[p:])
+	sep := "\n\n"
+	for a, i in atts do if i >= 64 || placed & (1 << u64(i)) == 0 {
+		strings.write_string(&sb, sep)
+		strings.write_string(&sb, a)
+		sep = "\n"
+	}
+	return strings.to_string(sb)
+}
+
 // Each numbered quote's "[N]" -> its token, so that what draws the text (composer_quotes.odin) can tell
 // it from a blockquote in a message without them. `open`: numbers of the ones shown whole.
 inline_quotes_to_runes :: proc(text: string, open: u32 = 0, allocator := context.temp_allocator) -> string {
@@ -773,27 +797,19 @@ composer_inline_num :: proc(key: int) -> int {
 	return i >= 0 ? int(g_cinline.entries[i].num) : 0
 }
 
-// Numbers everything in the text by order of appearance. While a sent prompt is edited, the "[Image 1]"
-// in its text are that message's attachments and count too (message_actions.odin).
+// Numbers everything in the text by order of appearance.
 @(private = "file")
 ci_renumber :: proc(app: ^App_State) {
 	if len(g_cinline.entries) == 0 do return
 	s := field_str(&app.composer_field)
-	edit, editing := msg_edit_refs(app)
-	atts, quotes := 0, 0
-	taken := editing ? 0 : inline_quote_mask(s) // by quotes written out in the text (composer_go.odin joins notes with theirs)
+	n := 0
+	taken := inline_quote_mask(s) // by quotes written out in the text (composer_go.odin joins notes with theirs)
 	for i := 0; i < len(s); i += 1 {
-		if editing && s[i] == '[' {
-			if ref, ok := inline_ref_at(s, i, edit.atts, edit.att_refs, edit.quotes); ok do atts = max(atts, ref.idx + 1)
-			continue
-		}
 		key, ok := inline_tok_at(s, i)
 		if !ok do continue
 		if ei := ci_entry(key); ei >= 0 {
-			e := &g_cinline.entries[ei]
-			e.num = u8(inline_att_num(atts + quotes, taken))
-			if e.quote do quotes += 1
-			else if !editing do atts += 1
+			g_cinline.entries[ei].num = u8(inline_att_num(n, taken))
+			n += 1
 		}
 		i += 3
 	}
@@ -946,28 +962,6 @@ composer_inline_quote_park :: proc(q: Composer_Quote) {
 // ones that already left the text.
 composer_inline_forget_quotes :: proc(parked := true) {
 	#reverse for e, i in g_cinline.entries do if e.quote && (parked || !e.parked) do ci_drop_entry(i)
-}
-
-// Bitmask of composer quote keys (0x80..0xFF) currently in g_cinline.entries.
-composer_inline_quote_key_mask :: proc() -> (mask: [2]u64) {
-	for e in g_cinline.entries {
-		if !e.quote || !inline_key_is_draft(int(e.key)) do continue
-		bit := u32(int(e.key) - INLINE_TOK_COMPOSER)
-		mask[bit >> 6] |= u64(1) << (bit & 63)
-	}
-	return
-}
-
-// Drops every quote entry whose key isn't in `keep`, parked or not. Attachments stay.
-composer_inline_forget_quotes_except :: proc(keep: [2]u64) {
-	#reverse for e, i in g_cinline.entries {
-		if !e.quote do continue
-		if inline_key_is_draft(int(e.key)) {
-			bit := u32(int(e.key) - INLINE_TOK_COMPOSER)
-			if (keep[bit >> 6] & (u64(1) << (bit & 63))) != 0 do continue
-		}
-		ci_drop_entry(i)
-	}
 }
 
 // How many numbered things are in the text.
@@ -1175,28 +1169,15 @@ Quote_Form :: enum u8 {
 // leads a message with nothing else numbered has no number, as replies always were: there is nothing to
 // tell it from, and older apps read it the same way.
 composer_inline_export :: proc(app: ^App_State, text: string, form := Quote_Form.Block, allocator := context.temp_allocator) -> string {
-	edit, editing := msg_edit_refs(app)
-	if !inline_has_tok(text) && edit.quotes == 0 do return text
-	alone := len(editing ? edit.atts : app.composer_attachments[:]) == 0 && ci_tok_count(text) == 1
+	if !inline_has_tok(text) do return text
+	alone := len(app.composer_attachments) == 0 && ci_tok_count(text) == 1
 	if alone {
 		key, ok := inline_tok_at(strings.trim_left_space(text), 0)
 		alone = ok && composer_quote_for(key) != nil
 	}
-	quotes: u32 // an edit's own references are renumbered around these
-	if editing do for e in g_cinline.entries do if e.quote && !e.parked do quotes |= 1 << u32(e.num)
-
 	w := Quote_Writer{sb = strings.builder_make_len_cap(0, len(text) + 16, allocator)}
 	p := 0
 	for i := 0; i < len(text); i += 1 {
-		if editing && text[i] == '[' {
-			if ref, ok := inline_ref_at(text, i, edit.atts, edit.att_refs, edit.quotes); ok {
-				if i > p do qw_text(&w, text[p:i])
-				qw_text(&w, inline_ref_text(ref.kind, inline_att_num(ref.idx, quotes)))
-				p = ref.end
-				i = p - 1
-			}
-			continue
-		}
 		key, ok := inline_tok_at(text, i)
 		if !ok do continue
 		if i > p do qw_text(&w, text[p:i])
@@ -1206,8 +1187,6 @@ composer_inline_export :: proc(app: ^App_State, text: string, form := Quote_Form
 		if q := composer_quote_for(key); q != nil {
 			if form == .Mark do qw_text(&w, inline_ref_text(.Quote, composer_inline_num(key)))
 			else do qw_quote(&w, composer_quote_words(q), alone ? 0 : composer_inline_num(key))
-		} else if editing {
-			qw_text(&w, path) // goes out without the box's attachments
 		} else if ci_att_index(app, path) >= 0 {
 			qw_text(&w, inline_ref_text(inline_kind_of(path), composer_inline_num(key)))
 		}
@@ -1225,23 +1204,13 @@ inline_quote_put :: proc(text: string, at, end: int, words: string, n: int, allo
 	return strings.to_string(w.sb)
 }
 
-// The box's text with "[Quote N]" where quotes are and everything else left alone.
-composer_inline_mark_quotes :: proc(text: string) -> string {
-	return ci_replace_quotes(text, true)
-}
-
-// And with nothing there: what was typed, without what was quoted.
+// What was typed in the box, without what was quoted.
 composer_inline_typed :: proc(text: string) -> string {
-	return ci_replace_quotes(text, false)
-}
-
-@(private = "file")
-ci_replace_quotes :: proc(text: string, mark: bool) -> string {
 	if g_cq.n == 0 || !inline_has_tok(text) do return text
 	sb := strings.builder_make_len_cap(0, len(text) + 16, context.temp_allocator)
 	for i := 0; i < len(text); i += 1 {
 		if key, ok := inline_tok_at(text, i); ok && composer_quote_for(key) != nil {
-			strings.write_string(&sb, mark ? inline_ref_text(.Quote, composer_inline_num(key)) : " ")
+			strings.write_string(&sb, " ")
 			i += 3
 			continue
 		}
@@ -1325,7 +1294,7 @@ composer_load_prompt :: proc(app: ^App_State, prompt: string, atts: []string, qu
 	field_clear(f)
 	composer_clear_attachments(app)
 	for a in atts do _ = composer_add_attachment(app, a, false)
-	prompt := composer_take_pasted(prompt) // composer_paste.odin
+	prompt := composer_take_pasted(composer_take_secrets(prompt)) // composer_paste.odin, composer_secrets.odin
 	resolved := make([]string, len(atts), context.temp_allocator)
 	for a, i in atts {
 		if ai := ci_att_index(app, a); ai >= 0 do resolved[i] = app.composer_attachments[ai]
