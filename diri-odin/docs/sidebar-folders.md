@@ -22,7 +22,7 @@ alternatives; do not reopen without a new reason.
 | Profile alerts | A session of the other profile that needs you puts a dot on that profile's part of the control and shows one passing notice; clicking it opens the session there (2026-12-21). | No signal across profiles |
 | Profile and account | Not linked for now: one Claude account for both. Linking a ccp profile to a Diri profile waits for a second account (2026-12-21). | Switching ccp with the profile |
 | Search | Search and ⌘K find sessions of both profiles; opening one switches to its profile (2026-12-21). | Active profile only |
-| Terminal gaps | Option acts as Meta in terminals (on by default in this fork). No copy on select; history stays at 2,000 lines (2026-12-21). | Copy on select; larger history |
+| Terminal gaps | Option as Meta in terminals: decided, not built yet, because on a French keyboard Option types `{ [ \| \ ~`; the left Option key alone is the proposal. No copy on select; history stays at 2,000 lines (2026-12-21). | Copy on select; larger history |
 | OpenBot | Not now: it speaks neither ACP nor MCP. A browser tab to its web UI remains possible. | Custom ACP bridge |
 
 References consulted (mobbin and refero): Linear collapsible teams and agent
