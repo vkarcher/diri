@@ -1,0 +1,397 @@
+#+build darwin
+package diri
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+
+// The fork's features through the real app_frame (headless Metal), on the made-up sessions of
+// sidebar_close_tests.odin: a..f in the project "parser", g and h in "website". They say whether an
+// upstream merge left the fork whole. DIRI_FORK_PNG=<dir> also writes the frames.
+
+
+@(private = "file")
+fk_clear :: proc() {
+	h := runtime.heap_allocator()
+	psec_clear(&g_psec)
+	delete(g_psec)
+	g_psec = {}
+	for n in g_prof.names do delete(n, h)
+	delete(g_prof.names)
+	for l in g_prof.last do delete(l, h)
+	for k in g_prof.sessions do delete(k, h)
+	delete(g_prof.sessions)
+	delete(g_prof.pending, h)
+	g_prof, g_prof_swipe, g_prof_notice, g_ccp = {}, {}, {}, {}
+	g_rename = {}
+}
+
+// Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
+@(private = "file")
+fk_run :: proc(t: ^testing.T, name: string, body: proc(t: ^testing.T)) {
+	sync.mutex_lock(&g_dterm_test_mu) // swaps HOME and app-wide state: one at a time
+	defer sync.mutex_unlock(&g_dterm_test_mu)
+	defer free_all(context.temp_allocator)
+	context.allocator = runtime.default_allocator()
+	saved := test_home_save()
+	defer test_home_restore(saved)
+	home := fmt.aprintf("%s/../build/test-homes/%s-%d", #directory, name, os.get_pid())
+	wl_remove_tree(home)
+	_ = os.make_directory_all(fmt.tprintf("%s/.diri-odin", home))
+	defer {wl_remove_tree(home); delete(home)}
+	png, has_png := os.lookup_env("DIRI_FORK_PNG", context.allocator)
+	g_sc.png = has_png ? png : ""
+	defer {
+		g_sc.png = ""
+		if has_png do delete(png)
+	}
+	diri_os_wake_owner_only(true)
+	os.set_env("HOME", home)
+	defer {
+		diri_os_wake_owner_only(false)
+		fk_clear()
+		store_state_destroy(&g_app.client.state)
+		g_app.client.state = {}
+		g_app.client.has_state = false
+		for k in g_app.ui_view.entries do delete(k, runtime.heap_allocator())
+		delete(g_app.ui_view.entries)
+		g_app.ui_view = {}
+		g_app.sb_drag, g_app.ctx_menu, g_app.sidebar_scroll = {}, {}, {}
+		for g_app.beh.overlay_count > 0 do behavior_dismiss_top(&g_app.beh)
+	}
+	if !testing.expect(t, diri_os_headless_init(2.0, 1.0), "Metal headless") do return
+	g_sc.quads = diri_os_headless_quad_buf(&g_sc.qcap)
+	fk_clear()
+	context.allocator = runtime.heap_allocator()
+	prof_parse(transmute([]u8)string(`{"version":1,"profiles":["Pro","Perso"],"active":"Perso"}`))
+	context.allocator = runtime.default_allocator()
+	if !sc_reset(t, home) do return
+	body(t)
+}
+
+@(private = "file")
+fk_press :: proc(x, y: f32, right := false) {
+	sc_frame(Event{kind = .Mouse_Move, x = x, y = y})
+	if right {
+		sc_frame(Event{kind = .Right_Mouse_Down, x = x, y = y})
+	} else {
+		sc_frame(Event{kind = .Mouse_Down, x = x, y = y, key = Key_Code(1)})
+		sc_frame(Event{kind = .Mouse_Up, x = x, y = y})
+	}
+	sc_settle(12)
+}
+
+@(private = "file")
+fk_drag :: proc(x, y, dy: f32) {
+	sc_frame(Event{kind = .Mouse_Move, x = x, y = y})
+	sc_frame(Event{kind = .Mouse_Down, x = x, y = y, key = Key_Code(1)})
+	for k in 1 ..= 12 do sc_frame(Event{kind = .Mouse_Move, x = x, y = y + dy * f32(k) / 12})
+	sc_settle(4)
+	sc_frame(Event{kind = .Mouse_Up, x = x, y = y + dy})
+	sc_settle(40)
+}
+
+@(private = "file")
+fk_profile_row :: proc() -> Rect {
+	sg := sc_geom()
+	for row in sg.rows[:sg.row_count] do if row.kind == .Profiles do return row.r
+	return {}
+}
+
+// Clicks the open menu's item for `act` (and `arg`, when given) where it is drawn.
+@(private = "file")
+fk_pick :: proc(t: ^testing.T, act: Ctx_Action, arg := -9, loc := #caller_location) {
+	items: [CTX_MENU_MAX]Ctx_Menu_Item
+	n := build_ctx_menu_items(&g_app, &items)
+	top, open := behavior_top_overlay(&g_app.beh)
+	if !testing.expect(t, open && top.id == ID_CONTEXT_MENU, "a menu is open", loc = loc) do return
+	for it, i in items[:n] do if it.action == act && (arg == -9 || it.arg == arg) {
+		fk_press(top.bounds.x + 30, top.bounds.y + 6 + f32(i) * 30 + 14)
+		return
+	}
+	testing.expectf(t, false, "no %v (%d) in the menu", act, arg, loc = loc)
+}
+
+@(private = "file")
+fk_type_name :: proc(name: string) {
+	sc_text(name) // the old name starts selected
+	sc_key(.Enter)
+	sc_settle(12)
+}
+
+@(private = "file")
+fk_swipe :: proc(dx: f32) {
+	sg := sc_geom()
+	x, y := sg.list_vp_r.x + 100, sg.list_vp_r.y + sg.list_vp_r.h * 0.6
+	sc_frame(Event{kind = .Scroll, x = x, y = y, phase = i32(Scroll_Phase.Began)})
+	for _ in 0 ..< 10 do sc_frame(Event{kind = .Scroll, x = x, y = y, dx = dx / 10, phase = i32(Scroll_Phase.Changed)})
+	sc_shot(fmt.tprintf("swipe%d", int(dx)))
+	sc_frame(Event{kind = .Scroll, x = x, y = y, phase = i32(Scroll_Phase.Ended)})
+	sc_settle(60)
+}
+
+// Profiles: listing, ⌃ digits, the menu (create, rename, move, delete) and moving a session.
+@(test)
+test_fork_profiles :: proc(t: ^testing.T) {
+	fk_run(t, "fork-profiles", proc(t: ^testing.T) {
+		testing.expect_value(t, sc_rows(), "abcdefgh") // what was there before profiles is in the shown one
+		sc_shot("profiles")
+		sc_key(.Num_1, MOD_CTRL)
+		sc_settle(60)
+		testing.expect_value(t, g_prof.active, 0)
+		testing.expect_value(t, sc_rows(), "")
+		testing.expect_value(t, sc_open(), "") // an empty profile shows the home screen
+		sc_key(.Num_2, MOD_CTRL)
+		sc_settle(60)
+		testing.expect_value(t, sc_rows(), "abcdefgh")
+		testing.expect_value(t, sc_open(), "a") // the session last open there
+		testing.expect_value(t, home_draft_count(&g_app), 0) // no "Untitled" row left by the empty profile
+		sc_key(.Num_1, MOD_CTRL)
+		sc_settle(60)
+		sc_text("keep me")
+		sc_key(.Num_2, MOD_CTRL)
+		sc_settle(60)
+		testing.expect_value(t, home_draft_count(&g_app), 1) // one with words stays
+
+		// A session sent to Pro takes the sidebar along when it is the open one, and stays put otherwise.
+		x, y := sc_at("s-c")
+		fk_press(x, y, right = true)
+		sc_shot("session-menu")
+		fk_pick(t, .Session_To_Profile, 0)
+		testing.expect_value(t, sc_rows(), "abdefgh")
+		testing.expect_value(t, g_prof.active, 1)
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-c")) // as ⌘K does
+		sc_settle(12)
+		testing.expect_value(t, g_prof.active, 0)
+		testing.expect_value(t, sc_rows(), "c")
+
+		// The row's menu.
+		r := fk_profile_row()
+		fk_press(r.x + 40, r.y + r.h * 0.5)
+		sc_shot("profile-menu")
+		fk_pick(t, .New_Profile)
+		if !testing.expect(t, len(g_prof.names) == 3 && g_prof.active == 2 && fork_rename_on()) do return // a crash here would keep the lock
+		fk_type_name("Client")
+		testing.expect_value(t, g_prof.names[2], "Client")
+		testing.expect(t, !g_rename.on)
+		r = fk_profile_row()
+		fk_press(r.x + 40, r.y + r.h * 0.5, right = true)
+		fk_pick(t, .Move_Up)
+		testing.expect(t, g_prof.names[1] == "Client" && g_prof.active == 1)
+		fk_press(r.x + 40, r.y + r.h * 0.5)
+		fk_pick(t, .Rename_Profile)
+		fk_type_name("Pro") // another profile's name: refused
+		testing.expect_value(t, g_prof.names[1], "Client")
+		fk_press(r.x + 40, r.y + r.h * 0.5)
+		fk_pick(t, .Show_Profile, 2)
+		sc_settle(60)
+		testing.expect_value(t, sc_rows(), "abdefgh") // Perso moved down with its sessions
+		fk_press(r.x + 40, r.y + r.h * 0.5)
+		fk_pick(t, .Delete_Profile) // its sessions go to the one before it
+		testing.expect(t, len(g_prof.names) == 2 && g_prof.names[g_prof.active] == "Client")
+		testing.expect_value(t, sc_rows(), "abdefgh")
+	})
+}
+
+// A sideways swipe: the neighbour's list comes in past half the sidebar, and goes back short of it.
+@(test)
+test_fork_profile_swipe :: proc(t: ^testing.T) {
+	fk_run(t, "fork-swipe", proc(t: ^testing.T) {
+		if sb_swipe_reduce_motion() do return
+		fk_swipe(90) // of 260
+		testing.expect_value(t, g_prof.active, 1)
+		fk_swipe(170)
+		testing.expect_value(t, g_prof.active, 0)
+		fk_swipe(170) // nothing further that way
+		testing.expect_value(t, g_prof.active, 0)
+		fk_swipe(-170)
+		testing.expect_value(t, g_prof.active, 1)
+		testing.expect_value(t, sc_rows(), "abcdefgh")
+		testing.expect(t, abs(prof_swipe_offset()) < 0.5, "the list is back in place")
+	})
+}
+
+// Folders: create, rename, fold, order by hand, tint, move to a profile, remove; projects keep the rest.
+@(test)
+test_fork_folders :: proc(t: ^testing.T) {
+	fk_run(t, "fork-folders", proc(t: ^testing.T) {
+		sg := sc_geom()
+		h := sg.group_hdr_r[1] // website
+		fk_press(h.x + 60, h.y + h.h * 0.5, right = true)
+		fk_pick(t, .New_Section)
+		if !testing.expect_value(t, len(g_psec), 1) do return
+		testing.expect(t, fork_rename_on(), "its name is ready to type")
+		fk_type_name("Work")
+		testing.expect_value(t, g_psec[0].name, "Work")
+		testing.expect_value(t, sc_rows(), "ghabcdef") // folders first
+		sg = sc_geom()
+		testing.expect(t, !sg.sbg.folder_vis[1] && sg.sbg.quiet_r[1].w == 0, "no project header for what a folder lists")
+
+		// One session of the other project, by hand; its project keeps the rest.
+		x, y := sc_at("s-b")
+		fk_press(x, y, right = true)
+		fk_pick(t, .Move_To_Section, 0)
+		testing.expect_value(t, sc_rows(), "bghacdef")
+
+		// Rows trade places within the folder, and the order is kept.
+		x, y = sc_at("s-b")
+		_, y1 := sc_at("s-h")
+		fk_drag(x, y, y1 - y + 6)
+		testing.expect_value(t, sc_rows(), "ghbacdef")
+		testing.expect(t, slice.equal(g_psec[0].order[:], []string{"s-g", "s-h", "s-b"}))
+		testing.expect_value(t, sc_open(), "a") // a drag opens nothing
+		// A project's own rows still do, without the folder's.
+		x, y = sc_at("s-a")
+		_, y1 = sc_at("s-c")
+		fk_drag(x, y, y1 - y + 6)
+		testing.expect_value(t, sc_rows(), "ghbcadef")
+		sc_shot("folders")
+
+		// Folded, it counts what it hides and keeps the open session.
+		sg = sc_geom()
+		hr := sg.sbg.psec_r[0]
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5)
+		testing.expect_value(t, sc_rows(), "cadef")
+		sg = sc_geom()
+		testing.expect_value(t, sg.sbg.psec_n[0], 3)
+		sc_shot("folded")
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5)
+		testing.expect_value(t, sc_rows(), "ghbcadef")
+
+		// Its menu.
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+		fk_pick(t, .Set_Section_Tint, 2)
+		testing.expect_value(t, g_psec[0].tint, 2)
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+		fk_pick(t, .Section_To_Profile, 0)
+		testing.expect_value(t, sc_rows(), "cadef")
+		sc_key(.Num_1, MOD_CTRL)
+		sc_settle(60)
+		testing.expect_value(t, sc_rows(), "ghb")
+		sg = sc_geom()
+		hr = sg.sbg.psec_r[0]
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+		fk_pick(t, .Remove_Section)
+		testing.expect_value(t, len(g_psec), 0)
+		listed := 0
+		for a in g_app.agents[:g_app.agent_count] do if !a.archived do listed += 1
+		testing.expect_value(t, listed, 8) // nothing closed
+	})
+}
+
+// Projects trade places by dragging their name, next to a folder that lists another project.
+@(test)
+test_fork_project_drag_beside_folders :: proc(t: ^testing.T) {
+	fk_run(t, "fork-project-drag", proc(t: ^testing.T) {
+		context.allocator = runtime.heap_allocator()
+		append(&g_psec, Proj_Section{name = strings.clone("Empty"), profile = strings.clone("Perso")})
+		append(&g_psec[0].sessions, strings.clone("s-d"))
+		sbg_mark_dirty(&g_app, false)
+		sc_settle(12)
+		testing.expect_value(t, sc_rows(), "dabcefgh")
+		sg := sc_geom()
+		h := sg.group_hdr_r[1]
+		fk_drag(h.x + 60, h.y + h.h * 0.5, sg.group_hdr_r[0].y - h.y - 10)
+		testing.expect_value(t, sc_rows(), "dghabcef")
+		sg = sc_geom()
+		fk_drag(h.x + 60, sg.group_hdr_r[0].y + h.h * 0.5, 260)
+		testing.expect_value(t, sc_rows(), "dabcefgh")
+
+		// With a project in the folder, its hidden slot doesn't stop the others.
+		append(&g_psec[0].paths, strings.clone(psec_group_key(&g_app, 0)))
+		sbg_mark_dirty(&g_app, false)
+		sc_settle(12)
+		testing.expect_value(t, sc_rows(), "dabcefgh")
+		items: [CTX_MENU_MAX]Ctx_Menu_Item
+		g_app.ctx_menu = {target_kind = .Group, target_idx = 1}
+		n := build_ctx_menu_items(&g_app, &items)
+		for it in items[:n] do testing.expect(t, it.action != .Move_Up && it.action != .Move_Down, "no project to trade with")
+		g_app.ctx_menu = {}
+		sg = sc_geom()
+		h = sg.group_hdr_r[1]
+		fk_drag(h.x + 60, h.y + h.h * 0.5, -80)
+		testing.expect_value(t, sc_rows(), "dabcefgh")
+	})
+}
+
+// The Claude account in the footer: beside the usage and the gear, never over them, with its menu above.
+@(test)
+test_fork_claude_account :: proc(t: ^testing.T) {
+	fk_run(t, "fork-account", proc(t: ^testing.T) {
+		sg := sc_geom()
+		testing.expect(t, sg.account_r.w == 0, "nothing without ccp")
+		for n, i in ([]string{"front", "back"}) do g_ccp.name_len[i] = copy(g_ccp.names[i][:], n)
+		g_ccp.count = 2
+		g_ccp.active_len = copy(g_ccp.active[:], "front")
+		sc_settle(6)
+		sg = sc_geom()
+		a, u, s := sg.account_r, sg.usage_r, sg.settings_r
+		testing.expect(t, a.w > 20 && u.x + u.w <= a.x && a.x + a.w <= s.x, "left to right: usage, account, gear")
+		fk_press(a.x + a.w * 0.5, a.y + a.h * 0.5)
+		sc_shot("account-menu")
+		items: [CTX_MENU_MAX]Ctx_Menu_Item
+		n := build_ctx_menu_items(&g_app, &items)
+		testing.expect(t, n == 1 && items[0].label == "back" && items[0].action == .Use_Account)
+		top, open := behavior_top_overlay(&g_app.beh)
+		testing.expect(t, open && top.bounds.y + top.bounds.h <= a.y, "above the footer")
+		sc_key(.Escape)
+
+		// ⌘K with a conversation id offers to resume it.
+		out: [48]Cmd_Entry
+		found := 0
+		for e in out[:build_command_entries(&g_app, "0b2c4d6e-8f01-4a23-b456-789abcdef012", &out)] do if e.kind == .Resume_Conversation do found += 1
+		testing.expect_value(t, found, 1)
+	})
+}
+
+// However many folders and profiles there are, the menus keep room for upstream's own items.
+@(test)
+test_fork_menus_keep_room :: proc(t: ^testing.T) {
+	fk_run(t, "fork-menus", proc(t: ^testing.T) {
+		context.allocator = runtime.heap_allocator()
+		for k in 0 ..< PROF_MAX - 2 do append(&g_prof.names, fmt.aprintf("P%d", k))
+		for k in 0 ..< PSEC_MAX - 1 do append(&g_psec, Proj_Section{name = fmt.aprintf("F%d", k), profile = strings.clone("Perso")})
+		items: [CTX_MENU_MAX]Ctx_Menu_Item
+		for kind in ([]Ctx_Target_Kind{.Agent, .Group, .Section, .Profile}) {
+			g_app.ctx_menu = {target_kind = kind, target_idx = kind == .Profile ? g_prof.active : 0}
+			n := build_ctx_menu_items(&g_app, &items)
+			testing.expectf(t, n > 3 && n <= CTX_MENU_MAX, "%v: %d items", kind, n)
+			if kind == .Agent do testing.expect_value(t, items[n - 1].action, Ctx_Action.Close_Session)
+		}
+		g_app.ctx_menu = {}
+	})
+}
+
+// profiles.json reads back as written, and a damaged one does not crash.
+@(test)
+test_fork_profiles_file :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	fk_clear_profiles :: proc() {
+		h := runtime.heap_allocator()
+		for n in g_prof.names do delete(n, h)
+		delete(g_prof.names)
+		for l in g_prof.last do delete(l, h)
+		for k in g_prof.sessions do delete(k, h)
+		delete(g_prof.sessions)
+		g_prof = {}
+	}
+	defer fk_clear_profiles()
+	context.allocator = runtime.heap_allocator()
+	prof_parse(transmute([]u8)string(`{"profiles":["Pro","Per\"so","Pro",3,""],"active":"Pro","last":{"Pro":"x1","Gone":"x2"},"sessions":{"x1":"Pro","x3":"Per\"so","x4":"Gone"}}`))
+	for _ in 0 ..< 2 {
+		testing.expect(t, len(g_prof.names) == 2 && g_prof.active == 0 && g_prof.names[1] == `Per"so`)
+		testing.expect(t, g_prof.last[0] == "x1" && len(g_prof.sessions) == 2 && g_prof.sessions["x3"] == 1)
+		back := prof_json()
+		fk_clear_profiles()
+		prof_parse(transmute([]u8)back)
+	}
+	fk_clear_profiles()
+	for bad in ([]string{"", "{", "[]", `{"profiles":7}`, `{"profiles":[]}`}) {
+		prof_parse(transmute([]u8)bad)
+		testing.expect_value(t, len(g_prof.names), 0)
+	}
+}

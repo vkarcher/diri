@@ -1,14 +1,12 @@
 package diri
 
-import "core:slice"
-
 
 
 // ── Rows in your own order ───────────────────────────────────────────────────
 // A project lists its sessions by your latest message until you drag one. From then on its rows keep
 // the order you gave them, and sessions started later go on top. The project's menu offers the way back.
 // Rows trade places only with their neighbours: sessions of the same project (or the pinned, or the
-// ones without a project), child sessions within their parent, and the rows of one folder.
+// ones without a project), and child sessions within their parent.
 //
 // While dragging, the new order lives in `app.sbg.order` and only the layout reads it, so dragging on
 // into a split, or letting go anywhere else, leaves the list as it was. Letting go in the list saves it
@@ -21,7 +19,8 @@ Sbo_State :: struct {
 
 // Position of row `i` among its neighbours, 0 = none given. Called by sbg_rebuild for every row.
 sbo_ord :: proc(app: ^App_State, id: string) -> i64 {
-	if k, live := sbo_live_pos(app, id); live do return i64(k) + 1
+	o := &app.sbg.order
+	for k in 0 ..< o.n do if sbsel_id_str(&o.ids[k]) == id do return i64(k) + 1
 	v, _ := ui_view_get(&app.ui_view, id)
 	return v.ord
 }
@@ -54,32 +53,16 @@ sbo_drag :: proc(app: ^App_State, sg: ^Sidebar_Geom) -> bool {
 	}
 	if d.kind == .Group || !sb_drag_lifted(d) || src < 0 || src >= app.agent_count || sbg_settled_now(app, src) || !sbo_can_move(c.section[src]) do return false
 
-	// Neighbours in the order shown: same parent, section and (in a folder) project. A row in a
-	// folder (project_sections.odin) trades places with every row of that folder, listed flat.
+	// Neighbours in the order shown: same parent, section and (in a folder) project.
 	sib: [MAX_AGENTS]i16
 	sn := 0
-	box := psec_row_folder(app, src)
 	for k in 0 ..< c.count {
 		i := int(c.items[k].idx)
-		if box >= 0 {
-			if psec_row_folder(app, i) != box do continue
-		} else {
-			if c.section[i] != c.section[src] || c.parent[i] != c.parent[src] do continue
-			if c.section[src] == .Active && c.parent[src] < 0 && app.agents[i].group != app.agents[src].group do continue
-		}
+		if psec_drag_sibling(app, src, i, sib[:], &sn) do continue // project_sections.odin: a folder's rows are neighbours
+		if c.section[i] != c.section[src] || c.parent[i] != c.parent[src] do continue
+		if c.section[src] == .Active && c.parent[src] < 0 && app.agents[i].group != app.agents[src].group do continue
 		sib[sn] = i16(i)
 		sn += 1
-	}
-	if box >= 0 { // a folder sorts its rows itself: take them as drawn
-		Sbo_At :: struct {i: i16, y: f32}
-		at: [MAX_AGENTS]Sbo_At
-		for k in 0 ..< sn {
-			sp, _ := find_split_for_agent(app, int(sib[k])) // a split's panes share its pill
-			top, _, ok := sbo_block(app, sg, Sbo_Unit{int(sib[k]), sp, false, false})
-			at[k] = {sib[k], ok ? top : max(f32)}
-		}
-		slice.stable_sort_by(at[:sn], proc(a, b: Sbo_At) -> bool {return a.y < b.y})
-		for k in 0 ..< sn do sib[k] = at[k].i
 	}
 	units: [MAX_AGENTS]Sbo_Unit
 	un := 0
@@ -174,29 +157,10 @@ sbo_block :: proc(app: ^App_State, sg: ^Sidebar_Geom, u: Sbo_Unit) -> (top, bot:
 	return
 }
 
-// The folder whose rows are being dragged into a new order, -1 = none (sidebar_g.odin).
-sbo_drag_folder :: proc(app: ^App_State) -> int {
-	return app.sbg.order.n == 0 ? -1 : psec_row_folder(app, app.sb_drag.src_idx)
-}
-
-// Position of session `id` in the order being dragged.
-sbo_live_pos :: proc(app: ^App_State, id: string) -> (int, bool) {
-	o := &app.sbg.order
-	for k in 0 ..< o.n do if sbsel_id_str(&o.ids[k]) == id do return k, true
-	return 0, false
-}
-
 // Let go in the list: the order shown becomes the order kept.
 sbo_drop :: proc(app: ^App_State) {
 	o := &app.sbg.order
-	if o.n == 0 do return
-	if si := sbo_drag_folder(app); si >= 0 { // a folder keeps its order in sections.json
-		ids: [MAX_AGENTS]string
-		for k in 0 ..< o.n do ids[k] = sbsel_id_str(&o.ids[k])
-		psec_set_order(app, si, ids[:o.n])
-		o.n = 0
-		return
-	}
+	if o.n == 0 || psec_drop_order(app) do return // project_sections.odin: a folder keeps its own order
 	for k in 0 ..< o.n {
 		id := sbsel_id_str(&o.ids[k])
 		v, _ := ui_view_get(&app.ui_view, id)

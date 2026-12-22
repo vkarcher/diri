@@ -111,6 +111,7 @@ Sidebar_G_State :: struct {
 	win_h:         f32,
 	order:         Sbo_State, // sidebar_order.odin: rows as dragged so far
 	tree:          Sbg_Tree_State, // sidebar_tree.odin: collapsed parent rows
+	psec:          [PSEC_MAX][2]i32, // project_sections.odin: each folder's items, start and count
 	logo:          [MAX_AGENTS]Logo_Kind, // chat rows: the thread's provider (rebuild only)
 }
 
@@ -118,7 +119,7 @@ Sbg_Row_Meta :: struct {
 	section:   Sbg_Section,
 	depth:     u8,
 	last:      bool,
-	in_folder: bool, // under a project header
+	in_folder: bool,
 	boxed:     bool, // in a folder (project_sections.odin), apart from its project's block
 	beside:    bool, // listed at this depth for the split it shares with a child, not as a child itself
 }
@@ -155,9 +156,7 @@ Sbg_Geom :: struct {
 	meta:           [192]Sbg_Row_Meta,
 	act_r:          [192]Rect, // the word Close, on hover
 	sched_r:        Rect, // sched_button.odin: clock left of the filter button, only with schedules
-	psec_r:         [PSEC_MAX]Rect, // project_sections.odin: folder headers
-	psec_n:         [PSEC_MAX]i32,  // sessions a folded folder puts away
-	psec_bg:        [PSEC_MAX]Rect, // the folder's whole block, behind its tint
+	using psec:     Psec_Geom, // project_sections.odin: folder headers
 }
 
 // ── Pure rules (unit tested) ────────────────────────────────────────────────
@@ -526,6 +525,7 @@ sbg_rebuild :: proc(app: ^App_State, now: i64) {
 		c.grp_start[g] = 0
 		c.grp_len[g] = 0
 	}
+	psec_partition(app) // project_sections.odin: folder rows out of the projects' items
 	s0 := int(c.sec_start[.Active])
 	g := -1
 	for k in s0 ..< s0 + int(c.sec_len[.Active]) {
@@ -1065,74 +1065,13 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 	prev := sbc_previous(app) // sidebar_close.odin
 	prev_folder := false
 	quiet := 0
-
-	// Folders (project_sections.odin) first. A folder lists its sessions flat, like a terminal's tab
-	// group: no project rows, and a child row (a session an agent opened) as one more tab. Folded, it
-	// keeps what a folded project keeps and counts the rest.
-	s0, sl := int(c.sec_start[.Active]), int(c.sec_len[.Active])
-	fold_of: [MAX_AGENTS]i8 = --- // per Active item: its folder, -1 = none
-	for k in s0 ..< s0 + sl {
-		f, _ := psec_shown_folder(app, int(c.items[k].idx))
-		fold_of[k - s0] = i8(f)
-	}
-	folder_of :: proc(fold_of: ^[MAX_AGENTS]i8, s0, sl, k: int) -> int {return k >= s0 && k < s0 + sl ? int(fold_of[k - s0]) : -1}
-	rows: [MAX_AGENTS]Sbg_Key = --- // a folder's items: .idx is the item, not the session
-	dragged := sbo_drag_folder(app) // its rows follow the pointer (sidebar_order.odin)
-	for si in 0 ..< len(g_psec) {
-		if prof_of_folder(si) != g_prof.active do continue // profiles.odin
-		rn := 0
-		for k in s0 ..< s0 + sl do if int(fold_of[k - s0]) == si {
-			// In the order dragged, then placed by hand in the order placed, then by your latest message.
-			idx := int(c.items[k].idx)
-			id := agent_id(&app.agents[idx])
-			ord, placed := g_psec[si].order[:], g_psec[si].sessions[:]
-			p, found := slice.linear_search(ord, id)
-			if si == dragged do p, found = sbo_live_pos(app, id) // follows the pointer
-			q, hand := slice.linear_search(placed, id)
-			rows[rn] = found ? Sbg_Key{i64(p), 0, i32(k)} : hand ? Sbg_Key{i64(len(ord) + q), 0, i32(k)} : Sbg_Key{i64(len(ord) + len(placed)), -c.sort_key[idx], i32(k)}
-			rn += 1
-		}
-		slice.sort_by(rows[:rn], sbg_key_less)
-		y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
-		prev_folder = true
-		top := y
-		g.psec_r[si] = Rect{inner_x, y, inner_w, SBG_SHELF_H}
-		y += SBG_SHELF_H + 2
-		folded := g_psec[si].collapsed
-		for grp in 0 ..< sg.group_count do if psec_of_group(app, grp) == si {
-			if !folded || home_draft_shows_folder(app, grp) do y = home_draft_emit_row(app, sg, grp, false, inner_x, inner_w, y, row_h, row_step)
-		}
-		if c.scope != 0 && rn == 0 && !home_draft_shows_folder(app, c.scope - 1) {
-			y = top - (SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN) // the filter shows another project: no empty header
-			g.psec_r[si] = {}
-			continue
-		}
-		for r in 0 ..< rn {
-			it := c.items[rows[r].idx]
-			idx := int(it.idx)
-			if folded && c.scope == 0 && !sbg_keeps_row(app, idx, prev) {
-				g.psec_n[si] += 1
-				continue
-			}
-			it.depth, it.last = 0, false
-			rc := sg.row_count
-			emit(app, sg, &emitted_split, it, false, inner_x, inner_w, &y, row_h, row_step, top_y, scroll)
-			if sg.row_count > rc do sg.sbg.meta[rc].boxed = true
-		}
-		y += 4
-		g.psec_bg[si] = Rect{inner_x, top - 2, inner_w, y - top + 2}
-	}
-
-	// Then the projects in no folder, each with its sessions that no folder took.
+	y = psec_layout(app, sg, emit, sbg_keeps_row, &emitted_split, prev, &prev_folder, inner_x, inner_w, y, row_h, row_step, top_y, scroll) // project_sections.odin: folders first
 	for grp in 0 ..< sg.group_count {
 		sg.group_lbl_y[grp] = y
 		sg.group_end_y[grp] = y
-		if psec_of_group(app, grp) >= 0 do continue
+		if psec_of_group(app, grp) >= 0 do continue // project_sections.odin
 		gl := int(c.grp_len[grp])
-		g0 := int(c.grp_start[grp])
-		left := 0
-		for k in g0 ..< g0 + gl do if folder_of(&fold_of, s0, sl, k) < 0 do left += 1
-		if left == 0 && c.scope != grp + 1 && !home_draft_shows_folder(app, grp) {
+		if gl == 0 && c.scope != grp + 1 && !home_draft_shows_folder(app, grp) {
 			quiet += 1
 			continue
 		}
@@ -1147,10 +1086,10 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		y += SBG_FOLDER_H + SBG_FOLDER_GAP_IN
 		collapsed := app.groups[grp].collapsed
 		y = home_draft_emit_row(app, sg, grp, collapsed, inner_x, inner_w, y, row_h, row_step) // draft first
+		g0 := int(c.grp_start[grp])
 		rows0, splits0 := sg.row_count, g.split_n
 		if collapsed {
 			for k in g0 ..< g0 + gl {
-				if folder_of(&fold_of, s0, sl, k) >= 0 do continue // listed in a folder above
 				it := c.items[k]
 				show := sbg_keeps_row(app, int(it.idx), prev)
 				// A parent stays with a helper that does.
@@ -1167,7 +1106,6 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 			hidden := 0
 			parent_shown := false
 			for k in g0 ..< g0 + gl {
-				if folder_of(&fold_of, s0, sl, k) >= 0 do continue // listed in a folder above
 				it := c.items[k]
 				idx := int(it.idx)
 				if it.depth == 0 {
@@ -1601,12 +1539,7 @@ sbg_handle_click :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool 
 	if project_style_header_click(app, sg, x, y) do return true // project_style.odin: tile -> icon picker
 	sb_anchor_click(app, sg, x, y) // sidebar_anchor.odin
 	if sbg_tree_handle_click(app, sg, x, y) do return true // sidebar_tree.odin
-	for si in 0 ..< len(g_psec) {
-		if g.psec_r[si].w > 0 && rect_contains(g.psec_r[si], x, y) {
-			psec_toggle(app, si) // project_sections.odin
-			return true
-		}
-	}
+	if psec_handle_click(app, sg, x, y) do return true // project_sections.odin
 	for ri in 0 ..< sg.row_count {
 		row := sg.rows[ri]
 		if row.kind != .Agent || !rect_contains(row.r, x, y) do continue
@@ -1702,27 +1635,7 @@ sbg_draw_chrome :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: 
 	}
 	if visible(g.sched_r, vp_top, vp_bot) do sched_button_draw(dl, app, g.sched_r, th, mx, my, hov_ok) // sched_button.odin
 
-	// Folder headers (project_sections.odin): the tint behind the block, name, count when folded, chevron.
-	for si in 0 ..< len(g_psec) {
-		if b := g.psec_bg[si]; g_psec[si].tint > 0 && b.y < vp_bot && b.y + b.h > vp_top do draw_rect(dl, b, psec_tint_color(g_psec[si].tint, th.dark ? 0.10 : 0.14), 10.0)
-		r := g.psec_r[si]
-		if !visible(r, vp_top, vp_bot) do continue
-		if g_rename.on && g_rename.folder == si + 1 { // session_rename.odin: the name being edited
-			rename_draw(dl, app, r, r.x + 12, th)
-			continue
-		}
-		h := hov_ok && rect_contains(r, mx, my)
-		if h do draw_rect(dl, r, th.hover_fill, 8.0)
-		col := h ? th.text_secondary : th.text_muted
-		folded := g_psec[si].collapsed
-		draw_text_ellipsized(dl, g_psec[si].name, r.x + 12, r, max(0, r.w - 70), lbl_pt, col, .Medium)
-		if folded && g.psec_n[si] > 0 {
-			cbuf: [12]u8
-			draw_text_right(dl, fmt.bprintf(cbuf[:], "%d", g.psec_n[si]), r, 32, lbl_pt - 0.5, col, .Regular)
-		}
-		draw_ui_icon(dl, folded ? .Chevron_Right : .Chevron_Down, r.x + r.w - 15, r.y + r.h * 0.5, 11.0, col)
-		tip_hov(h, r, tr(app.locale, folded ? .Tip_Expand : .Tip_Collapse), "", 1000 + si)
-	}
+	psec_draw_headers(dl, sg, app, th, mx, my, hov_ok, lbl_pt, vp_top, vp_bot) // project_sections.odin
 
 	// Folder headers and "Show N more" / "Show less" rows (they scroll out of view separately)
 	for grp in 0 ..< sg.group_count {

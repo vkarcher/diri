@@ -773,19 +773,6 @@ ft_smooth :: proc(t, a, b: f32) -> f32 {
 	return x * x * (3 - 2 * x)
 }
 
-ft_draw_surface_alpha :: proc(dl: ^Draw_List, r: Rect, radius: f32, th: ^Theme, a: f32, hovered: bool) {
-	if th.dark {
-		draw_shadow(dl, r, radius, 18.0, 6.0, Color{0, 0, 0, 0.36 * a})
-		draw_shadow(dl, r, radius, 4.0, 1.0, Color{0, 0, 0, 0.20 * a})
-	} else {
-		draw_shadow(dl, r, radius, 18.0, 5.0, Color{0, 0, 0, 0.075 * a})
-		draw_shadow(dl, r, radius, 3.5, 1.0, Color{0, 0, 0, 0.04 * a})
-	}
-	fill := surface_color(th, hovered ? 4 : 3)
-	border := hovered ? th.border_strong : th.border
-	draw_rect(dl, r, ft_a(fill, a), radius, ft_a(border, a), 1.0)
-}
-
 // Part of the sidebar, drawn with it: the same quiet fill as the update note.
 feature_tips_draw :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, loc: Locale, th: ^Theme, mx, my: f32, blocked: bool) {
 	f := &g_ftips

@@ -474,10 +474,13 @@ history_group_for_path :: proc(app: ^App_State, path: string) -> int {
 // Opens the session's CLI in a new agent terminal: `claude --resume <id>` / `codex resume <id>`
 // in the folder it ran in (spawned lazily by select_agent -> ensure_terminal_spawned).
 history_resume_in_terminal :: proc(app: ^App_State, r: ^Hist_Row) {
-	if i := term_row_resuming(app, r.sid); i >= 0 {
-		if app.agents[i].archived do toggle_archive_session(app, i)
-		select_agent(app, i)
-		return
+	for i in 0 ..< app.agent_count {
+		a := &app.agents[i]
+		if row_kind(a) == .Terminal && !row_dup_hidden(a) && len(row_resume_id(a)) > 0 && row_resume_id(a) == r.sid {
+			if a.archived do toggle_archive_session(app, i)
+			select_agent(app, i)
+			return
+		}
 	}
 	if d1_open_conversation(app, r.sid) do return // diri1_rows.odin
 	if history_resume_argv(r) == nil {
@@ -489,15 +492,6 @@ history_resume_in_terminal :: proc(app: ^App_State, r: ^Hist_Row) {
 	if idx < 0 do return
 	expand_project_if_valid(app, app.agents[idx].group)
 	select_agent(app, idx)
-}
-
-// The terminal row already resuming conversation `sid`, or -1.
-term_row_resuming :: proc(app: ^App_State, sid: string) -> int {
-	for i in 0 ..< app.agent_count {
-		a := &app.agents[i]
-		if row_kind(a) == .Terminal && !row_dup_hidden(a) && len(row_resume_id(a)) > 0 && row_resume_id(a) == sid do return i
-	}
-	return -1
 }
 
 // The lazy terminal row itself (no PTY until it is selected). Returns its index or -1.

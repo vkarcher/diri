@@ -23,7 +23,6 @@ Press <kbd>⌘</kbd><kbd>/</kbd> in Diri for a short list. To do something witho
 | <kbd>⌘</kbd><kbd>Y</kbd> | Session history |
 | <kbd>⌘</kbd><kbd>1</kbd> to <kbd>⌘</kbd><kbd>8</kbd> | Open that row of the sidebar |
 | <kbd>⌘</kbd><kbd>9</kbd> | Open the last row |
-| <kbd>⌃</kbd><kbd>1</kbd> to <kbd>⌃</kbd><kbd>9</kbd> | Show that profile, in the order of the profile list |
 | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>[</kbd> or <kbd>]</kbd> | Previous or next session |
 | <kbd>⌥</kbd><kbd>⌘</kbd><kbd>↑</kbd> or <kbd>↓</kbd> | Part of a split above or below, or previous or next session |
 | <kbd>⌘</kbd><kbd>[</kbd> or <kbd>]</kbd> | Previous or next part of a split, or session |

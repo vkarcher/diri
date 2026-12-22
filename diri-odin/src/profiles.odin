@@ -28,7 +28,11 @@ Prof_State :: struct {
 	unread:   bool, // profiles.json exists but could not be read: it is left as it is
 }
 
-g_prof: Prof_State
+when ODIN_TEST {
+	@(thread_local) g_prof: Prof_State // tests run side by side
+} else {
+	g_prof: Prof_State
+}
 
 prof_file :: proc() -> string {
 	return fmt.tprintf("%s/profiles.json", diri_data_dir(context.temp_allocator))
@@ -230,6 +234,8 @@ prof_show :: proc(app: ^App_State, p: int) {
 	prof_save()
 	sbg_mark_dirty(app, true)
 	app.sidebar_scroll.offset = 0
+	draft := hd_on_home(app) ? hd_current(app) : -1
+	defer if draft >= 0 && !home_draft_selected(app, draft) && prof_draft_blank(app, draft) do home_draft_remove(app, draft) // an empty profile's home screen leaves no "Untitled" row behind
 	i := find_agent_idx_by_id(app, g_prof.last[p])
 	if i < 0 || app.agents[i].archived || prof_of_agent(app, i) != p do i = prof_latest(app, p)
 	if i >= 0 {
@@ -239,6 +245,12 @@ prof_show :: proc(app: ^App_State, p: int) {
 		if si := psec_of_group(app, g); si >= 0 && prof_of_folder(si) != p do g = -1 // else the new session lands in the other profile
 		start_new_chat_home(app, g)
 	}
+}
+
+@(private = "file")
+prof_draft_blank :: proc(app: ^App_State, i: int) -> bool {
+	d := &app.home_drafts.d[i]
+	return d.used && !d.pending && d.att_count == 0 && len(strings.trim_space(hd_text(d))) == 0
 }
 
 // Profile `p`'s most recent session still in its list, -1 = none.
@@ -303,7 +315,7 @@ prof_follow_selection :: proc(app: ^App_State) {
 // "Move to <profile>" for every profile but the one shown, at action `act`.
 prof_ctx_items :: proc(app: ^App_State, act: Ctx_Action, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	for name, p in g_prof.names {
-		if p == g_prof.active || n^ >= CTX_MENU_MAX - 4 do continue // Snooze, Unsplit and Close still follow
+		if p == g_prof.active || n^ >= FORK_MENU_MAX - 4 do continue // Snooze, Unsplit and Close still follow
 		out[n^] = Ctx_Menu_Item{act, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], name), false, p}
 		n^ += 1
 	}
@@ -334,7 +346,11 @@ Prof_Swipe :: struct {
 	off:   Spring, // drawn offset of the list
 }
 
-g_prof_swipe: Prof_Swipe
+when ODIN_TEST {
+	@(thread_local) g_prof_swipe: Prof_Swipe // tests run side by side
+} else {
+	g_prof_swipe: Prof_Swipe
+}
 
 // The profile a list moved by `raw` reveals, -1 = none that way.
 prof_swipe_target :: proc(raw: f32) -> int {
@@ -616,10 +632,18 @@ prof_draw_row :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, th: ^Theme, sm: 
 	draw_text_ellipsized(dl, name, tx, r, max(0, end - tx), sm.body_pt - 0.5, th.text, .Medium)
 }
 
+// compute_sidebar_geom_in_box: the row, above Search, even with one profile, whose menu adds the next.
+prof_layout_row :: proc(sg: ^Sidebar_Geom, x, w, y, row_h: f32) -> f32 {
+	if len(g_prof.names) == 0 do return y
+	sg.rows[sg.row_count] = Sidebar_Hit_Row{.Profiles, -1, -1, Rect{x, y, w, row_h}}
+	sg.row_count += 1
+	return y + row_h + 6.0
+}
+
 // The row's menu: every profile (the shown one checked), then what can be done to the shown one.
 prof_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	add :: proc(out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int, it: Ctx_Menu_Item) {
-		if n^ >= CTX_MENU_MAX do return
+		if n^ >= FORK_MENU_MAX do return
 		out[n^] = it
 		n^ += 1
 	}
@@ -678,7 +702,11 @@ Prof_Notice :: struct {
 	r:       Rect,
 }
 
-g_prof_notice: Prof_Notice
+when ODIN_TEST {
+	@(thread_local) g_prof_notice: Prof_Notice // tests run side by side
+} else {
+	g_prof_notice: Prof_Notice
+}
 
 // alerts_tick: session `idx` just started to need you; a notice says so when it is in another profile.
 prof_notice_show :: proc(app: ^App_State, idx: int) {
@@ -716,7 +744,7 @@ prof_notice_frame :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sheet: Re
 	}
 	n.r = Rect{sheet.x + sheet.w - PROF_NOTICE_W - 16, sheet.y + sheet.h - PROF_NOTICE_H - 16 + (1 - a) * 6, PROF_NOTICE_W, PROF_NOTICE_H}
 	hov := !blocked && idx >= 0 && rect_contains(n.r, mx, my)
-	ft_draw_surface_alpha(dl, n.r, 14, th, a, hov) // feature_tips.odin: the same floating card
+	prof_draw_card(dl, n.r, 14, th, a, hov)
 	title := idx >= 0 ? agent_title(&app.agents[idx], app.locale) : ""
 	dot := Rect{n.r.x + 16, n.r.y + n.r.h * 0.5 - 3.5, 7, 7}
 	draw_rect(dl, dot, ff_alpha(th.status_waiting, a), 3.5)
@@ -726,6 +754,21 @@ prof_notice_frame :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sheet: Re
 	draw_text_ellipsized(dl, fmt.tprintf(PROF_WAITING_IN[app.locale], prof_name(n.profile)), tx, Rect{tx, n.r.y + 27, tw, 16}, tw, 11.5, ff_alpha(th.text_secondary, a), .Regular)
 	if idx >= 0 && !moving do diri_os_request_render_after((n.until - app.elapsed_sec) * 1000 + 50) // to leave on time
 	return moving
+}
+
+// The floating card the notice sits on.
+@(private = "file")
+prof_draw_card :: proc(dl: ^Draw_List, r: Rect, radius: f32, th: ^Theme, a: f32, hovered: bool) {
+	if th.dark {
+		draw_shadow(dl, r, radius, 18.0, 6.0, Color{0, 0, 0, 0.36 * a})
+		draw_shadow(dl, r, radius, 4.0, 1.0, Color{0, 0, 0, 0.20 * a})
+	} else {
+		draw_shadow(dl, r, radius, 18.0, 5.0, Color{0, 0, 0, 0.075 * a})
+		draw_shadow(dl, r, radius, 3.5, 1.0, Color{0, 0, 0, 0.04 * a})
+	}
+	fill := surface_color(th, hovered ? 4 : 3)
+	border := hovered ? th.border_strong : th.border
+	draw_rect(dl, r, ff_alpha(fill, a), radius, ff_alpha(border, a), 1.0)
 }
 
 prof_notice_hover_pointer :: proc(x, y: f32) -> bool {

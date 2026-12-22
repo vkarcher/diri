@@ -31,7 +31,11 @@ Ccp_State :: struct {
 	resume_id:  [36]u8, // ⌘K: the conversation id the query holds
 }
 
-g_ccp: Ccp_State
+when ODIN_TEST {
+	@(thread_local) g_ccp: Ccp_State // tests run side by side
+} else {
+	g_ccp: Ccp_State
+}
 
 ccp_name :: proc(i: int) -> string {return string(g_ccp.names[i][:g_ccp.name_len[i]])}
 ccp_active :: proc() -> string {return string(g_ccp.active[:g_ccp.active_len])}
@@ -125,10 +129,57 @@ ccp_use_done :: proc "c" (ud: rawptr) {
 	diri_os_request_render_after(0)
 }
 
+// ── In the sidebar footer ────────────────────────────────────────────────────
+
+// compute_sidebar_geom_in_box, once the footer is laid out: the account takes the right end of the usage
+// summary, left of the gear and of whatever else is there.
+ccp_footer_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, sm: Size_Metrics) {
+	ccp_refresh(app)
+	if g_ccp.count == 0 || g_ccp.active_len == 0 do return
+	u := &sg.usage_r
+	w := min(measure_text(ccp_active(), sm.cap_pt, .Regular) + 16.0, u.w * 0.4)
+	sg.account_r = Rect{u.x + u.w - w, u.y, w, u.h}
+	u.w -= w + 4.0
+}
+
+ccp_footer_draw :: proc(dl: ^Draw_List, app: ^App_State, sg: ^Sidebar_Geom, th: ^Theme, sm: Size_Metrics, mx, my: f32, blocked, tip_clear: bool) {
+	r := sg.account_r
+	if r.w <= 0 do return
+	hov := !blocked && rect_contains(r, mx, my)
+	if hov do draw_rect(dl, r, th.hover_fill, 10.0)
+	col := g_ccp.err_len > 0 ? th.status_waiting : (hov ? th.text : th.text_secondary)
+	draw_text_ellipsized(dl, ccp_busy(app) ? "…" : ccp_active(), r.x + 8.0, r, r.w - 16.0, sm.cap_pt, col, .Regular)
+	tip_hov(hov && tip_clear, r, g_ccp.err_len > 0 ? ccp_error() : CCP_TIP[app.locale])
+}
+
+// ── Starting Claude under the active account ─────────────────────────────────
+
+// create_terminal_session for the launcher. With ccp, Claude is typed into a plain shell, so the `claude`
+// function picks the active account, and a restored tab does not relaunch it.
+ccp_create_terminal :: proc(app: ^App_State, group: int, agent: Tui_Agent_Kind) -> int {
+	if agent == .Claude do ccp_refresh(app) // the footer reads it too, but may not have been laid out
+	if agent != .Claude || g_ccp.active_len == 0 do return create_terminal_session(app, group, agent)
+	idx := create_terminal_session(app, group, .Shell)
+	if idx < 0 do return idx
+	if ts := ensure_terminal_spawned(app, idx); ts != nil {
+		term_write_str(ts, "claude\r")
+	} else if td := row_terminal(&app.agents[idx]); td != nil && td.wt_pending {
+		td.type_claude = true
+	}
+	return idx
+}
+
+// bg_wt_launch_done: the worktree a session waited for is ready.
+ccp_type_pending :: proc(app: ^App_State, idx: int, td: ^Terminal_Data) {
+	if !td.type_claude do return
+	td.type_claude = false
+	if ts := ensure_terminal_spawned(app, idx); ts != nil do term_write_str(ts, "claude\r")
+}
+
 // Footer menu: the other accounts.
 ccp_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	for i in 0 ..< g_ccp.count {
-		if ccp_name(i) == ccp_active() || n^ >= CTX_MENU_MAX do continue
+		if ccp_name(i) == ccp_active() || n^ >= FORK_MENU_MAX do continue
 		out[n^] = Ctx_Menu_Item{.Use_Account, ccp_name(i), false, i}
 		n^ += 1
 	}
@@ -145,6 +196,16 @@ ccp_resume_cmd_append :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	return n + 1
 }
 
+// The terminal row already resuming conversation `sid`, or -1.
+@(private = "file")
+ccp_row_resuming :: proc(app: ^App_State, sid: string) -> int {
+	for i in 0 ..< app.agent_count {
+		a := &app.agents[i]
+		if row_kind(a) == .Terminal && !row_dup_hidden(a) && row_resume_id(a) == sid do return i
+	}
+	return -1
+}
+
 // A terminal in the conversation's folder (the home folder when its transcript is not found), with
 // the command typed into its shell.
 ccp_resume_open :: proc(app: ^App_State) {
@@ -152,7 +213,7 @@ ccp_resume_open :: proc(app: ^App_State) {
 	if !claude_id_ok(id) do return
 	// shortcut: only rows Diri itself resumes are found; a conversation typed by hand into a shell
 	// gets a second tab. Match the running Claude's session id if that bites.
-	if i := term_row_resuming(app, id); i >= 0 {
+	if i := ccp_row_resuming(app, id); i >= 0 {
 		if app.agents[i].archived do toggle_archive_session(app, i)
 		select_agent(app, i)
 		return

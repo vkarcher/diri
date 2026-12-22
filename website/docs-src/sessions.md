@@ -43,8 +43,6 @@ Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>T</kbd> to bring back the last one, and a
 
 - <kbd>⌘</kbd><kbd>K</kbd> searches sessions, messages and commands. It also finds conversations you had in Claude Code or Codex outside Diri.
 - <kbd>⌘</kbd><kbd>Y</kbd> opens **Session history**, with every past session by date. <kbd>Return</kbd> opens one the way you last used it, as a chat or a terminal. <kbd>⌥</kbd><kbd>Return</kbd> opens it the other way.
-- In a terminal where you ran Claude Code, right-click the session and choose **Copy resume command**. It copies `claude --resume <id>` for the last conversation Claude printed a resume line for.
-- Paste a conversation id in <kbd>⌘</kbd><kbd>K</kbd> and choose **Resume conversation**. Diri opens a terminal in the folder the conversation ran in and types `claude --resume <id>` for you.
 
 ## Several at once
 
@@ -73,22 +71,6 @@ A project is a folder. Press <kbd>⌘</kbd><kbd>P</kbd> to find any folder on yo
 Drag projects or sessions to put them in your own order. To go back, right-click the project and choose **Sort by latest message**. **Remove project** takes it out of the sidebar.
 
 The filter button beside **New** shows one project at a time.
-
-## Folders
-
-Folders group sessions the way you choose, such as Work and Personal, whatever folder on disk each one runs in. Right-click a session and choose **New folder** to start one, or **Move to** to put it in another. Right-clicking a project moves all its sessions at once. A session an agent opened sits in the folder like any other. Drag a session up or down to put the folder in your own order.
-
-Click a folder's name to fold it. A folded folder still shows a dot when a session inside it needs you. Right-click it to rename it, give it a tint or remove it. A new folder opens with its name ready to type.
-
-## Profiles
-
-The sidebar shows one profile at a time, so work and personal sessions never share one long list. Diri starts with **Pro** and **Perso**. Sessions in the other profiles keep running.
-
-The row at the top of the sidebar names the profile you are in. Click it for the list of profiles, **New profile**, and to rename, reorder or delete the one shown. Deleting a profile closes nothing: its folders and sessions move to the profile before it. You can have up to nine.
-
-Switch from that list, with <kbd>⌃</kbd><kbd>1</kbd> to <kbd>⌃</kbd><kbd>9</kbd> in the list's order, or by swiping sideways with two fingers on the sidebar: the next profile's list follows your fingers, and letting go past halfway switches to it. Diri opens the last session you used in that profile, or its most recent one.
-
-New sessions and folders go to the profile you are in. To move one, right-click it and choose **Move to** and the profile; a folder takes its sessions along. A dot on the top row and a short notice in the corner tell you when a session in another profile needs you. Search and <kbd>⌘</kbd><kbd>K</kbd> cover every profile.
 
 ## Usage
 

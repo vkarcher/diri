@@ -1,0 +1,34 @@
+# The fork
+
+What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream's updates.
+
+## Features
+
+| Feature | File |
+| --- | --- |
+| Profiles (Pro, Perso, ...), swipe, ⌃1 to ⌃9, notice when another profile needs you | `src/profiles.odin` |
+| Sidebar folders, tints, order by hand | `src/project_sections.odin` |
+| Claude account (ccp) in the footer, Claude started under it, ⌘K resume by id | `src/ccp_account.odin` |
+| Copy resume command in a terminal's menu | `src/term_resume.odin` |
+| Import skips scripted `codex exec` runs | one line in `src/discovery.odin` |
+
+`src/fork_hooks.odin` joins them to upstream's code; `src/fork_tests.odin` tests them through the
+real window code. Product decisions are in `docs/sidebar-folders.md`.
+
+## Rules
+
+- A feature gets its own file. An upstream file gets one line that calls it, with a comment naming the file.
+- Never reformat, move or rename upstream code, and leave `website/` as upstream has it.
+- A feature gets a `test_fork_*` test: it is what says that a merge kept it.
+- Something useful to everyone is better offered upstream: what they take is no longer ours to carry.
+
+## Taking an update
+
+```sh
+scripts/merge_upstream.sh --status   # what is new, and where it would conflict
+scripts/merge_upstream.sh            # merge the latest release on a new branch, type check, test
+./build.sh --app                     # build the app
+```
+
+It pushes nothing and leaves the previous branch as it was: to go back, switch to that branch and
+build again. After solving a conflict, commit and run `scripts/merge_upstream.sh --check`.

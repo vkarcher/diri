@@ -78,15 +78,7 @@ Key_Cmd :: enum u8 {
 	Canvas_All,
 	Settings_Open,
 	Settings_Keyboard,
-	Profile_1, // profiles.odin: Profile_1 + i shows profile i
-	Profile_2,
-	Profile_3,
-	Profile_4,
-	Profile_5,
-	Profile_6,
-	Profile_7,
-	Profile_8,
-	Profile_9,
+	Profile_1, Profile_2, Profile_3, Profile_4, Profile_5, Profile_6, Profile_7, Profile_8, Profile_9, // profiles.odin: Profile_1 + i shows profile i
 }
 
 // Stable ids: what keybindings.json names. Never rename one; add a new id instead.
@@ -146,15 +138,7 @@ KEY_CMD_ID := [Key_Cmd]string {
 	.Canvas_All        = "canvas.showAll",
 	.Settings_Open     = "settings.open",
 	.Settings_Keyboard = "settings.keyboard",
-	.Profile_1         = "profile.goTo1",
-	.Profile_2         = "profile.goTo2",
-	.Profile_3         = "profile.goTo3",
-	.Profile_4         = "profile.goTo4",
-	.Profile_5         = "profile.goTo5",
-	.Profile_6         = "profile.goTo6",
-	.Profile_7         = "profile.goTo7",
-	.Profile_8         = "profile.goTo8",
-	.Profile_9         = "profile.goTo9",
+	.Profile_1 = "profile.goTo1", .Profile_2 = "profile.goTo2", .Profile_3 = "profile.goTo3", .Profile_4 = "profile.goTo4", .Profile_5 = "profile.goTo5", .Profile_6 = "profile.goTo6", .Profile_7 = "profile.goTo7", .Profile_8 = "profile.goTo8", .Profile_9 = "profile.goTo9", // profiles.odin
 }
 
 // Whether this system has the command (Settings lists only these).
@@ -511,15 +495,7 @@ KEY_DEFAULTS := [?]Key_Default{
 	{.Canvas_All, "cmd+alt+0", MOD_SHIFT, "", false},
 	{.Settings_Open, "cmd+,", MOD_ANY, "", false},
 	{.Settings_Keyboard, "cmd+/", MOD_ANY, "", false},
-	{.Profile_1, "ctrl+1", 0, "", false},
-	{.Profile_2, "ctrl+2", 0, "", false},
-	{.Profile_3, "ctrl+3", 0, "", false},
-	{.Profile_4, "ctrl+4", 0, "", false},
-	{.Profile_5, "ctrl+5", 0, "", false},
-	{.Profile_6, "ctrl+6", 0, "", false},
-	{.Profile_7, "ctrl+7", 0, "", false},
-	{.Profile_8, "ctrl+8", 0, "", false},
-	{.Profile_9, "ctrl+9", 0, "", false},
+	{.Profile_1, "ctrl+1", 0, "", false}, {.Profile_2, "ctrl+2", 0, "", false}, {.Profile_3, "ctrl+3", 0, "", false}, {.Profile_4, "ctrl+4", 0, "", false}, {.Profile_5, "ctrl+5", 0, "", false}, {.Profile_6, "ctrl+6", 0, "", false}, {.Profile_7, "ctrl+7", 0, "", false}, {.Profile_8, "ctrl+8", 0, "", false}, {.Profile_9, "ctrl+9", 0, "", false}, // profiles.odin
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
