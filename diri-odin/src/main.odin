@@ -2036,6 +2036,7 @@ ensure_terminal_spawned :: proc(app: ^App_State, idx: int) -> ^Term_Session {
 		cwd = g_open_cwd
 		td.cwd_len = copy(td.cwd_buf[:], cwd)
 	}
+	if len(cwd) == 0 do cwd = os.get_env("HOME", context.temp_allocator) // no project: not "/", where macOS starts an app
 	resume_id := row_resume_id(a)
 	if dup_resume_blocks_spawn(app, idx, resume_id) do return nil // dup_resume.odin: one live process per conversation
 
@@ -3112,8 +3113,8 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 		}
 		fork_session_ctx_items(app, idx, out, &n) // fork_hooks.odin
 		sbg_ctx_items(app, idx, out, &n)
-		move_ctx_items(app, idx, out[:], &n) // machine_move.odin
-		if si, pi := find_split_for_agent(app, idx); si >= 0 do split_ctx_items(app, si, pi, out[:], &n) // split_motion.odin
+		move_ctx_items(app, idx, out[:CTX_MENU_MAX - 1], &n) // machine_move.odin; Close always fits
+		if si, pi := find_split_for_agent(app, idx); si >= 0 do split_ctx_items(app, si, pi, out[:CTX_MENU_MAX - 1], &n) // split_motion.odin
 		out[n] = Ctx_Menu_Item{.Close_Session, tr(app.locale, len(agent_id(a)) > 0 && sbg_closed_now(app, idx) ? .Ctx_To_History : .Ctx_Close_Session), true, 0}
 		n += 1
 	case .Group:

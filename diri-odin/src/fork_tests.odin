@@ -156,6 +156,21 @@ test_fork_profiles :: proc(t: ^testing.T) {
 		sc_key(.Num_2, MOD_CTRL)
 		sc_settle(60)
 		testing.expect_value(t, home_draft_count(&g_app), 1) // one with words stays
+		sc_key(.Num_1, MOD_CTRL)
+		sc_settle(60)
+		sc_key(.A, MOD_CMD)
+		sc_key(.Backspace)
+		chipped, _ := composer_paste_text(&g_app, strings.repeat("a long pasted line\n", 2000, context.temp_allocator), false)
+		testing.expect(t, chipped && g_app.composer_field.len == 0, "a paste that shows as a chip")
+		sc_key(.Num_2, MOD_CTRL)
+		sc_settle(60)
+		testing.expect_value(t, home_draft_count(&g_app), 1)
+		testing.expect_value(t, g_paste_chips.n, 0)
+		sc_key(.Num_1, MOD_CTRL)
+		sc_settle(60)
+		testing.expect_value(t, g_paste_chips.n, 1) // so does one with only a paste
+		sc_key(.Num_2, MOD_CTRL)
+		sc_settle(60)
 
 		// A session sent to Pro takes the sidebar along when it is the open one, and stays put otherwise.
 		x, y := sc_at("s-c")
@@ -259,6 +274,20 @@ test_fork_folders :: proc(t: ^testing.T) {
 		sg = sc_geom()
 		testing.expect_value(t, sg.sbg.psec_n[0], 3)
 		sc_shot("folded")
+
+		// Among the rows it keeps, a drag still reorders, past the hidden ones.
+		for id in ([]string{"s-h", "s-b"}) do g_app.agents[find_agent_idx_by_id(&g_app, id)].turn = .Working
+		sbg_mark_dirty(&g_app, false)
+		sc_settle(3)
+		testing.expect_value(t, sc_rows(), "hbcadef")
+		x, y = sc_at("s-b")
+		_, y1 = sc_at("s-h")
+		fk_drag(x, y, y1 - y - 6)
+		testing.expect_value(t, sc_rows(), "bhcadef")
+		for id in ([]string{"s-h", "s-b"}) do g_app.agents[find_agent_idx_by_id(&g_app, id)].turn = .Idle
+		sbg_mark_dirty(&g_app, false)
+		psec_set_order(&g_app, 0, []string{"s-g", "s-h", "s-b"})
+		sc_settle(12)
 		fk_press(hr.x + 60, hr.y + hr.h * 0.5)
 		testing.expect_value(t, sc_rows(), "ghbcadef")
 
@@ -280,6 +309,38 @@ test_fork_folders :: proc(t: ^testing.T) {
 		listed := 0
 		for a in g_app.agents[:g_app.agent_count] do if !a.archived do listed += 1
 		testing.expect_value(t, listed, 8) // nothing closed
+	})
+}
+
+// What upstream does with a project's rows, a folder's rows get too: closing lands on the next one, and a
+// split is listed where its leading session is.
+@(test)
+test_fork_folder_close_and_split :: proc(t: ^testing.T) {
+	fk_run(t, "fork-close-split", proc(t: ^testing.T) {
+		add :: proc(ids: ..string) {
+			context.allocator = runtime.heap_allocator()
+			append(&g_psec, Proj_Section{name = strings.clone("Work"), profile = strings.clone("Perso")})
+			for id in ids do append(&g_psec[0].sessions, strings.clone(id))
+			sbg_mark_dirty(&g_app, false)
+			sc_settle(6)
+		}
+		add("s-b", "s-e")
+		testing.expect_value(t, sc_rows(), "beacdfgh")
+		sc_click("s-b")
+		g_app.sbc.hist_n = 0 // nothing else was looked at
+		sc_key(.W, MOD_CMD)
+		testing.expect_value(t, sc_open(), "e")
+		sc_key(.Z, MOD_CMD)
+		sc_settle(12)
+
+		sc_click("s-b")
+		_ = split_put(&g_app, find_agent_idx_by_id(&g_app, "s-c"), find_agent_idx_by_id(&g_app, "s-b"), .Right)
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-c")].pinned = true
+		sbg_mark_dirty(&g_app, false)
+		sc_settle(12)
+		sg := sc_geom()
+		b, ok := sidebar_find_agent_rect(&sg, find_agent_idx_by_id(&g_app, "s-b"))
+		testing.expect(t, ok && b.y > sg.sbg.psec_r[0].y && b.y < sg.group_hdr_r[0].y, "the split stays in the folder, though its other pane is pinned")
 	})
 }
 
@@ -331,6 +392,13 @@ test_fork_claude_account :: proc(t: ^testing.T) {
 		sg = sc_geom()
 		a, u, s := sg.account_r, sg.usage_r, sg.settings_r
 		testing.expect(t, a.w > 20 && u.x + u.w <= a.x && a.x + a.w <= s.x, "left to right: usage, account, gear")
+		saved := g_un
+		g_un.vis, g_un.phase = spring_init(1), .Small // "Update ready" beside it
+		sg = sc_geom()
+		testing.expect(t, sg.update_r.w > 0 && abs(sg.account_r.w - a.w) < 0.5, "the name keeps its room")
+		testing.expect(t, sg.account_r.x + sg.account_r.w <= sg.update_r.x && sg.usage_r.x + sg.usage_r.w <= sg.account_r.x)
+		testing.expect(t, sg.usage_r.x + g_un.usage_w - g_un.entry_w <= sg.account_r.x, "the usage summary knows how little is left")
+		g_un = saved
 		fk_press(a.x + a.w * 0.5, a.y + a.h * 0.5)
 		sc_shot("account-menu")
 		items: [CTX_MENU_MAX]Ctx_Menu_Item
@@ -362,6 +430,16 @@ test_fork_menus_keep_room :: proc(t: ^testing.T) {
 			testing.expectf(t, n > 3 && n <= CTX_MENU_MAX, "%v: %d items", kind, n)
 			if kind == .Agent do testing.expect_value(t, items[n - 1].action, Ctx_Action.Close_Session)
 		}
+		// More machines to move to than the menu has room for: Close is still there, last.
+		saved := g_remote.hosts
+		g_remote.hosts = make([dynamic]Remote_Host_Entry, CTX_MENU_MAX)
+		defer {delete(g_remote.hosts); g_remote.hosts = saved}
+		for &h in g_remote.hosts do h.name = "forge"
+		g_app.ctx_menu = {target_kind = .Agent}
+		n := build_ctx_menu_items(&g_app, &items)
+		testing.expect_value(t, n, CTX_MENU_MAX)
+		testing.expect_value(t, items[n - 2].action, Ctx_Action.Move_Session)
+		testing.expect_value(t, items[n - 1].action, Ctx_Action.Close_Session)
 		g_app.ctx_menu = {}
 	})
 }

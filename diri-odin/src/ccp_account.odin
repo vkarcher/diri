@@ -137,9 +137,10 @@ ccp_footer_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, sm: Size_Metrics) 
 	ccp_refresh(app)
 	if g_ccp.count == 0 || g_ccp.active_len == 0 do return
 	u := &sg.usage_r
-	w := min(measure_text(ccp_active(), sm.cap_pt, .Regular) + 16.0, u.w * 0.4)
+	w := min(measure_text(ccp_active(), sm.cap_pt, .Regular) + 16.0, (sg.settings_r.x - u.x) * 0.4, u.w)
 	sg.account_r = Rect{u.x + u.w - w, u.y, w, u.h}
-	u.w -= w + 4.0
+	u.w = max(0, u.w - w - 4.0)
+	g_un.usage_w = max(0, g_un.usage_w - w - 4.0) // update_ready.odin decides from it what of the usage fits
 }
 
 ccp_footer_draw :: proc(dl: ^Draw_List, app: ^App_State, sg: ^Sidebar_Geom, th: ^Theme, sm: Size_Metrics, mx, my: f32, blocked, tip_clear: bool) {

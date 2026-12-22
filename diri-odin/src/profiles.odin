@@ -234,8 +234,10 @@ prof_show :: proc(app: ^App_State, p: int) {
 	prof_save()
 	sbg_mark_dirty(app, true)
 	app.sidebar_scroll.offset = 0
-	draft := hd_on_home(app) ? hd_current(app) : -1
-	defer if draft >= 0 && !home_draft_selected(app, draft) && prof_draft_blank(app, draft) do home_draft_remove(app, draft) // an empty profile's home screen leaves no "Untitled" row behind
+	// An empty profile's home screen leaves no "Untitled" row behind, unless something is in its box.
+	blank := len(strings.trim_space(field_str(&app.composer_field))) == 0 && len(app.composer_attachments) == 0 && g_paste_chips.n == 0 && g_secret_chips.n == 0
+	draft := blank && hd_on_home(app) ? hd_current(app) : -1
+	defer if draft >= 0 && !home_draft_selected(app, draft) && !app.home_drafts.d[draft].pending do home_draft_remove(app, draft)
 	i := find_agent_idx_by_id(app, g_prof.last[p])
 	if i < 0 || app.agents[i].archived || prof_of_agent(app, i) != p do i = prof_latest(app, p)
 	if i >= 0 {
@@ -245,12 +247,6 @@ prof_show :: proc(app: ^App_State, p: int) {
 		if si := psec_of_group(app, g); si >= 0 && prof_of_folder(si) != p do g = -1 // else the new session lands in the other profile
 		start_new_chat_home(app, g)
 	}
-}
-
-@(private = "file")
-prof_draft_blank :: proc(app: ^App_State, i: int) -> bool {
-	d := &app.home_drafts.d[i]
-	return d.used && !d.pending && d.att_count == 0 && len(strings.trim_space(hd_text(d))) == 0
 }
 
 // Profile `p`'s most recent session still in its list, -1 = none.

@@ -11,6 +11,7 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Claude account (ccp) in the footer, Claude started under it, ⌘K resume by id | `src/ccp_account.odin` |
 | Copy resume command in a terminal's menu | `src/term_resume.odin` |
 | Import skips scripted `codex exec` runs | one line in `src/discovery.odin` |
+| A terminal without a project opens in the home folder, not `/` | one line in `src/main.odin` |
 
 `src/fork_hooks.odin` joins them to upstream's code; `src/fork_tests.odin` tests them through the
 real window code. Product decisions are in `docs/sidebar-folders.md`.

@@ -58,7 +58,7 @@ sbo_drag :: proc(app: ^App_State, sg: ^Sidebar_Geom) -> bool {
 	sn := 0
 	for k in 0 ..< c.count {
 		i := int(c.items[k].idx)
-		if psec_drag_sibling(app, src, i, sib[:], &sn) do continue // project_sections.odin: a folder's rows are neighbours
+		if psec_drag_sibling(app, sg, src, i, sib[:], &sn) do continue // project_sections.odin: a folder's rows are neighbours
 		if c.section[i] != c.section[src] || c.parent[i] != c.parent[src] do continue
 		if c.section[src] == .Active && c.parent[src] < 0 && app.agents[i].group != app.agents[src].group do continue
 		sib[sn] = i16(i)

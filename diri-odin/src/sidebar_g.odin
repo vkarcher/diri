@@ -1200,6 +1200,7 @@ sbg_split_here :: proc(app: ^App_State, si, idx: int) -> bool {
 	case .Ungrouped, .Pinned:
 		return false
 	case .Active:
+		if f := psec_row_folder(app, lead); f >= 0 do return g_psec[f].collapsed && c.scope == 0 && !sbg_keeps_row(app, lead, sbc_previous(app)) // project_sections.odin
 		g := app.agents[lead].group
 		if g < 0 || g >= MAX_GROUPS || c.parent[lead] >= 0 do return true
 		if app.groups[g].collapsed && !sbg_keeps_row(app, lead, sbc_previous(app)) do return true

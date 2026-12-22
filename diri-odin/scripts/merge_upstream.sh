@@ -65,7 +65,7 @@ echo "${ref}: ${new} new commits"
 [[ "${new}" != 0 ]] || { echo "Already merged."; exit 0; }
 
 if [[ "${status}" == 1 ]]; then
-    git log --format='  %s' "HEAD..${ref}" | head -40
+    git log -40 --format='  %s' "HEAD..${ref}"
     if out="$(git merge-tree --write-tree --name-only --no-messages HEAD "${ref}")"; then echo "Merges without a conflict."
     else echo "Conflicts in:"; tail -n +2 <<<"${out}" | sed 's/^/  /'; fi
     exit 0

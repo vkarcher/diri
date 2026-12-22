@@ -455,8 +455,8 @@ psec_live_pos :: proc(app: ^App_State, id: string) -> (int, bool) {
 	return 0, false
 }
 
-// sbg_rebuild, before the projects are counted: moves the rows of folders behind the other active
-// ones, grouped by folder in the order shown, so the projects list only what is left to them.
+// sbg_rebuild, before the projects are counted: moves the rows of folders before the other active ones,
+// as they are drawn, and starts the section after them, so the projects list only what is left to them.
 psec_partition :: proc(app: ^App_State) {
 	c := &app.sbg
 	c.psec = {}
@@ -469,13 +469,14 @@ psec_partition :: proc(app: ^App_State) {
 	s0, sl := int(c.sec_start[.Active]), int(c.sec_len[.Active])
 	dragged := c.order.n == 0 ? -1 : psec_row_folder(app, app.sb_drag.src_idx) // its rows follow the pointer
 	keys: [MAX_AGENTS]Key = ---
+	rest: [MAX_AGENTS]Sbg_Item = ---
 	kn, left := 0, 0
 	for k in s0 ..< s0 + sl {
 		it := c.items[k]
 		idx := int(it.idx)
 		si, _ := psec_shown_folder(app, idx)
 		if si < 0 {
-			c.items[s0 + left] = it
+			rest[left] = it
 			left += 1
 			continue
 		}
@@ -495,9 +496,10 @@ psec_partition :: proc(app: ^App_State) {
 		if x.folder != y.folder do return x.folder < y.folder
 		return x.a != y.a ? x.a < y.a : x.b < y.b
 	})
-	c.sec_len[.Active] = i32(left)
+	copy(c.items[s0 + kn:], rest[:left])
+	c.sec_start[.Active], c.sec_len[.Active] = i32(s0 + kn), i32(left)
 	for key, k in keys[:kn] {
-		at := s0 + left + k
+		at := s0 + k
 		c.items[at] = key.it
 		if c.psec[key.folder][1] == 0 do c.psec[key.folder][0] = i32(at)
 		c.psec[key.folder][1] += 1
@@ -579,11 +581,12 @@ psec_draw_headers :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th
 }
 
 // sbo_drag: a row in a folder trades places with every row of that folder. True when `src` or `i` is in
-// one, `i` then being added to the neighbours if they share it.
-psec_drag_sibling :: proc(app: ^App_State, src, i: int, sib: []i16, sn: ^int) -> bool {
+// one, `i` then being added to the neighbours if they share it and it is drawn: a folded folder's hidden
+// rows have no place to trade.
+psec_drag_sibling :: proc(app: ^App_State, sg: ^Sidebar_Geom, src, i: int, sib: []i16, sn: ^int) -> bool {
 	box, of := psec_row_folder(app, src), psec_row_folder(app, i)
 	if box < 0 && of < 0 do return false
-	if box == of {
+	if _, drawn := sidebar_find_agent_rect(sg, i); box == of && (drawn || i == src) {
 		sib[sn^] = i16(i)
 		sn^ += 1
 	}
