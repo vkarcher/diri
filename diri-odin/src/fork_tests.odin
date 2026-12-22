@@ -7,6 +7,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -451,7 +452,7 @@ test_fork_resume_by_id :: proc(t: ^testing.T) {
 		defer delete(log)
 		_ = os.make_directory_all(folder)
 		_ = os.make_directory_all(filed)
-		_ = os.write_entire_file(fmt.tprintf("%s/%s.jsonl", filed, ID), transmute([]u8)fmt.tprintf("{{\"type\":\"user\",\"cwd\":\"%s/src\",\"sessionId\":\"%s\"}}\n", folder, ID))
+		_ = os.write_entire_file(fmt.tprintf("%s/%s.jsonl", filed, ID), transmute([]u8)fmt.tprintf("{{\"type\":\"user\",\"cwd\":\"%s/src\",\"sessionId\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"why is it slow\"}}}}\n", folder, ID))
 		_ = os.write_entire_file(fmt.tprintf("%s/.bash_profile", home), transmute([]u8)fmt.tprintf("claude() {{ echo \"$PWD $*\" > '%s'; }}\n", log))
 
 		start_new_chat_home(&g_app)
@@ -473,6 +474,7 @@ test_fork_resume_by_id :: proc(t: ^testing.T) {
 		sc_settle(3)
 		sc_shot("resume")
 		testing.expect_value(t, chip().item.label, "Resume in parser")
+		testing.expect_value(t, compute_launchpad_geom(&g_app, 300, 600, 200, 300).row1_count, 2)
 		sc_key(.Enter)
 		testing.expect_value(t, g_app.agent_count, rows + 1)
 		if g_app.agent_count != rows + 1 do return
@@ -493,7 +495,74 @@ test_fork_resume_by_id :: proc(t: ^testing.T) {
 		start_new_chat_home(&g_app)
 		sc_settle(12)
 		testing.expect_value(t, g_app.composer_field.len, 0) // the id does not come back as a draft
+
+		// Option-Enter: the daemon is asked for a chat with the conversation's messages. Without it, the id stays.
+		sc_text(ID)
+		sc_key(.Enter, MOD_ALT)
+		testing.expect_value(t, field_str(&g_app.composer_field), ID)
+		sv: [2]posix.FD
+		if !testing.expect(t, posix.socketpair(.UNIX, .STREAM, .IP, &sv) == .OK) do return
+		defer {posix.close(sv[0]); posix.close(sv[1])}
+		_ = posix.fcntl(sv[0], .SETFL, posix.O_Flags{.NONBLOCK}) // read on each frame
+		saved_client := g_app.client.fd
+		g_app.client.fd = i32(sv[0])
+		defer {g_app.client.fd = saved_client; g_search.pending_open_len = 0}
+		sc_key(.Enter, MOD_ALT)
+		testing.expect_value(t, g_app.composer_field.len, 0)
+		for _ in 0 ..< 200 do if len(g_search.resume_gname) == 0 do time.sleep(10 * time.Millisecond)
+		if !testing.expect(t, g_search.resume_in_flight && len(g_search.resume_gname) > 0, "its transcript is read") do return
+		search_bg_resume_done(nil) // no main queue in the tests
+		buf: [16 * 1024]u8
+		n := posix.read(sv[1], &buf[0], len(buf))
+		line := string(buf[:max(0, n)])
+		asked := strings.contains(line, "resume_session") && strings.contains(line, ID) && strings.contains(line, "/parser\"") && strings.contains(line, "why is it slow")
+		testing.expect(t, asked, line)
 	})
+}
+
+// A chat's next turn runs under ccp's active account, and under Diri's own when it has one.
+@(test)
+test_fork_chat_account :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	s: Accounts_Store
+	s.home = fmt.tprintf("%s/../build/test-homes/fork-chat-account-%d", #directory, os.get_pid())
+	wl_remove_tree(s.home)
+	defer wl_remove_tree(s.home)
+	run :: proc(s: ^Accounts_Store, p := Agent_Provider.Claude) -> (acct, argv: string) {
+		a := make([dynamic]cstring, 0, 8, context.temp_allocator)
+		append(&a, cstring("claude"))
+		acct = accounts_apply_argv(s, p, &a)
+		words := make([dynamic]string, context.temp_allocator)
+		for w in a do append(&words, string(w))
+		return acct, strings.join(words[:], " ", context.temp_allocator)
+	}
+	use :: proc(s: ^Accounts_Store, name: string) {_ = os.write_entire_file(fmt.tprintf("%s/.claude-profiles/active", s.home), transmute([]u8)name)}
+	_ = os.make_directory_all(fmt.tprintf("%s/.claude-profiles/front", s.home))
+	_ = os.make_directory_all(fmt.tprintf("%s/.claude-profiles/back", s.home))
+	_ = os.make_directory_all(fmt.tprintf("%s/.local/bin", s.home))
+	use(&s, "front\n")
+	acct, argv := run(&s)
+	testing.expect(t, acct == "" && argv == "claude", "nothing without ccp")
+	_ = os.write_entire_file(fmt.tprintf("%s/.local/bin/ccp", s.home), transmute([]u8)string("#!/bin/sh\n"))
+	front: string
+	front, argv = run(&s)
+	testing.expect_value(t, argv, fmt.tprintf("/usr/bin/env CLAUDE_CONFIG_DIR=%s/.claude-profiles/front claude", s.home))
+	testing.expect(t, !ccp_prewarm_stale(&s, front))
+	use(&s, "back")
+	testing.expect(t, ccp_prewarm_stale(&s, front), "a process started under the other account is not used")
+	_, argv = run(&s)
+	testing.expect(t, strings.contains(argv, "/back claude"), argv)
+	use(&s, "default")
+	_, argv = run(&s)
+	testing.expect_value(t, argv, "/usr/bin/env -u CLAUDE_CONFIG_DIR claude")
+	for bad in ([]string{"gone", "../front", ""}) {
+		use(&s, bad)
+		_, argv = run(&s)
+		testing.expect_value(t, argv, "claude")
+	}
+	use(&s, "front")
+	_, argv = run(&s, .Codex)
+	testing.expect_value(t, argv, "claude") // only Claude's
 }
 
 // However many folders and profiles there are, the menus keep room for upstream's own items.

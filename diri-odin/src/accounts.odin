@@ -818,7 +818,7 @@ accounts_next_free :: proc(s: ^Accounts_Store, p: Agent_Provider, after: string,
 // Returns the account id ("" = the agent's own login, no accounts set up).
 accounts_apply_argv :: proc(s: ^Accounts_Store, p: Agent_Provider, argv: ^[dynamic]cstring) -> string {
 	a := accounts_find(s, s.active[p])
-	if a == nil do return ""
+	if a == nil do return ccp_apply_argv(s, p, argv) // ccp_account.odin
 	if p == .Claude && !a.builtin {
 		env := fmt.tprintf("CLAUDE_SECURESTORAGE_CONFIG_DIR=%s", accounts_slot_dir(s, a))
 		inject_at(argv, 0, cstring("/usr/bin/env"), strings.clone_to_cstring(env, context.temp_allocator))

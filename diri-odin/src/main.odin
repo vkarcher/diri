@@ -5863,6 +5863,7 @@ app_frame :: proc "c" (
 				}
 				if cgo_arrow(&g_app, active_live, ev) do continue // composer_go.odin
 				if ev.key == .Enter {
+					if resume_enter(&g_app, ev.mods) do continue // resume_by_id.odin
 					has_draft := g_app.composer_field.len > 0 || len(g_app.composer_attachments) > 0 || g_paste_chips.n > 0 || g_secret_chips.n > 0
 					// ⌘⇧Enter sends every waiting message now, leaving any draft alone.
 					if (ev.mods & MOD_CMD) != 0 && (ev.mods & MOD_SHIFT) != 0 {

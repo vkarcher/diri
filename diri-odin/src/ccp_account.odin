@@ -9,7 +9,7 @@ import "core:strings"
 // ccp keeps one CLAUDE_CONFIG_DIR per account under ~/.claude-profiles, names the active one in
 // `active` and the switching order in `ring`; the shell's `claude` function launches the active
 // one. The sidebar footer shows it and switches it with `ccp use <name>`, so every terminal where
-// Claude is typed follows. Folder mappings (`ccp map`) are left to ccp's own commands, as the
+// Claude is typed follows, and so does every chat on its next message. Folder mappings (`ccp map`) are left to ccp's own commands, as the
 // `claude` function does. Without ccp, nothing shows.
 
 CCP_MAX :: 8
@@ -171,6 +171,39 @@ ccp_type_pending :: proc(app: ^App_State, idx: int, td: ^Terminal_Data) {
 	if !td.type_claude do return
 	td.type_claude = false
 	if ts := ensure_terminal_spawned(app, idx); ts != nil do term_write_str(ts, "claude\r")
+}
+
+// The account a chat's next turn runs under, as "ccp:<name>"; "" without ccp. Asked in the daemon, which
+// keeps the environment it was started with and so reads the active account each time.
+@(private = "file")
+ccp_turn_account :: proc(s: ^Accounts_Store) -> string {
+	home := accounts_home(s)
+	if !os.exists(fmt.tprintf("%s/.local/bin/ccp", home)) do return ""
+	b, err := os.read_entire_file_from_path(fmt.tprintf("%s/.claude-profiles/active", home), context.temp_allocator)
+	name := strings.trim_space(string(b))
+	if err != nil || !ccp_name_ok(name) do return ""
+	if name != "default" && !os.is_dir(fmt.tprintf("%s/.claude-profiles/%s", home, name)) do return ""
+	return fmt.tprintf("ccp:%s", name)
+}
+
+// accounts_apply_argv, when Diri has no account of its own: the turn runs under ccp's.
+ccp_apply_argv :: proc(s: ^Accounts_Store, p: Agent_Provider, argv: ^[dynamic]cstring) -> string {
+	if p != .Claude do return ""
+	acct := ccp_turn_account(s)
+	if len(acct) == 0 do return ""
+	name := acct[len("ccp:"):]
+	if name == "default" { // ~/.claude, which Claude uses when the variable is not set
+		inject_at(argv, 0, cstring("/usr/bin/env"), cstring("-u"), cstring("CLAUDE_CONFIG_DIR"))
+	} else {
+		env := fmt.tprintf("CLAUDE_CONFIG_DIR=%s/.claude-profiles/%s", accounts_home(s), name)
+		inject_at(argv, 0, cstring("/usr/bin/env"), strings.clone_to_cstring(env, context.temp_allocator))
+	}
+	return acct
+}
+
+// prewarm_take: the process waiting for a prompt was started under an account that is no longer the active one.
+ccp_prewarm_stale :: proc(s: ^Accounts_Store, acct: string) -> bool {
+	return strings.has_prefix(acct, "ccp:") && acct != ccp_turn_account(s)
 }
 
 // Footer menu: the other accounts.

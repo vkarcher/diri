@@ -207,6 +207,7 @@ prewarm_tick :: proc(d: ^Daemon) {
 prewarm_take :: proc(d: ^Daemon, tid: string, spec: Model_Spec, perm: Perm_Mode, cwd, extra_key: string) -> (pid, in_fd, out_fd, err_fd: i32, acct: string, out_buf: [dynamic]u8, ok: bool) {
 	pw := &d.prewarm
 	if !prewarm_matches(pw, tid, spec.id, spec.effort, perm, cwd, extra_key) do return -1, -1, -1, -1, "", nil, false
+	if ccp_prewarm_stale(&g_accounts, pw.acct) do return -1, -1, -1, -1, "", nil, false // ccp_account.odin
 	ec: i32 = 0
 	if diri_proc_wait_nonblock(pw.pid, &ec) != 0 {
 		pw.pid = -1

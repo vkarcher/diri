@@ -9,15 +9,18 @@ import "core:strings"
 // home's box or into ⌘K. The home then offers the conversation in place of the agents, and Enter
 // resumes it instead of sending the text. It runs in a terminal in the conversation's folder, with the
 // command typed into the shell as it was given, options included, so the active ccp account runs it
-// (ccp_account.odin).
+// (ccp_account.odin). Option-Enter, or the second button, opens it as a chat instead, as ⌘Y does.
 
 @(private = "file") RESUME_CHIP :: "fork:resume"
+@(private = "file") RESUME_CHAT_CHIP :: "fork:resume-chat"
 @(private = "file") RESUME_TEXT_MAX :: 512
 
 Resume_State :: struct {
 	id:      [36]u8, // the conversation last looked up
 	agent:   Tui_Agent_Kind,
 	found:   bool, // its transcript is on this computer
+	path:    [ROW_PATH_CAP]u8, // the transcript
+	path_len: int,
 	cwd:     [ROW_PATH_CAP]u8, // where it resumes; the home folder when its own is not known
 	cwd_len: int,
 	cmd:     [RESUME_TEXT_MAX]u8, // the command given with the id, "" = the id alone
@@ -62,6 +65,7 @@ resume_find :: proc(id, cmd: string, again := false) {
 		if len(path) > 0 do s.agent = .Codex
 	}
 	s.found = len(path) > 0
+	s.path_len = copy(s.path[:], path)
 	if s.found {
 		buf := make([]u8, 65536, context.temp_allocator)
 		if c, ok := extract_json_cwd(read_file_head(path, buf)); ok {
@@ -116,6 +120,29 @@ resume_open :: proc(app: ^App_State) {
 	select_agent(app, idx)
 }
 
+// Opens the conversation in g_resume as a chat, the way ⌘Y does: its messages are read from the
+// transcript, and the next one sent continues it. While it still runs somewhere, its terminal opens.
+@(private = "file")
+resume_open_chat :: proc(app: ^App_State) {
+	s := &g_resume
+	r := Hist_Row {
+		kind      = .Transcript,
+		agent     = s.agent,
+		source    = s.agent == .Codex ? SRC_CODEX : SRC_CLAUDE,
+		resumable = true,
+		sid       = string(s.id[:]),
+		cwd       = string(s.cwd[:s.cwd_len]),
+		path      = string(s.path[:s.path_len]),
+	}
+	for &h in g_hist.tr_rows do if h.sid == r.sid do r.title, r.prompt = h.title, h.prompt
+	if dup_resume_live_any(r.sid) { // dup_resume.odin
+		history_resume_in_terminal(app, &r)
+		return
+	}
+	h := history_hit_for_row(&r)
+	search_resume_hit(app, &h)
+}
+
 // ⌘K: a query that holds a conversation id offers to resume it.
 resume_cmd_append :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entry, n: int) -> int {
 	id, cmd := resume_parse(query)
@@ -145,24 +172,33 @@ resume_home_chip :: proc(app: ^App_State, lg: ^Launchpad_Geom) {
 	label := s.found ? fmt.tprintf(RESUME_IN[app.locale], folder) : RESUME_NONE[app.locale]
 	lg.row1[0] = Launchpad_Chip{item = {kind = .Tui_Agent, tui_agent = s.agent, id = RESUME_CHIP, label = label, installed = true}}
 	lg.row1_count = 1
+	if !s.found do return
+	lg.row1[1] = Launchpad_Chip{item = {kind = .Gui_Chat, id = RESUME_CHAT_CHIP, label = RESUME_CHAT[app.locale], installed = true}}
+	lg.row1_count = 2
 }
 
 // submit_prompt: true when the home's box held an id. One that is not on this computer stays in the box,
 // under a button that says so.
-resume_submit :: proc(app: ^App_State) -> bool {
+resume_submit :: proc(app: ^App_State, chat := false) -> bool {
 	id, cmd := resume_home(app)
 	if len(id) == 0 do return false
 	resume_find(id, cmd, true)
-	if !g_resume.found do return true
+	if !g_resume.found || (chat && !daemon_client_connected(&app.client)) do return true
 	field_clear(&app.composer_field)
 	home_draft_note_start(app)
-	resume_open(app)
+	if chat do resume_open_chat(app)
+	else do resume_open(app)
 	return true
 }
 
-// execute_launcher_item: a press on the conversation's button.
+// Enter in the box: with Option, an id opens as a chat. False leaves the key to upstream.
+resume_enter :: proc(app: ^App_State, mods: u32) -> bool {
+	return (mods & (MOD_ALT | MOD_SHIFT | MOD_CMD | MOD_CTRL)) == MOD_ALT && resume_submit(app, chat = true)
+}
+
+// execute_launcher_item: a press on one of the conversation's buttons.
 resume_launch :: proc(app: ^App_State, item: Launcher_Item) -> bool {
-	return item.id == RESUME_CHIP && resume_submit(app)
+	return (item.id == RESUME_CHIP || item.id == RESUME_CHAT_CHIP) && resume_submit(app, chat = item.id == RESUME_CHAT_CHIP)
 }
 
 // ── Words ────────────────────────────────────────────────────────────────────
@@ -178,6 +214,13 @@ RESUME_IN := [Locale]string {
 	.EN = "Resume in %s",
 	.ES = "Reanudar en %s",
 	.ZH = "在 %s 中恢复",
+}
+
+@(private = "file")
+RESUME_CHAT := [Locale]string {
+	.EN = "Open as a chat",
+	.ES = "Abrir como chat",
+	.ZH = "以聊天方式打开",
 }
 
 @(private = "file")
