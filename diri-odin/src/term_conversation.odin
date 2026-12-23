@@ -27,6 +27,7 @@ codex_rollout_id :: proc(path: string) -> string {
 
 // Terminal thread (or after it ended): takes over the id the running agent is at.
 dterm_conversation_update :: proc(t: ^Dterm) {
+	restore_note(t) // session_restore.odin: an agent typed into a shell
 	if !t.running || t.d1 != nil || t.ts == nil || t.ts.master_fd < 0 || (t.agent != .Claude && t.agent != .Codex) do return
 	home := len(g_dup_claude_home) > 0 ? g_dup_claude_home : fmt.tprintf("%s/.claude", os.get_env("HOME", context.temp_allocator))
 	if l, _, has := d1_launch_from_meta(t.meta); has && len(l.cfg) > 0 do home = l.cfg

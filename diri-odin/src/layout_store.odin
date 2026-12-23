@@ -318,7 +318,7 @@ layout_store_save :: proc(app: ^App_State) {
 // Runs once, after the first daemon sync has built the sidebar (so thread ids resolve).
 layout_store_restore_once :: proc(app: ^App_State) {
 	ls := &app.layout_store
-	if ls.restored || !app.prefs_synced_once do return
+	if ls.restored || !app.prefs_synced_once || restore_waits(app) do return // session_restore.odin
 	ls.restored = true
 	if len(ls.path) == 0 do return
 	d1_rows_restore(app) // diri1_rows.odin: first, so its rows are found below

@@ -82,6 +82,7 @@ Dterm :: struct {
 	d1_off:     u64,      // its output up to here is on the screen
 	fam:        Dterm_Fam, // parent, status, activity, messages (dterm_family.odin)
 	ph:         Phone_Term, // phone_term.odin
+	again:      Shell_Resume, // session_restore.odin
 }
 
 Dterm_Service :: struct {
@@ -171,6 +172,7 @@ dt_destroy :: proc(t: ^Dterm) {
 	delete(t.tin)
 	delete(t.fg_sig)
 	delete(t.cwd)
+	delete(t.again.cmd)
 	fam_destroy(t)
 	free(t)
 }
@@ -238,6 +240,7 @@ dt_write_index :: proc() {
 		}
 		fmt.sbprintf(&sb, `,"created":%d,"closed":%v,"ended":%v`, t.created, t.closed, t.exited && !t.running)
 		fam_write_index(&sb, t) // dterm_family.odin
+		restore_write_index(&sb, t) // session_restore.odin
 		strings.write_byte(&sb, '}')
 	}
 	strings.write_byte(&sb, ']')
@@ -325,6 +328,7 @@ dt_load_index :: proc() {
 		}
 		t.restore_note = strings.clone(rebooted ? "Restored after your Mac restarted. The output above is from before." : "Restored after Diri restarted. The output above is from before.")
 		fam_load(t, o, adopting) // dterm_family.odin
+		restore_load(t, o) // session_restore.odin
 		append(&g_dterm.terms, t)
 	}
 }
@@ -367,6 +371,7 @@ dt_mark_restored :: proc(t: ^Dterm) {
 	term_feed(ts, transmute([]u8)note)
 	delete(t.restore_note)
 	t.restore_note = ""
+	restore_type(t) // session_restore.odin
 }
 
 // ── Spawning ──────────────────────────────────────────────────────────────────
@@ -883,6 +888,7 @@ dt_fg_report :: proc(t: ^Dterm, pgid: i32) {
 	if js == t.fg_sig do return
 	delete(t.fg_sig)
 	t.fg_sig = strings.clone(js)
+	restore_note(t) // session_restore.odin
 	dt_send(t, .Fg, transmute([]u8)js)
 }
 

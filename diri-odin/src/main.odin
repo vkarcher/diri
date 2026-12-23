@@ -4282,6 +4282,7 @@ app_frame :: proc "c" (
 	keys_frame_begin(events[:event_count], &g_keys) // a menu item's key -> its command's key now
 	caret_frame_begin(events[:event_count]) // caret blink clock (caret_blink.odin)
 	key_guard_filter(events[:event_count]) // ⌘W / Delete meant for another window (key_guard.odin)
+	restore_frame_begin(&g_app, events[:event_count]) // session_restore.odin: one compare once the tabs are back
 	ss_frame_begin(events[:event_count], width, height) // screensaver.odin: input that wakes it is swallowed here
 	usage_input(&g_app, events[:event_count]) // analytics_usage.odin: nothing without input
 	wave_frame_begin(events[:event_count], width, height, dt) // wave.odin: one compare unless the welcome just closed

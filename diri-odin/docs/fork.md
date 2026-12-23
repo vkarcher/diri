@@ -12,6 +12,7 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Resume a conversation from its id, on the home screen (as a terminal or a chat) or in ⌘K | `src/resume_by_id.odin` |
 | Swap a session between a terminal and a chat, in its row's menu | `src/session_swap.odin` |
 | Copy resume command in a terminal's menu | `src/term_resume.odin` |
+| After the Mac restarts, an agent typed into a shell resumes its conversation; one that was quit gets its command typed, without Enter. Tabs wait for the terminal service. macOS only | `src/session_restore.odin` |
 | Import skips scripted `codex exec` runs | one line in `src/discovery.odin` |
 | A terminal without a project opens in the home folder, not `/` | one line in `src/main.odin` |
 

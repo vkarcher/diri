@@ -153,7 +153,7 @@ ccp_footer_draw :: proc(dl: ^Draw_List, app: ^App_State, sg: ^Sidebar_Geom, th: 
 // ── Starting Claude under the active account ─────────────────────────────────
 
 // create_terminal_session for the launcher. With ccp, Claude is typed into a plain shell, so the `claude`
-// function picks the active account, and a restored tab does not relaunch it.
+// function picks the active account; session_restore.odin brings its conversation back after a restart.
 ccp_create_terminal :: proc(app: ^App_State, group: int, agent: Tui_Agent_Kind) -> int {
 	if agent == .Claude do ccp_refresh(app) // the footer reads it too, but may not have been laid out
 	if agent != .Claude || g_ccp.active_len == 0 do return create_terminal_session(app, group, agent)

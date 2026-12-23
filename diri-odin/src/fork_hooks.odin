@@ -3,7 +3,7 @@ package diri
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
 // conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, term_resume,
-// resume_by_id, session_swap, folder_tint.
+// resume_by_id, session_swap, folder_tint, session_restore.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 

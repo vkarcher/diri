@@ -906,3 +906,152 @@ test_fork_draft_close :: proc(t: ^testing.T) {
 		testing.expect(t, g_prof.active == 0 && sc_open() == "" && home_draft_count(&g_app) == 0, "still in the profile")
 	})
 }
+
+// The Mac restarts with Claude at work in a shell: its tab waits for the terminal service, then comes back
+// in the conversation it was in, with the options it was given. Once quit, it is only offered.
+@(test)
+test_fork_restart_resumes :: proc(t: ^testing.T) {
+	ID :: "5a1c6d3e-0b7f-4c28-a94d-3e2f1a0b9c8d" // the one it was started with
+	NOW :: "c41f7a90-6d2b-4e35-8f1a-0a9b8c7d6e5f" // the one it is in, after /branch
+	testing.expect_value(t, restore_claude_command({"claude"}, ID), "claude --resume " + ID)
+	testing.expect_value(t, restore_claude_command({"claude", "--model", "opus", "-r", NOW, "--add-dir", "/a", "/b c", "--verbose", "--effort=high", "-c", "-p", "fix the login"}, ID), "claude --model opus --add-dir /a '/b c' --verbose --effort=high --resume " + ID)
+	testing.expect_value(t, restore_claude_command({"claude", "--dangerously-skip-permissions", "--append-system-prompt", strings.repeat("x", 600, context.temp_allocator), "fix it"}, ID), "claude --resume " + ID)
+	fk_run(t, "fork-restart", proc(t: ^testing.T) {
+		// Perl, since a shell script would count as the shell.
+		FAKE :: `#!/usr/bin/perl
+open F, ">>", "HOME/started"; print F "@ARGV\n"; close F;
+open S, ">", "HOME/.claude-profiles/front/sessions/$$.json"; print S qq({"pid":$$,"sessionId":"NOW","startedAt":@{[time*1000]},"status":"idle"}); close S;
+$SIG{TERM} = sub { exit 0 };
+print "ready\n"; sleep 1 while 1;
+`
+		home := os.get_env("HOME", context.allocator)
+		shell := os.get_env("SHELL", context.allocator)
+		os.set_env("SHELL", "/bin/bash")
+		defer {os.set_env("SHELL", shell); delete(shell); delete(home)}
+		g_dup_claude_home = fmt.aprintf("%s/.claude", home)
+		defer {delete(g_dup_claude_home); g_dup_claude_home = ""}
+		folder := fmt.aprintf("%s/parser", home)
+		defer delete(folder)
+		filed := fmt.tprintf("%s/projects/%s", g_dup_claude_home, dup_claude_project_dir(folder))
+		for d in ([]string{folder, filed, fmt.tprintf("%s/.claude-profiles/front/sessions", home), fmt.tprintf("%s/bin", home)}) do _ = os.make_directory_all(d)
+		_ = os.write_entire_file(fmt.tprintf("%s/%s.jsonl", filed, NOW), transmute([]u8)string("{}\n"))
+		fake := fmt.tprintf("%s/bin/claude", home)
+		script, _ := strings.replace_all(FAKE, "HOME", home, context.temp_allocator)
+		script, _ = strings.replace_all(script, "NOW", NOW, context.temp_allocator)
+		_ = os.write_entire_file(fake, transmute([]u8)script)
+		_ = posix.chmod(strings.clone_to_cstring(fake, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+		_ = os.write_entire_file(fmt.tprintf("%s/.bash_profile", home), transmute([]u8)fmt.tprintf("PATH='%s/bin':$PATH\n", home))
+
+		started :: proc(home: string) -> []string {
+			b, _ := os.read_entire_file_from_path(fmt.tprintf("%s/started", home), context.temp_allocator)
+			return strings.split_lines(strings.trim_space(string(b)), context.temp_allocator)
+		}
+		pid_of :: proc() -> i32 {
+			for p in ccp_claude_procs(0, NOW) do return p.pid
+			return 0
+		}
+		frames :: proc(ms: int) {
+			for _ in 0 ..< ms / 10 {
+				sc_frame()
+				time.sleep(10 * time.Millisecond)
+			}
+		}
+		text :: proc() -> string {return dterm_request(g_dterm_sock, `{"op":"term_text","id":"dt00000000000000a1"}`, context.temp_allocator)}
+		index :: proc(home: string) -> string {
+			b, _ := os.read_entire_file_from_path(fmt.tprintf("%s/.diri-odin/terms/index.json", home), context.temp_allocator)
+			return string(b)
+		}
+		// The app opens on the saved tab, `late` ms before the terminal service is up.
+		launch :: proc(t: ^testing.T, home, sock, state: string, late := 0) {
+			layout := fmt.tprintf(`{{"version":2,"sidebar_open":true,"splits":[],"active":{{"pane":{{"k":"term","agent":"Shell","cwd":"%s/parser","project":"%s/parser","title":"ToolBox","dt":"dt00000000000000a1","ts":5,"named":true}}}}}}`, home, home)
+			_ = os.write_entire_file(fmt.tprintf("%s/layout.json", home), transmute([]u8)layout)
+			if late == 0 do testing.expect(t, dterm_service_start(sock, state), "service")
+			_ = sc_reset(t, home)
+			g_app.layout_store = {path = fmt.aprintf("%s/layout.json", home)}
+			if late > 0 {
+				frames(late)
+				rows := g_app.agent_count
+				sc_key(.T, MOD_CMD)
+				sc_text("typed too early")
+				testing.expect(t, g_app.agent_count == rows && g_app.composer_field.len == 0, "it takes no input")
+				testing.expect(t, !g_app.layout_store.restored && dterm_agent_index(&g_app, "dt00000000000000a1") < 0, "it waits for the service")
+				testing.expect(t, dterm_service_start(sock, state), "service")
+			}
+			frames(200)
+			at := dterm_agent_index(&g_app, "dt00000000000000a1")
+			if testing.expect(t, at >= 0 && at == g_app.active_agent, "the tab is back") {
+				ts := row_term(&g_app, &g_app.agents[at])
+				testing.expect(t, ts != nil && ts.dterm, "in the service, not in the app")
+			}
+		}
+		quit_app :: proc() {
+			g_dterm_quitting = true
+			for &x in g_app.terms do if x != nil {
+				term_session_destroy(x)
+				x = nil
+			}
+			g_dterm_quitting = false
+			delete(g_app.layout_store.path)
+			g_app.layout_store = {}
+		}
+
+		sock, state := fmt.aprintf("/tmp/diri-fork-%d.sock", os.get_pid()), fmt.aprintf("%s/.diri-odin/state.json", home) // a socket's path has to be short
+		defer {delete(sock); delete(state)}
+		old_sock := g_dterm_sock
+		g_dterm_sock = dterm_sock_path(sock)
+		g_dterm_client_watch = false
+		g_dterm_boot_override = 1000
+		defer {
+			quit_app()
+			if p := pid_of(); p > 0 do _ = posix.kill(posix.pid_t(p), .SIGKILL)
+			dterm_service_stop(true)
+			delete(g_dterm_sock)
+			g_dterm_sock = old_sock
+			g_dterm_client_watch, g_dterm_boot_override = true, 0
+		}
+
+		launch(t, home, sock, state)
+		at := g_app.active_agent
+		if ts := row_term(&g_app, &g_app.agents[at]); ts != nil do term_write_str(ts, "claude --dangerously-skip-permissions --resume " + ID + "\r")
+		for _ in 0 ..< 100 do if pid_of() == 0 || !strings.contains(text(), "ready") do frames(50)
+		if !testing.expect(t, pid_of() > 0, text()) do return
+
+		// Restart 1: Claude is at work.
+		first := pid_of()
+		quit_app()
+		dterm_service_stop(true)
+		testing.expect(t, strings.contains(index(home), `"again":"claude --dangerously-skip-permissions --resume ` + NOW + `","again_quit":false`), index(home))
+		for _ in 0 ..< 200 do if posix.kill(posix.pid_t(first), posix.Signal(0)) == .OK do time.sleep(10 * time.Millisecond)
+		g_dterm_boot_override = 2000
+		launch(t, home, sock, state, late = 300)
+		for _ in 0 ..< 100 do if len(started(home)) < 2 || pid_of() == 0 do frames(50)
+		sc_shot("restart")
+		if !testing.expect_value(t, len(started(home)), 2) do return
+		testing.expect_value(t, started(home)[1], "--dangerously-skip-permissions --resume " + NOW)
+		testing.expect(t, strings.contains(text(), "Restored after your Mac restarted"), "above it, what was there")
+
+		// Restart 2: it was quit a while before.
+		_ = posix.kill(posix.pid_t(pid_of()), .SIGTERM)
+		for _ in 0 ..< 100 do if !strings.contains(index(home), `"again_quit":true`) do frames(50)
+		testing.expect(t, strings.contains(index(home), `"again_quit":true`), index(home))
+		// Another one starts in the same shell and has no message yet: the one that was quit does not pass for it.
+		_ = os.remove(fmt.tprintf("%s/projects/%s/%s.jsonl", g_dup_claude_home, dup_claude_project_dir(folder), NOW))
+		if ts := row_term(&g_app, &g_app.agents[g_app.active_agent]); ts != nil do term_write_str(ts, "claude\r")
+		for _ in 0 ..< 100 do if pid_of() == 0 do frames(50)
+		frames(700)
+		testing.expect(t, strings.contains(index(home), `"again_quit":true`), index(home))
+		_ = posix.kill(posix.pid_t(pid_of()), .SIGTERM)
+		frames(700)
+		runs := len(started(home))
+		for x in g_dterm.terms do x.again.quit_ms -= 60_000
+		quit_app()
+		dterm_service_stop(true)
+		g_dterm_boot_override = 3000
+		launch(t, home, sock, state)
+		frames(1200)
+		sc_shot("restart-quit")
+		testing.expect_value(t, len(started(home)), runs)
+		after := text()
+		if i := strings.last_index(after, "Restored after"); testing.expect(t, i >= 0, after) do testing.expect(t, strings.contains(after[i:], "claude --dangerously-skip-permissions --resume " + NOW), after[i:])
+	})
+}
