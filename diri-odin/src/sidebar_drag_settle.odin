@@ -21,6 +21,7 @@ sb_settle_target :: proc(app: ^App_State, sg: ^Sidebar_Geom, d: ^Sidebar_Drag_St
 		// Just un-settled: its old row under Closed is still laid out until the next rebuild.
 		if shelf := sg.sbg.closed_r; listed && app.sbg.closed_open && rr.y >= shelf.y && !sbg_settled_now(app, d.src_idx) do listed = false
 		if listed do return rr.x, rr.y, true
+		if r, in_folder := folder_drop_landing(app, sg, d.src_idx); in_folder do return r.x, r.y, true // folder_drop.odin
 		if grp := app.agents[d.src_idx].group; grp >= 0 && grp < sg.group_count && sg.sbg.folder_vis[grp] {
 			return sg.group_hdr_r[grp].x, sg.group_hdr_r[grp].y, true
 		}

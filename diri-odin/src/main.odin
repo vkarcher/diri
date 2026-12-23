@@ -297,6 +297,7 @@ Cmd_Item_Kind :: enum {
 	Schedule,         // schedules_ui.odin
 	Restart_Update,   // update_ready.odin
 	Resume_Conversation, // ccp_account.odin
+	New_Sidebar_Folder, // project_sections.odin
 	Whats_New,        // whats_new.odin
 	Check_Updates,    // opens Settings > About and checks, like the app menu's item (update_row.odin)
 	Rename_Session,   // session_rename.odin
@@ -3323,6 +3324,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	n = privacy_cmd_append(app, query, out, n) // privacy_mode.odin
 	n = canvas_cmd_append(app, query, out, n) // canvas_menu.odin
 	n = resume_cmd_append(app, query, out, n) // resume_by_id.odin
+	n = psec_cmd_append(app, query, out, n) // project_sections.odin
 	if lbl := tr(app.locale, .Update_Restart); update_staged() && contains_ci(lbl, query) && n < len(out) {
 		out[n] = Cmd_Entry{kind = .Restart_Update, agent_idx = -1, label = lbl}
 		n += 1
@@ -3378,6 +3380,8 @@ execute_command :: proc(app: ^App_State, entry: Cmd_Entry, dlg_r, settings_r: Re
 	switch entry.kind {
 	case .Resume_Conversation:
 		resume_open(app) // resume_by_id.odin
+	case .New_Sidebar_Folder:
+		psec_new(app) // project_sections.odin
 	case .Rename_Session:
 		_ = rename_start(app, app.active_agent)
 	case .New_Chat:
@@ -3946,7 +3950,7 @@ draw_sidebar_contents :: proc(
 				if row.r.y + row.r.h < vp_top || row.r.y > vp_bot do continue
 				draw_plus_icon(dl, icon_cx, mid_y, th.text_muted, 4.5)
 				draw_text_ellipsized(dl, tr(app.locale, .New_Row), txt_x, row.r, txt_max, sm.body_pt - 0.5, th.text_secondary, .Regular)
-				tip(Rect{row.r.x, row.r.y, sg.sbg.sched_r.w > 0 ? sg.sbg.sched_r.x - row.r.x : sg.sbg.scope_r.w > 0 ? sg.sbg.scope_r.x - row.r.x : row.r.w, row.r.h}, tr(app.locale, .Tip_New_Session), keys_symbols(.Session_New), 0, blocked || is_floating)
+				tip(Rect{row.r.x, row.r.y, sg.sbg.psec_new_r.w > 0 ? sg.sbg.psec_new_r.x - row.r.x : sg.sbg.sched_r.w > 0 ? sg.sbg.sched_r.x - row.r.x : sg.sbg.scope_r.w > 0 ? sg.sbg.scope_r.x - row.r.x : row.r.w, row.r.h}, tr(app.locale, .Tip_New_Session), keys_symbols(.Session_New), 0, blocked || is_floating)
 			case .Agent:
 				// A first run: rows show top to bottom as the ribbon passes (welcome_arrive.odin).
 				ra := arrive_row_alpha(row.agent_idx, row.agent_idx >= 0 && row.agent_idx < app.agent_count ? app.agents[row.agent_idx].group : -1, icon_cx, mid_y, row.r.y + row.r.h > vp_top && row.r.y < vp_bot)
@@ -6993,6 +6997,7 @@ app_frame :: proc "c" (
 	anim |= scrollbar_step(active_sg.list_vp_r, &g_app.sidebar_scroll, sb_blocked ? LAYER_AWAY : sb_mx, sb_blocked ? LAYER_AWAY : sb_my, dt)
 	if sb_hit && rect_contains(active_sg.sbg.scope_r, sb_mx, sb_my) do sb_hit_r = active_sg.sbg.scope_r // project filter button
 	if sb_hit && rect_contains(active_sg.sbg.sched_r, sb_mx, sb_my) do sb_hit_r = active_sg.sbg.sched_r // sched_button.odin
+	if sb_hit && rect_contains(active_sg.sbg.psec_new_r, sb_mx, sb_my) do sb_hit_r = active_sg.sbg.psec_new_r // project_sections.odin
 	fluid_hover_target(&g_app.sb_hover, sb_hit_r, sb_hit)
 	anim |= fluid_hover_step(&g_app.sb_hover, dt)
 
@@ -8112,6 +8117,8 @@ app_frame :: proc "c" (
 						tui_agent_icon_draw(&dl, e.tui_agent, icx, icy, icol, &th)
 					case .Open_Folder:
 						draw_ui_icon(&dl, .Folder, icx, icy, 13.0, icol)
+					case .New_Sidebar_Folder:
+						draw_ui_icon(&dl, .Folder_Plus, icx, icy, 13.0, icol)
 					case .Connect_Host:
 						draw_ui_icon(&dl, .Server, icx, icy, 13.0, icol)
 					case .Toggle_Privacy_Mode:

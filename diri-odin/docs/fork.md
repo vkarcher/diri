@@ -7,7 +7,7 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Feature | File |
 | --- | --- |
 | Profiles (Pro, Perso, ...), swipe, ⌃1 to ⌃9, notice when another profile needs you | `src/profiles.odin` |
-| Sidebar folders, tints, order by hand | `src/project_sections.odin`, `src/folder_tint.odin` |
+| Sidebar folders: made from nothing, tints, order by hand, sessions dragged in and out | `src/project_sections.odin`, `src/folder_tint.odin`, `src/folder_drop.odin` |
 | Claude account (ccp) in the footer, Claude started under it in terminals and chats | `src/ccp_account.odin` |
 | ccp's accounts read and changed through its commands; what a failure means | `src/ccp_manage.odin` |
 | Settings › Accounts for ccp, and the card that says why a change failed | `src/ccp_settings.odin` |

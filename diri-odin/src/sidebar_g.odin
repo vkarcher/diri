@@ -483,6 +483,7 @@ sbg_rebuild :: proc(app: ^App_State, now: i64) {
 			p = int(c.parent[p])
 		}
 	}
+	psec_claim(app) // project_sections.odin: sessions without a project that a folder holds
 	prof_filter(app) // profiles.odin: only the active profile's rows
 
 	keys: [MAX_AGENTS]Sbg_Key

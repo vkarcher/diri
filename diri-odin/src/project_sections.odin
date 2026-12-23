@@ -189,7 +189,9 @@ psec_list_find_session :: proc(list: []Proj_Section, id: string) -> int {
 
 // The folder session `idx` is listed in, -1 = none; `own` when its id is placed there by hand.
 psec_of_agent :: proc(app: ^App_State, idx: int) -> (si: int, own: bool) {
-	if id := agent_id(&app.agents[idx]); len(id) > 0 {
+	if to, held := folder_drop_of(app, idx); held { // folder_drop.odin
+		if to >= 0 do return to, true
+	} else if id := agent_id(&app.agents[idx]); len(id) > 0 {
 		if si = psec_list_find_session(g_psec[:], id); si >= 0 do return si, true
 	}
 	return psec_of_group(app, app.agents[idx].group), false
@@ -231,7 +233,7 @@ psec_move :: proc(app: ^App_State, grp, si: int) {
 	context.allocator = runtime.heap_allocator()
 	for &s in g_psec do psec_drop(&s.paths, key)
 	if si >= 0 do append(&g_psec[si].paths, strings.clone(key))
-	psec_prune(app)
+	psec_changed(app)
 }
 
 // Puts session `idx` in folder `si` by hand (-1 = back to its project's folder).
@@ -241,7 +243,7 @@ psec_move_session :: proc(app: ^App_State, idx, si: int) {
 	context.allocator = runtime.heap_allocator()
 	for &s in g_psec do psec_drop(&s.sessions, id)
 	if shown, _ := psec_shown_folder(app, idx); si >= 0 && si != shown && len(id) > 0 do append(&g_psec[si].sessions, strings.clone(id))
-	psec_prune(app)
+	psec_changed(app)
 }
 
 // Session `new` takes `old`'s place in the folders (session_swap.odin).
@@ -262,9 +264,14 @@ psec_set_order :: proc(app: ^App_State, si: int, ids: []string) {
 	if si < 0 || si >= len(g_psec) do return
 	context.allocator = runtime.heap_allocator()
 	s := &g_psec[si]
-	for p in s.order do delete(p)
-	clear(&s.order)
+	old := s.order
+	s.order = {}
 	for id in ids do append(&s.order, strings.clone(id))
+	for id in old { // the ones a folded folder hid from the drag stay in their order, after those
+		if !slice.contains(ids, id) && find_agent_idx_by_id(app, id) >= 0 do append(&s.order, id)
+		else do delete(id)
+	}
+	delete(old)
 	psec_changed(app)
 }
 
@@ -274,16 +281,6 @@ psec_drop :: proc(list: ^[dynamic]string, key: string) {
 		delete(list[k])
 		ordered_remove(list, k)
 	}
-}
-
-// Drops folders left with nothing (no header would list them), then saves.
-@(private = "file")
-psec_prune :: proc(app: ^App_State) {
-	for i := len(g_psec) - 1; i >= 0; i -= 1 do if len(g_psec[i].paths) == 0 && len(g_psec[i].sessions) == 0 {
-		psec_free(&g_psec[i])
-		ordered_remove(&g_psec, i)
-	}
-	psec_changed(app)
 }
 
 // Renames folder `si`; an empty name keeps the old one.
@@ -309,29 +306,69 @@ psec_neighbor :: proc(app: ^App_State, grp, dir: int) -> int {
 	return -1
 }
 
-// A new folder holding project `grp` (or only session `idx` when given), named after the disk
-// folder the project sits in ("Work" for ~/Work/site), with its name open for editing.
-psec_new :: proc(app: ^App_State, grp: int, idx := -1) {
-	key := psec_group_key(app, grp)
-	if len(key) == 0 || len(g_psec) >= PSEC_MAX do return
-	n0 := len(g_psec)
-	name := filepath.base(filepath.dir(key))
-	if len(name) == 0 || name == "/" || name == "." do name = filepath.base(key)
+// The folder next to `si` (dir -1 above, 1 below) in its profile, or -1.
+psec_beside :: proc(si, dir: int) -> int {
+	for i := si + dir; i >= 0 && i < len(g_psec); i += dir do if prof_of_folder(i) == prof_of_folder(si) do return i
+	return -1
+}
+
+// Folder `si` trades places with the one above (dir -1) or below (dir 1).
+psec_shift :: proc(app: ^App_State, si, dir: int) {
+	if si < 0 || si >= len(g_psec) do return
+	to := psec_beside(si, dir)
+	if to < 0 do return
+	slice.swap(g_psec[:], si, to)
+	psec_changed(app)
+}
+
+// A new folder in the profile shown, with its name open for editing: empty, or holding session `idx`, else
+// project `grp`. Named after the disk folder the project sits in ("Work" for ~/Work/site) when there is one.
+psec_new :: proc(app: ^App_State, grp := -1, idx := -1) {
+	if len(g_psec) >= PSEC_MAX do return
+	name := PSEC_STRINGS[app.locale][.New_Section]
+	if key := psec_group_key(app, grp); len(key) > 0 {
+		name = filepath.base(filepath.dir(key))
+		if len(name) == 0 || name == "/" || name == "." do name = filepath.base(key)
+	}
 	context.allocator = runtime.heap_allocator()
+	si := len(g_psec)
 	append(&g_psec, Proj_Section{name = strings.clone(clip_utf8(name, PSEC_NAME_MAX)), profile = strings.clone(prof_name(g_prof.active))})
 	if idx >= 0 {
-		psec_move_session(app, idx, len(g_psec) - 1) // prunes the new folder if the session couldn't move
+		psec_move_session(app, idx, si)
+	} else if len(psec_group_key(app, grp)) > 0 {
+		psec_move(app, grp, si)
 	} else {
-		psec_move(app, grp, len(g_psec) - 1)
+		if app.sbg.scope_len > 0 do sbg_set_scope(app, -1) // the filter hides empty folders
+		psec_changed(app)
 	}
-	if len(g_psec) == n0 + 1 do rename_start_folder(app, n0) // still there: the session or project moved in
+	rename_start_folder(app, si)
+}
+
+// A terminal in folder `si`, started in the folder's first project, else in the home folder.
+psec_new_terminal :: proc(app: ^App_State, si: int) {
+	if si < 0 || si >= len(g_psec) do return
+	grp := -1
+	for g in 0 ..< app.group_count do if psec_of_group(app, g) == si {
+		grp = g
+		break
+	}
+	idx := create_terminal_session(app, grp)
+	if idx < 0 do return
+	if app.sbg.scope_len > 0 && app.sbg.scope != grp + 1 do sbg_set_scope(app, -1) // the filter would hide it
+	app.sbg.parent[idx] = -1 // still the one of the row that was there
+	psec_move_session(app, idx, si)
+}
+
+// Whether session `idx` is listed where a folder can hold it: pinned and closed ones have lists of their own.
+psec_can_hold :: proc(app: ^App_State, idx: int) -> bool {
+	return len(agent_id(&app.agents[idx])) > 0 && (app.sbg.section[idx] == .Active || app.sbg.section[idx] == .Ungrouped)
 }
 
 // Session row menu: the other folders to move it to, or a new one.
 psec_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	// Room kept for what follows: Snooze, Settle, a move to another Mac, Unsplit, Close.
 	ROOM :: FORK_MENU_MAX - 5
-	if app.sbg.section[idx] != .Active || len(agent_id(&app.agents[idx])) == 0 do return
+	if !psec_can_hold(app, idx) do return
 	cur, own := psec_shown_folder(app, idx)
 	psec_move_to_items(app, cur, ROOM - 1, out, n)
 	grp := app.agents[idx].group
@@ -343,7 +380,7 @@ psec_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ct
 		// The project put it here: take the whole project out, the only way back for its sessions.
 		out[n^] = Ctx_Menu_Item{.Move_To_Section, fmt.tprintf(PSEC_STRINGS[app.locale][.Project_Out], group_label(&app.groups[grp], app.locale)), false, PSEC_PROJECT_OUT}
 		n^ += 1
-	} else if cur < 0 && len(g_psec) < PSEC_MAX && len(psec_group_key(app, grp)) > 0 {
+	} else if cur < 0 && len(g_psec) < PSEC_MAX {
 		out[n^] = Ctx_Menu_Item{.New_Section, PSEC_STRINGS[app.locale][.New_Section], false, 0}
 		n^ += 1
 	}
@@ -370,12 +407,22 @@ psec_move_to_items :: proc(app: ^App_State, skip, limit: int, out: ^[CTX_MENU_MA
 	}
 }
 
-// Folder header menu: rename, its colour, the other profiles, then remove.
+// Folder header menu: rename, its colour, a terminal in it, its place, the other profiles, then remove.
 psec_folder_ctx_items :: proc(app: ^App_State, si: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	out[n^] = Ctx_Menu_Item{.Rename_Section, tr(app.locale, .Ctx_Rename), false, 0}
 	n^ += 1
 	out[n^] = Ctx_Menu_Item{.Set_Section_Tint, "", false, 0} // drawn as swatches (folder_tint.odin)
 	n^ += 1
+	out[n^] = Ctx_Menu_Item{.New_Terminal, tr(app.locale, .Ctx_New_Terminal), false, 0}
+	n^ += 1
+	if psec_beside(si, -1) >= 0 {
+		out[n^] = Ctx_Menu_Item{.Move_Up, tr(app.locale, .Ctx_Move_Up), false, 0}
+		n^ += 1
+	}
+	if psec_beside(si, 1) >= 0 {
+		out[n^] = Ctx_Menu_Item{.Move_Down, tr(app.locale, .Ctx_Move_Down), false, 0}
+		n^ += 1
+	}
 	prof_ctx_items(app, .Section_To_Profile, out, n) // profiles.odin
 	out[n^] = Ctx_Menu_Item{.Remove_Section, PSEC_STRINGS[app.locale][.Remove_Section], false, 0}
 	n^ += 1
@@ -454,6 +501,8 @@ Psec_Geom :: struct {
 	psec_r:  [PSEC_MAX]Rect, // headers
 	psec_n:  [PSEC_MAX]i32,  // sessions a folded folder puts away
 	psec_bg: [PSEC_MAX]Rect, // the folder's whole block, behind its tint
+	psec_hint: [PSEC_MAX]Rect, // where an empty folder says how to fill it
+	psec_new_r: Rect, // the New folder button, on the New row
 }
 
 // Position of session `id` in the order being dragged.
@@ -462,6 +511,19 @@ psec_live_pos :: proc(app: ^App_State, id: string) -> (int, bool) {
 	o := &app.sbg.order
 	for k in 0 ..< o.n do if sbsel_id_str(&o.ids[k]) == id do return k, true
 	return 0, false
+}
+
+// sbg_rebuild, once parents are known: a session without a project is listed with the active ones when a
+// folder holds it, apart from the parent it was opened by.
+psec_claim :: proc(app: ^App_State) {
+	if len(g_psec) == 0 do return
+	c := &app.sbg
+	for i in 0 ..< min(app.agent_count, MAX_AGENTS) do if c.section[i] == .Ungrouped {
+		si, own := psec_shown_folder(app, i)
+		if si < 0 do continue
+		c.section[i] = .Active
+		if own do c.parent[i] = -1
+	}
 }
 
 // sbg_rebuild, before the projects are counted: moves the rows of folders before the other active ones,
@@ -523,13 +585,14 @@ psec_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, keeps: 
 	c := &app.sbg
 	g := &sg.sbg
 	y := y_in
+	if len(g_psec) < PSEC_MAX do g.psec_new_r = sched_button_rect_for(g.sched_r.w > 0 ? g.sched_r : g.scope_r, true) // left of the New row's other buttons
 	for si in 0 ..< len(g_psec) {
 		if prof_of_folder(si) != g_prof.active do continue // profiles.odin
 		at, rn := int(c.psec[si][0]), int(c.psec[si][1])
 		y0 := y
 		y += prev_folder^ ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
 		top := y
-		if c.scope != 0 && rn == 0 && !(psec_of_group(app, c.scope - 1) == si && home_draft_shows_folder(app, c.scope - 1)) {
+		if c.scope != 0 && rn == 0 && !(g_folder_drop.on && g_folder_drop.home == si) && !(psec_of_group(app, c.scope - 1) == si && home_draft_shows_folder(app, c.scope - 1)) {
 			y = y0 // the filter shows another project: no empty header
 			continue
 		}
@@ -540,8 +603,12 @@ psec_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, keeps: 
 		for grp in 0 ..< sg.group_count do if psec_of_group(app, grp) == si {
 			if !folded || home_draft_shows_folder(app, grp) do y = home_draft_emit_row(app, sg, grp, false, inner_x, inner_w, y, row_h, row_step)
 		}
+		drafts := y > top + SBG_SHELF_H + 2
+		others := 0
 		for it in c.items[at:at + rn] {
-			if folded && c.scope == 0 && !keeps(app, int(it.idx), prev) {
+			_, held := folder_drop_of(app, int(it.idx))
+			if !held do others += 1
+			if folded && c.scope == 0 && !held && !keeps(app, int(it.idx), prev) {
 				g.psec_n[si] += 1
 				continue
 			}
@@ -549,14 +616,24 @@ psec_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, keeps: 
 			emit(app, sg, emitted, it, false, inner_x, inner_w, &y, row_h, row_step, top_y, scroll)
 			if sg.row_count > rc do g.meta[rc].boxed = true
 		}
+		// An empty folder says how to fill it. The line keeps its room until a session dragged in is let go,
+		// and has none until one dragged out is, so what is under the pointer stays there.
+		if !folded && others == 0 && !drafts && !(g_folder_drop.on && g_folder_drop.home == si) {
+			if rn == 0 do g.psec_hint[si] = Rect{inner_x, y, inner_w, row_h}
+			y += row_step
+		}
 		y += 4
 		g.psec_bg[si] = Rect{inner_x, top - 2, inner_w, y - top + 2}
 	}
 	return y
 }
 
-// A click on a folder's header folds or unfolds it.
+// A click on a folder's header folds or unfolds it; one on the New folder button makes one.
 psec_handle_click :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool {
+	if rect_contains(sg.sbg.psec_new_r, x, y) {
+		psec_new(app)
+		return true
+	}
 	for si in 0 ..< len(g_psec) do if rect_contains(sg.sbg.psec_r[si], x, y) {
 		psec_toggle(app, si)
 		return true
@@ -567,9 +644,17 @@ psec_handle_click :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool
 // Folder headers: the tint behind the block, name, count when folded, chevron.
 psec_draw_headers :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: ^Theme, mx, my: f32, hov_ok: bool, lbl_pt, vp_top, vp_bot: f32) {
 	g := &sg.sbg
+	if r := g.psec_new_r; r.w > 0 && r.y + r.h >= vp_top && r.y <= vp_bot {
+		h := hov_ok && rect_contains(r, mx, my)
+		draw_ui_icon(dl, .Folder_Plus, r.x + r.w * 0.5, r.y + r.h * 0.5, 13.0, h ? th.text_secondary : th.text_muted)
+		tip_hov(h, r, PSEC_STRINGS[app.locale][.New_Section])
+	}
 	for si in 0 ..< len(g_psec) {
 		tint := tint_shown(app, si) // folder_tint.odin
 		if b := g.psec_bg[si]; tint > 0 && b.y < vp_bot && b.y + b.h > vp_top do draw_rect(dl, b, psec_tint_color(tint, th.dark ? 0.16 : 0.18), 10.0)
+		if e := g.psec_hint[si]; e.w > 0 && e.y + e.h >= vp_top && e.y <= vp_bot {
+			draw_text_ellipsized(dl, PSEC_STRINGS[app.locale][.Empty], e.x + 12, e, max(0, e.w - 24), lbl_pt, th.text_muted, .Regular)
+		}
 		r := g.psec_r[si]
 		if r.w <= 0 || r.y + r.h < vp_top || r.y > vp_bot do continue
 		if g_rename.on && g_rename.folder == si + 1 { // session_rename.odin: the name being edited
@@ -615,6 +700,14 @@ psec_drop_order :: proc(app: ^App_State) -> bool {
 	return true
 }
 
+// ⌘K: New folder.
+psec_cmd_append :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entry, n: int) -> int {
+	lbl := PSEC_STRINGS[app.locale][.New_Section]
+	if n >= len(out) || len(g_psec) >= PSEC_MAX || !contains_ci(lbl, query) do return n
+	out[n] = Cmd_Entry{kind = .New_Sidebar_Folder, agent_idx = -1, label = lbl}
+	return n + 1
+}
+
 // ── Words ────────────────────────────────────────────────────────────────────
 
 Psec_Str :: enum {
@@ -623,12 +716,13 @@ Psec_Str :: enum {
 	Remove_Section,
 	No_Tint,
 	Project_Out,
+	Empty,
 }
 
 PSEC_STRINGS := [Locale][Psec_Str]string {
-	.EN = {.New_Section = "New folder", .Out_Of_Section = "Remove from folder", .Remove_Section = "Remove folder", .No_Tint = "No color", .Project_Out = "Remove %s from folder"},
-	.ES = {.New_Section = "Nueva carpeta", .Out_Of_Section = "Quitar de la carpeta", .Remove_Section = "Quitar carpeta", .No_Tint = "Sin color", .Project_Out = "Quitar %s de la carpeta"},
-	.ZH = {.New_Section = "新建文件夹", .Out_Of_Section = "移出文件夹", .Remove_Section = "移除文件夹", .No_Tint = "无颜色", .Project_Out = "将%s移出文件夹"},
+	.EN = {.New_Section = "New folder", .Out_Of_Section = "Remove from folder", .Remove_Section = "Remove folder", .No_Tint = "No color", .Project_Out = "Remove %s from folder", .Empty = "Drag a session here"},
+	.ES = {.New_Section = "Nueva carpeta", .Out_Of_Section = "Quitar de la carpeta", .Remove_Section = "Quitar carpeta", .No_Tint = "Sin color", .Project_Out = "Quitar %s de la carpeta", .Empty = "Arrastra una sesión aquí"},
+	.ZH = {.New_Section = "新建文件夹", .Out_Of_Section = "移出文件夹", .Remove_Section = "移除文件夹", .No_Tint = "无颜色", .Project_Out = "将%s移出文件夹", .Empty = "将会话拖到这里"},
 }
 
 PSEC_TINT_NAMES := [Locale][9]string {

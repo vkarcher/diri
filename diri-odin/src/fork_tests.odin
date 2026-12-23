@@ -30,6 +30,7 @@ fk_clear :: proc() {
 	delete(g_prof.pending, h)
 	g_prof, g_prof_swipe, g_prof_notice, g_ccp, g_ccpp, g_ccpn, g_resume = {}, {}, {}, {}, {}, {}, {}
 	g_rename = {}
+	g_folder_drop = {}
 }
 
 // Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
@@ -337,6 +338,170 @@ test_fork_folders :: proc(t: ^testing.T) {
 		listed := 0
 		for a in g_app.agents[:g_app.agent_count] do if !a.archived do listed += 1
 		testing.expect_value(t, listed, 8) // nothing closed
+	})
+}
+
+// A folder made from nothing, from each place that offers it, then filled and emptied by dragging a session
+// that has no project. An empty folder stays.
+@(test)
+test_fork_folder_from_nothing :: proc(t: ^testing.T) {
+	fk_run(t, "fork-folder-new", proc(t: ^testing.T) {
+		mid :: proc(r: Rect) -> (x, y: f32) {return r.x + r.w * 0.5, r.y + r.h * 0.5}
+		alone := find_agent_idx_by_id(&g_app, "s-a")
+		g_app.agents[alone].group = -1 // as a terminal opened outside any project
+		sbg_mark_dirty(&g_app, false)
+		sc_settle(6)
+		testing.expect_value(t, sc_rows(), "abcdefgh")
+
+		sg := sc_geom()
+		b := sg.sbg.psec_new_r
+		testing.expect(t, b.w > 0 && b.x + b.w <= sg.sbg.scope_r.x && !rect_contains(sg.sbg.sched_r, b.x + 1, b.y + 1), "left of the filter")
+		fk_press(mid(b))
+		if !testing.expect(t, len(g_psec) == 1 && fork_rename_on(), "one press makes it, its name ready to type") do return
+		testing.expect_value(t, sc_open(), "a") // and starts no session
+		fk_type_name("Clients")
+		testing.expect(t, g_psec[0].name == "Clients" && g_psec[0].profile == "Perso")
+		sg = sc_geom()
+		testing.expect(t, sg.sbg.psec_r[0].w > 0 && sg.sbg.psec_hint[0].w > 0, "listed while empty")
+		sc_shot("folder_empty")
+		g_app.dark_mode = false
+		sc_settle(20)
+		sc_shot("folder_empty_light")
+		g_app.dark_mode = true
+
+		// The empty space below the list, and ⌘K.
+		last := sg.group_end_y[1]
+		fk_press(sg.list_vp_r.x + 80, last + 60, right = true)
+		sc_shot("folder_space_menu")
+		fk_pick(t, .New_Section)
+		sc_key(.Escape) // the name proposed is kept
+		testing.expect(t, len(g_psec) == 2 && g_psec[1].name == "New folder")
+		out: [48]Cmd_Entry
+		found := 0
+		for e in out[:build_command_entries(&g_app, "new fold", &out)] do if e.kind == .New_Sidebar_Folder do found += 1
+		testing.expect_value(t, found, 1)
+
+		// The session without a project goes in by dragging it over the empty folder; the list shows it there at once.
+		x, y := sc_at("s-a")
+		_, y1 := mid(sc_geom().sbg.psec_hint[0])
+		sc_frame(Event{kind = .Mouse_Move, x = x, y = y})
+		sc_frame(Event{kind = .Mouse_Down, x = x, y = y, key = Key_Code(1)})
+		for k in 1 ..= 12 do sc_frame(Event{kind = .Mouse_Move, x = x, y = y + (y1 - y) * f32(k) / 12})
+		sc_settle(6)
+		sc_shot("folder_drag")
+		sg = sc_geom()
+		testing.expect(t, sg.sbg.psec_hint[0].w == 0 && len(g_psec[0].sessions) == 0, "shown there, not kept yet")
+		sc_frame(Event{kind = .Mouse_Up, x = x, y = y1})
+		sc_settle(40)
+		testing.expect(t, slice.equal(g_psec[0].sessions[:], []string{"s-a"}))
+		testing.expect_value(t, sc_rows(), "abcdefgh")
+		testing.expect(t, !g_folder_drop.on)
+
+		// One of a project goes in too, at the place it is let go.
+		x, y = sc_at("s-c")
+		_, y1 = sc_at("s-a")
+		fk_drag(x, y, y1 - y - 8)
+		testing.expect_value(t, sc_rows(), "cabdefgh")
+		testing.expect(t, slice.equal(g_psec[0].order[:], []string{"s-c", "s-a"}))
+		sc_shot("folder_filled")
+
+		// Out again, below the folders. Its project takes it back; the one without goes above them.
+		x, y = sc_at("s-c")
+		_, y1 = sc_at("s-e")
+		fk_drag(x, y, y1 - y)
+		testing.expect(t, slice.equal(g_psec[0].sessions[:], []string{"s-a"}))
+		x, y = sc_at("s-a")
+		_, y1 = sc_at("s-e")
+		fk_drag(x, y, y1 - y)
+		testing.expect(t, len(g_psec) == 2 && len(g_psec[0].sessions) == 0, "the empty folder stays")
+		testing.expect(t, strings.has_prefix(sc_rows(), "a"), "back where the ones without a project are")
+
+		// Folded, a folder takes it on its header.
+		hr := sc_geom().sbg.psec_r[0]
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5)
+		x, y = sc_at("s-b")
+		fk_drag(x, y, hr.y + hr.h * 0.5 - y)
+		testing.expect(t, slice.equal(g_psec[0].sessions[:], []string{"s-b"}))
+		testing.expect_value(t, sc_geom().sbg.psec_n[0], 1)
+		hr = sc_geom().sbg.psec_r[0]
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5)
+
+		// Let go in the workspace, nothing moves.
+		x, y = sc_at("s-d")
+		_, y1 = sc_at("s-b")
+		sc_frame(Event{kind = .Mouse_Move, x = x, y = y})
+		sc_frame(Event{kind = .Mouse_Down, x = x, y = y, key = Key_Code(1)})
+		for k in 1 ..= 8 do sc_frame(Event{kind = .Mouse_Move, x = x, y = y + (y1 - y) * f32(k) / 8})
+		testing.expect(t, g_folder_drop.on)
+		for k in 1 ..= 8 do sc_frame(Event{kind = .Mouse_Move, x = x + 60 * f32(k), y = y1})
+		testing.expect(t, !g_folder_drop.on)
+		for k in 1 ..= 8 do sc_frame(Event{kind = .Mouse_Move, x = x + 480, y = y1 - 200 * f32(k)}) // off the window
+		sc_frame(Event{kind = .Mouse_Up, x = x + 480, y = y1 - 1600})
+		sc_settle(40)
+		testing.expect(t, slice.equal(g_psec[0].sessions[:], []string{"s-b"}))
+
+		// Its place is kept where the list shows it, even when it was already the place it would have; and a
+		// folded folder keeps the order of the rows it hides.
+		psec_move_session(&g_app, find_agent_idx_by_id(&g_app, "s-b"), -1)
+		psec_move(&g_app, 0, 0) // b to f, by their project
+		sc_settle(12)
+		x, y = sc_at("s-g")
+		_, y1 = sc_at("s-f")
+		fk_drag(x, y, y1 - y + 12)
+		testing.expect(t, slice.equal(g_psec[0].sessions[:], []string{"s-g"}))
+		testing.expect_value(t, sc_rows(), "abcdefgh")
+		psec_move_session(&g_app, find_agent_idx_by_id(&g_app, "s-g"), -1)
+		psec_move(&g_app, 0, -1)
+		psec_move(&g_app, 1, 0) // g and h
+		psec_move_session(&g_app, find_agent_idx_by_id(&g_app, "s-d"), 0)
+		psec_set_order(&g_app, 0, []string{"s-h", "s-g", "s-d"})
+		psec_toggle(&g_app, 0)
+		sc_settle(12)
+		x, y = sc_at("s-c")
+		fk_drag(x, y, hr.y + hr.h * 0.5 - y)
+		psec_toggle(&g_app, 0)
+		sc_settle(12)
+		in_order := 0
+		for id in g_psec[0].order do if (id == "s-h" && in_order == 0) || (id == "s-g" && in_order == 1) || (id == "s-d" && in_order == 2) do in_order += 1
+		testing.expect_value(t, in_order, 3)
+		for id in ([]string{"s-c", "s-d"}) do psec_move_session(&g_app, find_agent_idx_by_id(&g_app, id), -1)
+		psec_move(&g_app, 1, -1)
+		sc_settle(12)
+
+		// A drag that ended on Closed has cleared sb_drag, whose row is then the first session: it isn't held.
+		g_folder_drop = {on = true, si = 0, home = -1}
+		at0, held0 := folder_drop_of(&g_app, 0)
+		testing.expect(t, at0 == -1 && !held0, "no drag, nothing held")
+		g_folder_drop = {}
+
+		// The Search and New rows have no menu.
+		for row in sg.rows[:sg.row_count] do if row.kind == .Search || row.kind == .New_Chat {
+			fk_press(row.r.x + 40, row.r.y + row.r.h * 0.5, right = true)
+			testing.expect_value(t, g_app.beh.overlay_count, 0)
+		}
+
+		// Its menu: folders trade places, and a session without a project gets a folder of its own.
+		hr = sc_geom().sbg.psec_r[0]
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+		sc_shot("folder_menu")
+		fk_pick(t, .Move_Down)
+		testing.expect(t, g_psec[0].name == "New folder" && g_psec[1].name == "Clients")
+		x, y = sc_at("s-a")
+		fk_press(x, y, right = true)
+		sc_shot("session_menu_folders")
+		fk_pick(t, .New_Section)
+		fk_type_name("Tools")
+		testing.expect(t, len(g_psec) == 3 && g_psec[2].name == "Tools" && slice.equal(g_psec[2].sessions[:], []string{"s-a"}))
+
+		// A terminal opened from a folder's menu is in that folder.
+		hr = sc_geom().sbg.psec_r[0]
+		rows := g_app.agent_count
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+		fk_pick(t, .New_Terminal)
+		if !testing.expect_value(t, g_app.agent_count, rows + 1) do return
+		idx := g_app.active_agent
+		defer close_session_at(&g_app, idx, false)
+		testing.expect(t, row_kind(&g_app.agents[idx]) == .Terminal && slice.equal(g_psec[0].sessions[:], []string{agent_id(&g_app.agents[idx])}))
 	})
 }
 

@@ -3,7 +3,7 @@ package diri
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
 // conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, ccp_manage, ccp_settings,
-// term_resume, resume_by_id, session_swap, folder_tint, session_restore.
+// term_resume, resume_by_id, session_swap, folder_tint, folder_drop, session_restore.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 
@@ -33,7 +33,12 @@ fork_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ct
 fork_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item) -> (n: int) {
 	#partial switch app.ctx_menu.target_kind {
 	case .Section:
-		if si := app.ctx_menu.target_idx; si >= 0 && si < len(g_psec) do psec_folder_ctx_items(app, si, out, &n)
+		if si := app.ctx_menu.target_idx; si >= 0 && si < len(g_psec) {
+			psec_folder_ctx_items(app, si, out, &n)
+		} else if si < 0 && len(g_psec) < PSEC_MAX { // the sidebar's empty space
+			out[0] = Ctx_Menu_Item{.New_Section, PSEC_STRINGS[app.locale][.New_Section], false, 0}
+			n = 1
+		}
 	case .Draft:
 		out[0] = Ctx_Menu_Item{.Discard_Draft, tr(app.locale, .Tip_Discard_Draft), true, 0}
 		n = 1
@@ -54,14 +59,19 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		d := act == .Move_Up ? -1 : 1
 		if kind == .Profile do prof_move(app, arg, d)
 		else if kind == .Group do reorder_project_group(app, t, psec_neighbor(app, t, d)) // past the projects listed in folders
+		else if kind == .Section do psec_shift(app, t, d)
 		else do return false
 	case .Move_To_Section:
 		if kind == .Group do psec_move(app, t, arg)
 		else if on_agent && arg == PSEC_PROJECT_OUT do psec_move(app, app.agents[t].group, -1)
 		else if on_agent do psec_move_session(app, t, arg)
 	case .New_Section:
-		if kind == .Group do psec_new(app, t)
+		if kind == .Section do psec_new(app)
+		else if kind == .Group do psec_new(app, t)
 		else if on_agent do psec_new(app, app.agents[t].group, t)
+	case .New_Terminal:
+		if kind != .Section do return false
+		psec_new_terminal(app, t)
 	case .Set_Section_Tint:
 		if kind == .Section do psec_set_tint(app, t, g_tint_at) // folder_tint.odin
 	case .Remove_Section:
@@ -106,7 +116,13 @@ fork_sidebar_ctx_target :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -
 	for row in sg.rows[:sg.row_count] do if row.kind == .Profiles && rect_contains(row.r, x, y) do kind, idx = .Profile, g_prof.active
 	for row in sg.rows[:sg.row_count] do if row.kind == .Draft && rect_contains(row.r, x, y) do kind, idx = .Draft, row.agent_idx
 	for si in 0 ..< len(g_psec) do if rect_contains(sg.sbg.psec_r[si], x, y) do kind, idx = .Section, si
-	if kind == .None do return false
+	for b, si in sg.sbg.psec_hint do if rect_contains(b, x, y) do kind, idx = .Section, si
+	if kind == .None { // upstream's own targets next, then the empty space's menu
+		for row in sg.rows[:sg.row_count] do if rect_contains(row.r, x, y) do return false
+		for grp in 0 ..< sg.group_count do if rect_contains(sg.group_hdr_r[grp], x, y) || rect_contains(sg.sbg.quiet_r[grp], x, y) do return false
+		if sbg_closed_hit(sg, x, y) do return false
+		kind, idx = .Section, -1
+	}
 	g_tint_at = -1 // folder_tint.odin
 	app.ctx_menu = Ctx_Menu_State{target_kind = kind, target_idx = idx, pos_x = x, pos_y = y}
 	return true

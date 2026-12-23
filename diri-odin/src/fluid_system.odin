@@ -1174,6 +1174,7 @@ UI_Icon :: enum i32 {
 	Lock            = 161, // composer_secrets.odin: secure secret to file
 	Eye             = 162, // composer_secrets.odin: reveal secret value
 	Eye_Off         = 163, // privacy_mode.odin / composer_secrets.odin: hide / privacy mode
+	Folder_Plus     = 164, // project_sections.odin: the New folder button
 }
 
 draw_ui_icon :: proc(dl: ^Draw_List, icon: UI_Icon, cx, cy, size_pt: f32, color: Color) {

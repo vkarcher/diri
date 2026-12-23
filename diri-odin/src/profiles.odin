@@ -336,8 +336,9 @@ prof_follow_selection :: proc(app: ^App_State) {
 
 // "Move to <profile>" for every profile but the one shown, at action `act`.
 prof_ctx_items :: proc(app: ^App_State, act: Ctx_Action, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	room := FORK_MENU_MAX - (act == .Section_To_Profile ? 1 : 4) // Remove folder, or Snooze, Unsplit and Close, still follow
 	for name, p in g_prof.names {
-		if p == g_prof.active || n^ >= FORK_MENU_MAX - 4 do continue // Snooze, Unsplit and Close still follow
+		if p == g_prof.active || n^ >= room do continue
 		out[n^] = Ctx_Menu_Item{act, fmt.tprintf(MOVE_STRINGS[app.locale][.Move_To], name), false, p}
 		n^ += 1
 	}
@@ -533,7 +534,7 @@ prof_draw_peer :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sm: Size_Met
 	s.shift = p > act ? w : -w
 	sg := compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r)
 	s.shift = 0
-	sg.sbg.scope_r, sg.sbg.sched_r = {}, {} // on the New row, which stays still and is drawn once
+	sg.sbg.scope_r, sg.sbg.sched_r, sg.sbg.psec_new_r = {}, {}, {} // on the New row, which stays still and is drawn once
 	app.sidebar_scroll.content_h = sg.content_h // its own edge fades
 	old := clip_push(dl, lay.sidebar_clip_r)
 	_, anim = draw_sidebar_contents(dl, &sg, app, th, sm, -1e6, -1e6, true, dt, list_only = true)
