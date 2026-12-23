@@ -3150,7 +3150,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			n += 1
 		}
 		psec_group_ctx_items(app, out, &n) // project_sections.odin: folders
-		if app.group_count > 1 {
+		if app.group_count > 0 { // the last one too (docs/fork.md)
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
 			n += 1
 		}

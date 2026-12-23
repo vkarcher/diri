@@ -196,6 +196,15 @@ prof_of_agent :: proc(app: ^App_State, idx: int) -> int {
 // Whether session `idx` belongs to a profile that is not shown: closing a row must not land there.
 prof_elsewhere :: proc(app: ^App_State, idx: int) -> bool {return prof_enabled() && prof_of_agent(app, idx) != g_prof.active}
 
+// Whether project `grp` has sessions, all of them in profiles that are not shown: its name is not listed here.
+prof_project_elsewhere :: proc(app: ^App_State, grp: int) -> (yes: bool) {
+	for i in 0 ..< app.agent_count do if app.agents[i].group == grp {
+		if !prof_elsewhere(app, i) do return false
+		yes = true
+	}
+	return
+}
+
 // sbg_rebuild, once parents are known: files new sessions under the active profile, hides the other
 // profiles' rows, and keeps each profile's strongest signal for the switch.
 prof_filter :: proc(app: ^App_State) {

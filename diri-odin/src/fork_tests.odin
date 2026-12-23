@@ -1055,3 +1055,39 @@ print "ready\n"; sleep 1 while 1;
 		if i := strings.last_index(after, "Restored after"); testing.expect(t, i >= 0, after) do testing.expect(t, strings.contains(after[i:], "claude --dangerously-skip-permissions --resume " + NOW), after[i:])
 	})
 }
+
+// A project is listed only in the profiles that have its sessions, and the last one can be removed too.
+@(test)
+test_fork_last_project :: proc(t: ^testing.T) {
+	fk_run(t, "fork-last-project", proc(t: ^testing.T) {
+		listed :: proc(grp: int) -> bool {
+			sg := sc_geom()
+			return sg.sbg.folder_vis[grp] || sg.sbg.quiet_r[grp].w > 0
+		}
+		remove :: proc(t: ^testing.T, grp: int) {
+			sg := sc_geom()
+			r := sg.sbg.folder_vis[grp] ? sg.group_hdr_r[grp] : sg.sbg.quiet_r[grp]
+			fk_press(r.x + 40, r.y + r.h * 0.5, right = true)
+			sc_shot(fmt.tprintf("remove-project-%d", grp))
+			fk_pick(t, .Remove_Project)
+			sc_settle(12)
+		}
+		for id in ([]string{"s-g", "s-h"}) do prof_move_session(&g_app, find_agent_idx_by_id(&g_app, id), 0)
+		sc_settle(12)
+		testing.expect(t, listed(0) && !listed(1), "its sessions are all in Pro")
+		prof_go(&g_app, 0)
+		sc_settle(60)
+		testing.expect(t, listed(1) && !listed(0), "and that is where it is listed")
+		prof_go(&g_app, 1)
+		sc_settle(60)
+
+		for i := g_app.agent_count - 1; i >= 0; i -= 1 do if g_app.agents[i].group == 1 do close_session_at(&g_app, i, false)
+		sc_settle(12)
+		testing.expect(t, listed(1), "one with no session at all stays in reach")
+		remove(t, 1)
+		testing.expect_value(t, g_app.group_count, 1)
+		remove(t, 0)
+		sc_shot("no-project")
+		testing.expect(t, g_app.group_count == 0 && g_app.agent_count == 0, "nothing left")
+	})
+}

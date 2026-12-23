@@ -1072,7 +1072,7 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		if psec_of_group(app, grp) >= 0 do continue // project_sections.odin
 		gl := int(c.grp_len[grp])
 		if gl == 0 && c.scope != grp + 1 && !home_draft_shows_folder(app, grp) {
-			quiet += 1
+			if !prof_project_elsewhere(app, grp) do quiet += 1 // profiles.odin
 			continue
 		}
 		// The first project keeps its spacing under New; later ones open with a clear gap, so a header
@@ -1142,7 +1142,7 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		left := c.quiet_all ? quiet : min(quiet, SBG_QUIET_FIRST)
 		g.quiet_more_n = i32(quiet - left)
 		for grp in 0 ..< sg.group_count {
-			if g.folder_vis[grp] || left == 0 || psec_of_group(app, grp) >= 0 do continue
+			if g.folder_vis[grp] || left == 0 || psec_of_group(app, grp) >= 0 || prof_project_elsewhere(app, grp) do continue
 			left -= 1
 			g.quiet_r[grp] = Rect{inner_x, y, inner_w, SBG_FOLDER_H}
 			y += SBG_FOLDER_H
