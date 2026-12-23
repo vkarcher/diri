@@ -32,6 +32,8 @@ fk_clear :: proc() {
 	g_rename = {}
 	g_folder_drop = {}
 	git_history_reset()
+	card_clear(&g_cards)
+	g_card_form = {}
 }
 
 // Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
@@ -1656,5 +1658,168 @@ test_fork_git_history :: proc(t: ^testing.T) {
 			sc_settle(30)
 			sc_shot("git_wide")
 		}
+	})
+}
+
+// Agent cards: made, started, shown again, changed, moved and removed, with their faces on the sessions.
+@(test)
+test_fork_agent_cards :: proc(t: ^testing.T) {
+	testing.expect_value(t, card_line(" hermes -p steve\nrm x\x1b ", 64), "hermes -p steve rm x")
+	fk_run(t, "fork-cards", proc(t: ^testing.T) {
+		home := os.get_env("HOME", context.allocator)
+		shell := os.get_env("SHELL", context.allocator)
+		os.set_env("SHELL", "/bin/bash")
+		defer {os.set_env("SHELL", shell); delete(shell); delete(home)}
+		_ = os.make_directory_all(fmt.tprintf("%s/work", home))
+		_ = os.write_entire_file(fmt.tprintf("%s/.bash_profile", home), transmute([]u8)fmt.tprintf("hermes() {{ echo \"$PWD $*\" >> '%s/started'; }}\n", home))
+		started :: proc(home: string, lines: int) -> string { // once it has that many lines
+			for _ in 0 ..< 500 {
+				b, _ := os.read_entire_file_from_path(fmt.tprintf("%s/started", home), context.temp_allocator)
+				if strings.count(string(b), "\n") >= lines do return string(b)
+				sc_frame()
+				time.sleep(10 * time.Millisecond)
+			}
+			return ""
+		}
+		face :: proc(i: int) -> Rect {return sc_geom().sbg.card_r[i]}
+		row_of :: proc() -> int {return g_app.active_agent}
+
+		testing.expect(t, sc_geom().sbg.card_new_r.w == 0, "no agent, no row")
+		sg := sc_geom()
+		fk_press(sg.list_vp_r.x + 60, sg.list_vp_r.y + sg.list_vp_r.h - 60, right = true)
+		fk_pick(t, .Card_Act, int(Card_Act.New))
+		if !testing.expect(t, card_form_on_top(&g_app), "the form is open") do return
+		sc_key(.Enter)
+		testing.expect(t, card_form_on_top(&g_app) && len(g_cards.list) == 0, "a card needs a name and a command")
+		sc_text("Steve")
+		sc_key(.Tab)
+		sc_text("Mac specialist")
+		sc_key(.Tab)
+		sc_text("hermes -p steve")
+		sc_key(.Tab)
+		sc_text("~/nowhere")
+		sc_settle(20)
+		sc_shot("cards-form-wrong")
+		sc_key(.Enter)
+		testing.expect(t, card_form_on_top(&g_app) && g_card_form.no_folder, "a folder that is not there is not kept")
+		sc_key(.A, MOD_CMD)
+		sc_text("~/work")
+		fk_hit(tint_swatch_rect(g_card_form.tint_r, 2))
+		sc_shot("cards-form")
+		sc_key(.Enter)
+		sc_settle(20)
+		if !testing.expect_value(t, len(g_cards.list), 1) do return
+		c := &g_cards.list[0]
+		testing.expect(t, c.name == "Steve" && c.role == "Mac specialist" && c.command == "hermes -p steve" && c.folder == "~/work" && c.tint == 2)
+
+		rows := g_app.agent_count
+		fk_hit(face(0))
+		testing.expect(t, strings.has_suffix(started(home, 1), "/work -p steve\n"), "typed in the card's folder")
+		testing.expect(t, g_app.agent_count == rows + 1 && card_of(&g_app, row_of()) == 0)
+		sc_settle(40)
+		testing.expect_value(t, agent_title(&g_app.agents[row_of()], .EN), "Steve")
+		first := strings.clone(agent_id(&g_app.agents[row_of()]))
+		defer delete(first)
+		testing.expect_value(t, card_command_of(first), "hermes -p steve") // what the terminal service types after a restart
+		testing.expect_value(t, card_command_of("s-a"), "")
+
+		// Another session, then the face goes to the one it has, from any profile.
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-a"))
+		sc_settle(12)
+		prof_go(&g_app, 0)
+		sc_settle(60)
+		testing.expect(t, face(0).w > 0, "the faces are the same in every profile")
+		fk_hit(face(0))
+		sc_settle(60)
+		testing.expect(t, g_app.agent_count == rows + 1 && agent_id(&g_app.agents[row_of()]) == first && g_prof.active == 1, "shown, not opened again")
+		fk_press(face(0).x + 13, face(0).y + 13, right = true)
+		sc_shot("cards-menu")
+		fk_pick(t, .Card_Act, int(Card_Act.Start))
+		testing.expect(t, len(started(home, 2)) > 0 && g_app.agent_count == rows + 2, "New session opens another")
+
+		// A second agent, with a picture.
+		fk_hit(sc_geom().sbg.card_new_r)
+		sc_text("Jarvis Home")
+		g_card_form.focus = .Command
+		sc_text("ssh zima")
+		testing.expect_value(t, card_keep_picture(fmt.tprintf("%s/.bash_profile", home)), "")
+		kept := strings.clone(card_keep_picture(#directory + "/../assets/screensaver-mark.png"))
+		defer delete(kept)
+		testing.expect(t, strings.has_suffix(kept, ".png") && os.exists(fmt.tprintf("%s/%s", card_faces_dir(), kept)))
+		g_card_form.pic_n, g_card_form.pic_new = copy(g_card_form.pic[:], kept), true
+		sc_settle(20)
+		sc_shot("cards-form-picture")
+		fk_hit(g_card_form.save_r)
+		sc_settle(20)
+		if !testing.expect_value(t, len(g_cards.list), 2) do return
+		sc_shot("cards-dark")
+		g_app.dark_mode = false
+		sc_settle(40)
+		sc_shot("cards-light")
+		g_app.dark_mode = true
+		fk_press(face(1).x + 13, face(1).y + 13, right = true)
+		fk_pick(t, .Card_Act, int(Card_Act.Left))
+		testing.expect(t, g_cards.list[0].name == "Jarvis Home" && card_of(&g_app, row_of()) == 1, "sessions follow their card")
+
+		// Read back as written, and a damaged file is left alone.
+		saved := strings.clone(card_json(&g_cards))
+		defer delete(saved)
+		card_load()
+		testing.expect(t, card_json(&g_cards) == saved || len(g_cards.sessions) > 1) // a map has no order
+		testing.expect(t, len(g_cards.list) == 2 && g_cards.list[1].tint == 2 && len(g_cards.sessions) == 2 && !g_cards.unread)
+
+		// A new name reaches the open sessions.
+		fk_press(face(1).x + 13, face(1).y + 13, right = true)
+		fk_pick(t, .Card_Act, int(Card_Act.Edit))
+		sc_key(.A, MOD_CMD)
+		sc_text("Stevie")
+		sc_key(.Enter)
+		sc_settle(40)
+		testing.expect_value(t, agent_title(&g_app.agents[row_of()], .EN), "Stevie")
+
+		// ⌘K finds them by name, and by role.
+		out: [48]Cmd_Entry
+		testing.expect(t, card_cmd_append(&g_app, "special", &out, 0) == 1 && out[0].search_idx == 1)
+
+		card_replace_session(first, "s-b")
+		testing.expect(t, card_of(&g_app, find_agent_idx_by_id(&g_app, "s-b")) == 1 && card_of(&g_app, find_agent_idx_by_id(&g_app, first)) < 0)
+
+		// Removed: its sessions stay, its picture goes.
+		fk_press(face(0).x + 13, face(0).y + 13, right = true)
+		fk_pick(t, .Card_Act, int(Card_Act.Remove))
+		testing.expect(t, len(g_cards.list) == 1 && !os.exists(fmt.tprintf("%s/%s", card_faces_dir(), kept)))
+		card_remove(&g_app, 0)
+		sc_settle(12)
+		testing.expect(t, sc_geom().sbg.card_new_r.w == 0 && len(g_cards.sessions) == 0 && g_app.agent_count == rows + 2)
+
+		// Its folder gone, the form asks for another instead of starting the command elsewhere.
+		_ = card_put(&g_app, {id = "x", name = "Gone", command = "hermes -p gone", folder = "~/gone"})
+		sc_settle(2)
+		fk_hit(face(0))
+		testing.expect(t, card_form_on_top(&g_app) && g_card_form.no_folder && g_card_form.focus == .Folder && g_app.agent_count == rows + 2)
+		sc_key(.Escape)
+
+		// A file from a later version is left alone, and the form says so; a damaged one is set aside.
+		LATER :: `{"version":2,"agents":[]}`
+		_ = os.write_entire_file(card_file(), transmute([]u8)string(LATER))
+		card_load()
+		card_form_open(&g_app, -1)
+		sc_settle(12)
+		sc_text("Steve")
+		g_card_form.focus = .Command
+		sc_text("hermes -p steve")
+		sc_key(.Enter)
+		sc_key(.Enter)
+		b, _ := os.read_entire_file_from_path(card_file(), context.temp_allocator)
+		testing.expect(t, card_form_on_top(&g_app) && g_card_form.not_saved && len(g_cards.list) == 1 && string(b) == LATER)
+		sc_settle(12)
+		sc_shot("cards-form-not-saved")
+		sc_key(.Escape)
+		_ = os.write_entire_file(card_file(), transmute([]u8)string("{oops"))
+		card_load()
+		testing.expect(t, !g_cards.unread && !os.exists(card_file()) && card_save())
+		_ = os.write_entire_file(card_file(), transmute([]u8)string(`{"version":1,"agents":[{"name":"By hand"},{"name":"Another","picture":"../state.json"}]}`))
+		card_load()
+		testing.expect(t, len(g_cards.list) == 2 && g_cards.list[1].picture == "" && g_cards.list[0].id != g_cards.list[1].id)
 	})
 }

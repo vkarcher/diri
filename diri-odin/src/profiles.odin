@@ -534,7 +534,7 @@ prof_draw_peer :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sm: Size_Met
 	s.shift = p > act ? w : -w
 	sg := compute_sidebar_geom_in_box(app, lay.sidebar_content_x, lay.sb_top_y, lay.sidebar_full_w, 0, height, lay.sidebar_clip_r)
 	s.shift = 0
-	sg.sbg.scope_r, sg.sbg.sched_r, sg.sbg.psec_new_r = {}, {}, {} // on the New row, which stays still and is drawn once
+	sg.sbg.scope_r, sg.sbg.sched_r, sg.sbg.psec_new_r, sg.sbg.cards = {}, {}, {}, {} // on the New row or under it, which stay still and are drawn once
 	app.sidebar_scroll.content_h = sg.content_h // its own edge fades
 	old := clip_push(dl, lay.sidebar_clip_r)
 	_, anim = draw_sidebar_contents(dl, &sg, app, th, sm, -1e6, -1e6, true, dt, list_only = true)

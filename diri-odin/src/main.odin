@@ -190,7 +190,7 @@ Ctx_Target_Kind :: enum {
 	Split_Whole,  // a split, by its map (split_motion.odin); target_idx = the split
 	File_Link,    // chat file link present in the session's diff
 	Move_Targets, // memory popover: Move to <host> target picker (machine_move.odin)
-	Section, Account, Profile, Draft, Git, // fork_hooks.odin: a sidebar folder (target_idx), the Claude account, the profile shown, a draft row (target_idx), the History tab (Git_Menu_On)
+	Section, Account, Profile, Draft, Git, Card, // fork_hooks.odin: a sidebar folder (target_idx), the Claude account, the profile shown, a draft row (target_idx), the History tab (Git_Menu_On), an agent's face (target_idx)
 }
 
 Ctx_File_Diff :: struct {
@@ -236,7 +236,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Git_Act, Delete_Profile, // fork_hooks.odin: arg = the account, profile or Git_Act
+	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Git_Act, Card_Act, Delete_Profile, // fork_hooks.odin: arg = the account, profile, Git_Act or Card_Act
 }
 
 CTX_MENU_MAX :: 24 // fork_hooks.odin: 16 upstream
@@ -298,6 +298,7 @@ Cmd_Item_Kind :: enum {
 	Restart_Update,   // update_ready.odin
 	Resume_Conversation, // ccp_account.odin
 	Git_History, // git_history_ui.odin
+	Agent_Card, // agent_cards_ui.odin: search_idx = the card, -1 = a new one
 	New_Sidebar_Folder, // project_sections.odin
 	Whats_New,        // whats_new.odin
 	Check_Updates,    // opens Settings > About and checks, like the app menu's item (update_row.odin)
@@ -3156,7 +3157,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
 			n += 1
 		}
-	case .Section, .Account, .Profile, .Draft, .Git:
+	case .Section, .Account, .Profile, .Draft, .Git, .Card:
 		return fork_ctx_items(app, out) // fork_hooks.odin
 	}
 	return n
@@ -3327,6 +3328,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	n = resume_cmd_append(app, query, out, n) // resume_by_id.odin
 	n = psec_cmd_append(app, query, out, n) // project_sections.odin
 	n = git_cmd_append(app, query, out, n) // git_history_ui.odin
+	n = card_cmd_append(app, query, out, n) // agent_cards_ui.odin
 	if lbl := tr(app.locale, .Update_Restart); update_staged() && contains_ci(lbl, query) && n < len(out) {
 		out[n] = Cmd_Entry{kind = .Restart_Update, agent_idx = -1, label = lbl}
 		n += 1
@@ -3386,6 +3388,8 @@ execute_command :: proc(app: ^App_State, entry: Cmd_Entry, dlg_r, settings_r: Re
 		psec_new(app) // project_sections.odin
 	case .Git_History:
 		git_history_open(app, app.active_agent) // git_history_ui.odin
+	case .Agent_Card:
+		card_cmd_run(app, entry.search_idx) // agent_cards_ui.odin
 	case .Rename_Session:
 		_ = rename_start(app, app.active_agent)
 	case .New_Chat:
@@ -3708,6 +3712,8 @@ compute_sidebar_geom_in_box :: proc(app: ^App_State, content_x, top_y, full_w, b
 	sg.rows[sg.row_count] = Sidebar_Hit_Row{.New_Chat, -1, -1, Rect{inner_x, y, inner_w, row_h}}
 	sg.row_count += 1
 	y += row_step + 10.0
+
+	y = card_layout_row(&sg, inner_x, inner_w, y) // agent_cards_ui.odin
 
 	// Scope row, pinned rows, project folders and the Snoozed / Settled / Archived shelves (sidebar_g.odin)
 	y = sbg_layout(app, &sg, inner_x + prof_swipe_offset(), inner_w, y, top_y, row_h, row_step) // profiles.odin: a swipe moves the list
@@ -4623,6 +4629,7 @@ app_frame :: proc "c" (
 	ctx_popup_r := Rect{ctx_x, ctx_y, ctx_w, ctx_h}
 
 	sbc_confirm_layout(&g_app, width, height) // sidebar_close.odin
+	card_form_layout(&g_app, width, height) // agent_cards_ui.odin
 	chip_confirm_layout(&g_app, width, height) // chip_need.odin
 	behavior_set_overlay_bounds(&g_app.beh, ID_MODE_MENU, mode_popup_r)
 	behavior_set_overlay_bounds(&g_app.beh, ID_CMD_MENU, cmd_r)
@@ -5368,6 +5375,7 @@ app_frame :: proc "c" (
 		case .Key_Down:
 			feature_tips_note_key(&g_app) // feature_tips.odin
 			if sbc_confirm_key(&g_app, ev) do continue // sidebar_close.odin
+			if card_form_key(&g_app, ev) do continue // agent_cards_ui.odin
 			if chip_confirm_key(&g_app, ev) do continue // chip_need.odin
 			if split_drag_key(&g_app, &sg, ev) do continue // split_hold.odin
 			keys_ctx := keys_app_ctx(&g_app) // keybindings.odin
@@ -5928,6 +5936,7 @@ app_frame :: proc "c" (
 			g_app.sbsel.focus = false // typed text goes to the composer; the sidebar keys let go
 			if !layer_blocked(&g_app, .Secret_Popover) && composer_secrets_handle_text(&g_app, ev) do continue // composer_secrets.odin
 			if settings_page_text(&g_app, ev) do continue // settings_tabs.odin
+			if card_form_typed(&g_app, ev) do continue // agent_cards_ui.odin
 			if pp_field_event(&g_app, ev) do continue // project_picker.odin
 			if tfp_field_event(&g_app, ev) do continue // term_font_picker.odin
 			if ckm_field_event(&g_app, &ckm, ev) { // remote_checkout.odin
@@ -6048,6 +6057,8 @@ app_frame :: proc "c" (
 					}
 				case ID_CLOSE_CONFIRM:
 					sbc_confirm_click(&g_app, ev.x, ev.y)
+				case ID_AGENT_CARD:
+					card_form_click(&g_app, ev.x, ev.y) // agent_cards_ui.odin
 				case ID_INSTALL_CONFIRM:
 					chip_confirm_click(&g_app, ev.x, ev.y)
 				case ID_SBG_MENU:
@@ -8127,6 +8138,8 @@ app_frame :: proc "c" (
 						draw_ui_icon(&dl, .Folder_Plus, icx, icy, 13.0, icol)
 					case .Git_History:
 						draw_ui_icon(&dl, .Git_Branch_02, icx, icy, 13.0, icol)
+					case .Agent_Card:
+						card_cmd_icon(&dl, e.search_idx, icx, icy, icol, &th) // agent_cards_ui.odin
 					case .Connect_Host:
 						draw_ui_icon(&dl, .Server, icx, icy, 13.0, icol)
 					case .Toggle_Privacy_Mode:
@@ -8337,6 +8350,9 @@ app_frame :: proc "c" (
 
 		case ID_CLOSE_CONFIRM:
 			sbc_confirm_draw(&dl, &g_app, &th, ov.bounds, width, height, sc, mx, my, is_top && sbc_confirm_on_top(&g_app))
+
+		case ID_AGENT_CARD:
+			card_form_draw(&dl, &g_app, &th, ov.bounds, width, height, sc, mx, my, is_top && card_form_on_top(&g_app), out_ime_rect) // agent_cards_ui.odin
 
 		case ID_INSTALL_CONFIRM:
 			chip_confirm_draw(&dl, &th, ov.bounds, width, height, sc, mx, my, is_top && chip_confirm_on_top(&g_app)) // chip_need.odin

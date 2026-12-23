@@ -54,16 +54,19 @@ tint_draw :: proc(dl: ^Draw_List, app: ^App_State, it: Ctx_Menu_Item, ir: Rect, 
 	si := app.ctx_menu.target_idx
 	if si < 0 || si >= len(g_psec) do return true
 	for t in 0 ..< len(PSEC_TINTS) {
-		r := tint_swatch_rect(ir, t)
-		if t == 0 {
-			draw_rect(dl, r, {}, r.h * 0.5, th.text_muted, 1.0)
-			draw_ui_icon(dl, .X_Close, r.x + r.w * 0.5, r.y + r.h * 0.5, 8.0, th.text_muted)
-		} else {
-			draw_rect(dl, r, psec_tint_color(t, 1.0), r.h * 0.5)
-		}
-		on, at := t == g_psec[si].tint, t == g_tint_at
-		if on || at do draw_rect(dl, {r.x - 3, r.y - 3, r.w + 6, r.h + 6}, {}, r.h * 0.5 + 3, on ? th.text : th.text_muted, 1.5)
-		tip_hov(at, r, t == 0 ? PSEC_STRINGS[app.locale][.No_Tint] : PSEC_TINT_NAMES[app.locale][t], "", t)
+		tint_swatch_draw(dl, app, tint_swatch_rect(ir, t), t, t == g_psec[si].tint, t == g_tint_at, th)
 	}
 	return true
+}
+
+// Swatch `t` at `r`: `on` is the colour in use, `at` the one pointed at.
+tint_swatch_draw :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, t: int, on, at: bool, th: ^Theme) {
+	if t == 0 {
+		draw_rect(dl, r, {}, r.h * 0.5, th.text_muted, 1.0)
+		draw_ui_icon(dl, .X_Close, r.x + r.w * 0.5, r.y + r.h * 0.5, 8.0, th.text_muted)
+	} else {
+		draw_rect(dl, r, psec_tint_color(t, 1.0), r.h * 0.5)
+	}
+	if on || at do draw_rect(dl, {r.x - 3, r.y - 3, r.w + 6, r.h + 6}, {}, r.h * 0.5 + 3, on ? th.text : th.text_muted, 1.5)
+	tip_hov(at, r, t == 0 ? PSEC_STRINGS[app.locale][.No_Tint] : PSEC_TINT_NAMES[app.locale][t], "", t)
 }

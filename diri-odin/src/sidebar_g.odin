@@ -1950,6 +1950,8 @@ sbg_draw_row :: proc(dl: ^Draw_List, r: Rect, idx: int, m: Sbg_Row_Meta, act: Re
 	icon_col := emph ? th.text : th.text_muted
 	if sbg_tree_draw_toggle(dl, app, idx, r, m.depth, hov, emph, th) {
 		// sidebar_tree.odin: collapse chevron in the icon slot
+	} else if m.depth == 0 && card_draw_session(dl, app, idx, r.x + 16, mid, 18, th) {
+		// agent_cards_ui.odin: the face of the session's agent
 	} else if !m.in_folder && !m.boxed && m.depth == 0 && row_kind(a) == .Chat && a.group >= 0 && a.group < app.group_count && m.section != .Ungrouped && m.section != .Settled {
 		sbg_draw_tile(dl, app, a.group, r.x + 16, mid, th, (hov || emph) ? 1.0 : 0.45)
 	} else if m.depth == 0 {

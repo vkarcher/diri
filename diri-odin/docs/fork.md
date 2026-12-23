@@ -16,6 +16,7 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Copy resume command in a terminal's menu | `src/term_resume.odin` |
 | After the Mac restarts, an agent typed into a shell resumes its conversation; one that was quit gets its command typed, without Enter. Tabs wait for the terminal service. macOS only | `src/session_restore.odin` |
 | Git history: the commit graph, branches, stashes and what can be done with them, in the Changes pane | `src/git_history.odin` (reading), `src/git_history_ops.odin` (changes), `src/git_history_ui.odin` |
+| Agent cards: name, face, role, command and folder; the faces in the sidebar and on the sessions | `src/agent_cards.odin` (data, sessions), `src/agent_cards_ui.odin` |
 | Import skips scripted `codex exec` runs | one line in `src/discovery.odin` |
 | The last project can be removed too; a project is not listed in a profile that has none of its sessions | one line in `src/main.odin`, `src/profiles.odin` |
 | A terminal without a project opens in the home folder, not `/` | one line in `src/main.odin` |

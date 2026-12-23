@@ -49,6 +49,7 @@ tui_agent_icon_draw :: proc(dl: ^Draw_List, agent: Tui_Agent_Kind, cx, cy: f32, 
 }
 
 draw_pane_icon :: proc(dl: ^Draw_List, app: ^App_State, idx: int, cx, cy, size: f32, emph: bool, th: ^Theme) {
+	if card_draw_session(dl, app, idx, cx, cy, size + 4, th) do return // agent_cards_ui.odin
 	kind, lid := pane_icon_for(app, idx)
 	col := emph ? th.text : th.text_muted
 	switch kind {

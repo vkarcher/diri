@@ -780,7 +780,7 @@ term_row_label :: proc(a: ^Agent_Thread, ts: ^Term_Session) -> (lbl: string) {
 		lbl = term_title_clean(term_osc_title(ts))
 		if ts.agent_kind == .Shell do lbl = ""
 	}
-	return strings.clone(lbl, context.temp_allocator) // it may point into p
+	return strings.clone(card_row_label(a, ts, lbl), context.temp_allocator) // it may point into p; agent_cards.odin
 }
 
 // ── Icons ───────────────────────────────────────────────────────────────────
@@ -888,6 +888,7 @@ term_row_draw_icon :: proc(dl: ^Draw_List, app: ^App_State, idx: int, cx, cy: f3
 	a := &app.agents[idx]
 	td := row_terminal(a)
 	if td == nil do return
+	if card_draw_session(dl, app, idx, cx, cy, 18, th, row_a) do return // agent_cards_ui.odin
 	if lid := tui_agent_logo_id(td.agent); lid != .None {
 		draw_agent_logo(dl, lid, cx, cy, 12.5, tn_dim(agent_logo_tint(lid, th), row_a))
 		return

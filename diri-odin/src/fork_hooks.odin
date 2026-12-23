@@ -1,10 +1,12 @@
 package diri
 
+import "core:strings"
+
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
 // conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, ccp_manage, ccp_settings,
 // term_resume, resume_by_id, session_swap, folder_tint, folder_drop, session_restore,
-// git_history, git_history_ops, git_history_ui.
+// git_history, git_history_ops, git_history_ui, agent_cards, agent_cards_ui.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 
@@ -14,6 +16,7 @@ FORK_MENU_MAX :: 16 // the profile menu: nine profiles and five actions
 // main: reads the fork's files.
 fork_init :: proc() {
 	psec_load() // project_sections.odin
+	card_load() // agent_cards.odin
 	if prof_load() do prof_settle_folders() // profiles.odin
 }
 
@@ -37,10 +40,18 @@ fork_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item) -> (n
 	case .Section:
 		if si := app.ctx_menu.target_idx; si >= 0 && si < len(g_psec) {
 			psec_folder_ctx_items(app, si, out, &n)
-		} else if si < 0 && len(g_psec) < PSEC_MAX { // the sidebar's empty space
-			out[0] = Ctx_Menu_Item{.New_Section, PSEC_STRINGS[app.locale][.New_Section], false, 0}
-			n = 1
+		} else if si < 0 { // the sidebar's empty space
+			if len(g_psec) < PSEC_MAX {
+				out[n] = Ctx_Menu_Item{.New_Section, PSEC_STRINGS[app.locale][.New_Section], false, 0}
+				n += 1
+			}
+			if len(g_cards.list) < CARD_MAX {
+				out[n] = card_menu_item(app, .New) // agent_cards_ui.odin
+				n += 1
+			}
 		}
+	case .Card:
+		card_menu_items(app, app.ctx_menu.target_idx, out, &n)
 	case .Draft:
 		out[0] = Ctx_Menu_Item{.Discard_Draft, tr(app.locale, .Tip_Discard_Draft), true, 0}
 		n = 1
@@ -103,6 +114,8 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		if kind == .Draft do sbc_close_draft(app, t) // sidebar_close.odin
 	case .Git_Act:
 		git_ctx_act(app, Git_Act(arg)) // git_history_ui.odin
+	case .Card_Act:
+		card_act(app, Card_Act(arg), t) // agent_cards_ui.odin
 	case .Swap_Session:
 		if on_agent do swap_session(app, t)
 	case .Copy_Resume_Command:
@@ -135,6 +148,7 @@ fork_sidebar_ctx_target :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -
 	for row in sg.rows[:sg.row_count] do if row.kind == .Draft && rect_contains(row.r, x, y) do kind, idx = .Draft, row.agent_idx
 	for si in 0 ..< len(g_psec) do if rect_contains(sg.sbg.psec_r[si], x, y) do kind, idx = .Section, si
 	for b, si in sg.sbg.psec_hint do if rect_contains(b, x, y) do kind, idx = .Section, si
+	if ci := card_at(sg, x, y); ci >= 0 do kind, idx = .Card, ci // agent_cards_ui.odin
 	if kind == .None { // upstream's own targets next, then the empty space's menu
 		for row in sg.rows[:sg.row_count] do if rect_contains(row.r, x, y) do return false
 		for grp in 0 ..< sg.group_count do if rect_contains(sg.group_hdr_r[grp], x, y) || rect_contains(sg.sbg.quiet_r[grp], x, y) do return false
@@ -154,6 +168,7 @@ fork_sidebar_press :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y, width, heig
 		at = sg.account_r
 		app.ctx_menu = Ctx_Menu_State{target_kind = .Account}
 	} else if sbg_list_hit(sg, x, y) {
+		if card_press(app, sg, x, y) do return true // agent_cards_ui.odin
 		for row in sg.rows[:sg.row_count] do if row.kind == .Profiles && rect_contains(row.r, x, y) do at = row.r
 		if at.w <= 0 do return false
 		app.ctx_menu = Ctx_Menu_State{target_kind = .Profile, target_idx = g_prof.active}
@@ -199,4 +214,23 @@ fork_rename_end :: proc(app: ^App_State, save: bool, text: string) -> bool {
 fork_reveal_rect :: proc(app: ^App_State, sg: ^Sidebar_Geom) -> Rect {
 	f := g_rename.folder
 	return app.sb_reveal_idx < 0 && g_rename.on && f > 0 && f <= PSEC_MAX ? sg.sbg.psec_r[f - 1] : Rect{}
+}
+
+// ── Text fields ──────────────────────────────────────────────────────────────
+
+// A key for a one-line field of the fork's own pages, with cut, copy and paste.
+fork_field_key :: proc(f: ^Text_Field, e: Event) {
+	if e.mods & MOD_CMD != 0 do #partial switch e.key {
+	case .V:
+		buf: [1024]u8
+		if n := diri_os_clipboard_get(raw_data(buf[:]), i32(len(buf))); n > 0 do field_append_text(f, strings.trim_space(string(buf[:n])))
+		return
+	case .C, .X:
+		if sel := field_selected_text(f); len(sel) > 0 {
+			diri_os_clipboard_set(raw_data(sel), i32(len(sel)))
+			if e.key == .X do field_delete_selection(f)
+		}
+		return
+	}
+	field_handle_event(f, e)
 }

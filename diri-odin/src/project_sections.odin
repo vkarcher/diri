@@ -503,6 +503,7 @@ Psec_Geom :: struct {
 	psec_bg: [PSEC_MAX]Rect, // the folder's whole block, behind its tint
 	psec_hint: [PSEC_MAX]Rect, // where an empty folder says how to fill it
 	psec_new_r: Rect, // the New folder button, on the New row
+	using cards: Card_Geom, // agent_cards_ui.odin
 }
 
 // Position of session `id` in the order being dragged.
@@ -644,6 +645,7 @@ psec_handle_click :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool
 // Folder headers: the tint behind the block, name, count when folded, chevron.
 psec_draw_headers :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: ^Theme, mx, my: f32, hov_ok: bool, lbl_pt, vp_top, vp_bot: f32) {
 	g := &sg.sbg
+	card_draw_row(dl, sg, app, th, mx, my, hov_ok, vp_top, vp_bot) // agent_cards_ui.odin
 	if r := g.psec_new_r; r.w > 0 && r.y + r.h >= vp_top && r.y <= vp_bot {
 		h := hov_ok && rect_contains(r, mx, my)
 		draw_ui_icon(dl, .Folder_Plus, r.x + r.w * 0.5, r.y + r.h * 0.5, 13.0, h ? th.text_secondary : th.text_muted)

@@ -261,6 +261,7 @@ swap_clear :: proc() {
 swap_keep_place :: proc(app: ^App_State, old, new: string) {
 	psec_replace_session(app, old, new)
 	prof_replace_session(old, new)
+	card_replace_session(old, new)
 }
 
 // Session `new` shows in the split pane `old` is in.

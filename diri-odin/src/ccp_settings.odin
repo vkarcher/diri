@@ -549,7 +549,6 @@ ccp_settings_key :: proc(app: ^App_State, e: Event) -> bool {
 	if e.key == .Escape do return ccp_settings_escape()
 	f := ccp_focused_field()
 	if f == nil do return false
-	cmd := e.mods & MOD_CMD != 0
 	#partial switch e.key {
 	case .Enter:
 		if g_ccpp.edit != .None do ccp_edit_commit(app)
@@ -558,22 +557,8 @@ ccp_settings_key :: proc(app: ^App_State, e: Event) -> bool {
 	case .Tab:
 		if g_ccpp.edit == .None do g_ccpp.focus = 1 - g_ccpp.focus
 		return true
-	case .V:
-		if cmd {
-			buf: [512]u8
-			if n := diri_os_clipboard_get(raw_data(buf[:]), i32(len(buf))); n > 0 do field_append_text(f, strings.trim_space(string(buf[:n])))
-			return true
-		}
-	case .C, .X:
-		if cmd {
-			if sel := field_selected_text(f); len(sel) > 0 {
-				diri_os_clipboard_set(raw_data(sel), i32(len(sel)))
-				if e.key == .X do field_delete_selection(f)
-			}
-			return true
-		}
 	}
-	field_handle_event(f, e)
+	fork_field_key(f, e) // fork_hooks.odin
 	return true
 }
 

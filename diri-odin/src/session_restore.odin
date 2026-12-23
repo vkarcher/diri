@@ -115,7 +115,10 @@ restore_note :: proc(t: ^Dterm) {
 restore_type :: proc(t: ^Dterm) {
 	if t.agent != .Shell do return
 	id, cmd := resume_parse(t.again.cmd) // resume_by_id.odin
-	if len(id) == 0 do return
+	if len(id) == 0 { // the agent of a card is one key away too, without Enter
+		append(&t.tin, ..transmute([]u8)card_command_of(t.id)) // agent_cards.odin
+		return
+	}
 	append(&t.tin, ..transmute([]u8)cmd)
 	// Not started beside a process that still runs it: resumed elsewhere, or slow to end.
 	if !t.again.quit && !dup_resume_live_any(id) do append(&t.tin, '\r')
