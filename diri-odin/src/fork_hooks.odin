@@ -3,7 +3,8 @@ package diri
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
 // conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, ccp_manage, ccp_settings,
-// term_resume, resume_by_id, session_swap, folder_tint, folder_drop, session_restore.
+// term_resume, resume_by_id, session_swap, folder_tint, folder_drop, session_restore,
+// git_history, git_history_ops, git_history_ui.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 
@@ -25,6 +26,7 @@ fork_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ct
 		out[n^] = Ctx_Menu_Item{.Copy_Resume_Command, TERM_RESUME_LABEL[app.locale], false, 0}
 		n^ += 1
 	}
+	git_session_ctx_item(app, idx, out, n) // git_history_ui.odin
 	psec_session_ctx_items(app, idx, out, n)
 	if f, _ := psec_shown_folder(app, idx); f < 0 && len(agent_id(&app.agents[idx])) > 0 do prof_ctx_items(app, .Session_To_Profile, out, n)
 }
@@ -46,6 +48,8 @@ fork_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item) -> (n
 		ccp_ctx_items(app, out, &n)
 	case .Profile:
 		prof_menu_items(app, out, &n)
+	case .Git:
+		git_ctx_items(app, out, &n)
 	}
 	return
 }
@@ -97,6 +101,8 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		prof_delete(app, arg)
 	case .Discard_Draft:
 		if kind == .Draft do sbc_close_draft(app, t) // sidebar_close.odin
+	case .Git_Act:
+		git_ctx_act(app, Git_Act(arg)) // git_history_ui.odin
 	case .Swap_Session:
 		if on_agent do swap_session(app, t)
 	case .Copy_Resume_Command:
@@ -106,6 +112,18 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 	}
 	app.ctx_menu.target_kind = .None
 	return true
+}
+
+// Opens the menu just picked (app.ctx_menu) under a point, or over it. `items`, `count` and `popup` as below.
+fork_ctx_open :: proc(app: ^App_State, x, y, width, height: f32, items: ^[CTX_MENU_MAX]Ctx_Menu_Item, count: ^int, popup: ^Rect, above := false) {
+	count^ = build_ctx_menu_items(app, items)
+	if count^ == 0 do return
+	h := f32(count^) * 30.0 + 12.0
+	popup^ = Rect{clamp(x, 8.0, max(8.0, width - popup.w - 8.0)), clamp(above ? y - h : y, 8.0, max(8.0, height - h - 8.0)), popup.w, h}
+	app.ctx_menu.pos_x, app.ctx_menu.pos_y = popup.x, popup.y // each frame places it from here
+	if behavior_open_overlay(&app.beh, Overlay_Layer{id = ID_CONTEXT_MENU, kind = .Dropdown, bounds = popup^, roving_count = i32(count^), roving_index = 0}) {
+		trigger_overlay_entrance(app)
+	}
 }
 
 // ── Sidebar presses ──────────────────────────────────────────────────────────
@@ -142,15 +160,8 @@ fork_sidebar_press :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y, width, heig
 	} else {
 		return false
 	}
-	count^ = build_ctx_menu_items(app, items)
-	if count^ == 0 do return true
-	h := f32(count^) * 30.0 + 12.0
-	top := app.ctx_menu.target_kind == .Account ? at.y - h - 4.0 : at.y + at.h + 4.0
-	popup^ = Rect{clamp(at.x, 8.0, max(8.0, width - popup.w - 8.0)), clamp(top, 8.0, max(8.0, height - h - 8.0)), popup.w, h}
-	app.ctx_menu.pos_x, app.ctx_menu.pos_y = popup.x, popup.y // each frame places it from here
-	if behavior_open_overlay(&app.beh, Overlay_Layer{id = ID_CONTEXT_MENU, kind = .Dropdown, bounds = popup^, roving_count = i32(count^), roving_index = 0}) {
-		trigger_overlay_entrance(app)
-	}
+	above := app.ctx_menu.target_kind == .Account
+	fork_ctx_open(app, at.x, above ? at.y - 4.0 : at.y + at.h + 4.0, width, height, items, count, popup, above)
 	return true
 }
 

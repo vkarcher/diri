@@ -72,6 +72,7 @@ Diff_Git_Op :: enum u8 {
 	Stage_Hunk,
 	Unstage_Hunk,
 	Discard_Hunk,
+	Fork, // git_history_ops.odin
 }
 
 Diff_Git_UI :: struct {
@@ -533,6 +534,7 @@ dga_write_temp_patch :: proc(patch_txt: string) -> (path: string, ok: bool) {
 diff_git_commit_sync :: proc(cwd, message: string, staged_only: bool) -> (ok: bool, err_msg: string) {
 	git := workspace_find_bin("git")
 	if len(git) == 0 do return false, "git not found"
+	if p := git_commit_problem(cwd); len(p) > 0 do return false, p // git_history_ops.odin
 	if !staged_only {
 		if aok, aout, aerr := dga_exec(cwd, diff_git_stage_all_argv(git)); !aok {
 			msg := diff_git_first_error_line(aerr, aout)
@@ -743,7 +745,7 @@ dga_action_work :: proc "c" (_: rawptr) {
 			}
 			j.ok = true
 		}
-	case .None:
+	case .None, .Fork:
 	}
 }
 
@@ -811,6 +813,7 @@ dga_action_done :: proc "c" (_: rawptr) {
 	}
 
 	if here do diff_git_status_request(cwd)
+	git_history_pushed(op, cwd) // git_history_ops.odin
 	if op == .Commit || op == .Stage_File || op == .Unstage_File || op == .Discard_File || op == .Stage_Hunk || op == .Unstage_Hunk || op == .Discard_Hunk {
 		diff_request(cwd, tid, .Uncommitted, urgent = true)
 		diff_request(cwd, tid, .Branch, urgent = true)
@@ -973,6 +976,7 @@ diff_git_draw_bar :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, r: Rect, 
 		case .Stage_File, .Stage_Hunk:     lbl = "Staging…"
 		case .Unstage_File, .Unstage_Hunk: lbl = "Unstaging…"
 		case .Discard_File, .Discard_Hunk: lbl = "Discarding…"
+		case .Fork: lbl = git_op_label() // git_history_ops.odin
 		}
 		if busy := string(g_dga.busy_cwd[:g_dga.busy_cwd_len]); busy != dga_shown_cwd() {
 			lbl = fmt.tprintf("%s in %s…", strings.trim_suffix(lbl, "…"), filepath.base(busy))

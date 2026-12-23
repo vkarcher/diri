@@ -31,6 +31,7 @@ Diff_Commits_Log :: struct {
 	commits:   [dynamic]Diff_Commit,
 	err:       string,
 	allocator: runtime.Allocator,
+	hist:      ^Git_History, // git_history.odin
 }
 
 Diff_Commits_State :: struct {
@@ -69,6 +70,7 @@ diff_commits_log_free :: proc(l: ^Diff_Commits_Log) {
 	delete(l.raw, a)
 	delete(l.commits)
 	delete(l.err, a)
+	git_history_free(l.hist, a) // git_history.odin
 	free(l, a)
 }
 
@@ -207,7 +209,7 @@ diff_commits_request :: proc(cwd: string) {
 dc_log_work :: proc "c" (_: rawptr) {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
-	g_dc_log_out = diff_commits_load_log(g_dc_log_cwd, runtime.heap_allocator())
+	g_dc_log_out = git_history_load(g_dc_log_cwd, runtime.heap_allocator()) // git_history.odin
 }
 
 @(private = "file")
@@ -254,10 +256,10 @@ diff_commits_install_log :: proc(l: ^Diff_Commits_Log) {
 		}
 	}
 	if keep < 0 {
-		diff_commits_select(0)
+		diff_commits_select(l.hist != nil ? max(0, l.hist.head_row) : 0) // git_history.odin: the commit checked out
 	} else {
 		g_dc.selected = keep
-		if g_dc.res == nil do diff_commits_request_diff()
+		if g_dc.res == nil || g_dc.res.tid != diff_commits_selected_hash() do diff_commits_request_diff() // git_history_ui.odin picks a commit before it is read
 	}
 }
 
@@ -358,7 +360,7 @@ diff_commits_install_diff :: proc(r: ^Diff_Result) {
 // Synchronous helpers for deterministic tests (the live app uses diff_commits_request / select).
 diff_commits_load_now :: proc(cwd: string) {
 	ws_set(g_dc.cwd[:], &g_dc.cwd_len, cwd)
-	l := diff_commits_load_log(cwd, runtime.heap_allocator())
+	l := git_history_load(cwd, runtime.heap_allocator()) // git_history.odin
 	old := g_dc.log
 	g_dc.log = l
 	diff_commits_log_free(old)

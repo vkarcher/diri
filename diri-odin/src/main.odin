@@ -190,7 +190,7 @@ Ctx_Target_Kind :: enum {
 	Split_Whole,  // a split, by its map (split_motion.odin); target_idx = the split
 	File_Link,    // chat file link present in the session's diff
 	Move_Targets, // memory popover: Move to <host> target picker (machine_move.odin)
-	Section, Account, Profile, Draft, // fork_hooks.odin: a sidebar folder (target_idx), the Claude account, the profile shown, a draft row (target_idx)
+	Section, Account, Profile, Draft, Git, // fork_hooks.odin: a sidebar folder (target_idx), the Claude account, the profile shown, a draft row (target_idx), the History tab (Git_Menu_On)
 }
 
 Ctx_File_Diff :: struct {
@@ -236,7 +236,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Delete_Profile, // fork_hooks.odin: arg = the account or profile
+	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Git_Act, Delete_Profile, // fork_hooks.odin: arg = the account, profile or Git_Act
 }
 
 CTX_MENU_MAX :: 24 // fork_hooks.odin: 16 upstream
@@ -297,6 +297,7 @@ Cmd_Item_Kind :: enum {
 	Schedule,         // schedules_ui.odin
 	Restart_Update,   // update_ready.odin
 	Resume_Conversation, // ccp_account.odin
+	Git_History, // git_history_ui.odin
 	New_Sidebar_Folder, // project_sections.odin
 	Whats_New,        // whats_new.odin
 	Check_Updates,    // opens Settings > About and checks, like the app menu's item (update_row.odin)
@@ -3155,7 +3156,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
 			n += 1
 		}
-	case .Section, .Account, .Profile, .Draft:
+	case .Section, .Account, .Profile, .Draft, .Git:
 		return fork_ctx_items(app, out) // fork_hooks.odin
 	}
 	return n
@@ -3325,6 +3326,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	n = canvas_cmd_append(app, query, out, n) // canvas_menu.odin
 	n = resume_cmd_append(app, query, out, n) // resume_by_id.odin
 	n = psec_cmd_append(app, query, out, n) // project_sections.odin
+	n = git_cmd_append(app, query, out, n) // git_history_ui.odin
 	if lbl := tr(app.locale, .Update_Restart); update_staged() && contains_ci(lbl, query) && n < len(out) {
 		out[n] = Cmd_Entry{kind = .Restart_Update, agent_idx = -1, label = lbl}
 		n += 1
@@ -3382,6 +3384,8 @@ execute_command :: proc(app: ^App_State, entry: Cmd_Entry, dlg_r, settings_r: Re
 		resume_open(app) // resume_by_id.odin
 	case .New_Sidebar_Folder:
 		psec_new(app) // project_sections.odin
+	case .Git_History:
+		git_history_open(app, app.active_agent) // git_history_ui.odin
 	case .Rename_Session:
 		_ = rename_start(app, app.active_agent)
 	case .New_Chat:
@@ -5105,6 +5109,8 @@ app_frame :: proc "c" (
 						trigger_overlay_entrance(&g_app)
 					}
 				}
+			} else if git_ctx_target(&g_app, ev.x, ev.y) { // git_history_ui.odin
+				fork_ctx_open(&g_app, ev.x, ev.y, width, height, &ctx_items, &ctx_count, &ctx_popup_r)
 			} else if layer_at(&g_app, ev.x, ev.y) == .Sheet && !is_home {
 				// Check if right-clicking a clickable chat file link that exists in the current session's diff.
 				g_ctx_file_diff = {}
@@ -8119,6 +8125,8 @@ app_frame :: proc "c" (
 						draw_ui_icon(&dl, .Folder, icx, icy, 13.0, icol)
 					case .New_Sidebar_Folder:
 						draw_ui_icon(&dl, .Folder_Plus, icx, icy, 13.0, icol)
+					case .Git_History:
+						draw_ui_icon(&dl, .Git_Branch_02, icx, icy, 13.0, icol)
 					case .Connect_Host:
 						draw_ui_icon(&dl, .Server, icx, icy, 13.0, icol)
 					case .Toggle_Privacy_Mode:

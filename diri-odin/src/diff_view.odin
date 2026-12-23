@@ -218,10 +218,12 @@ diff_view_tid :: proc() -> string { return string(g_dv.tid[:g_dv.tid_len]) }
 
 diff_view_has_active_text_field :: proc() -> bool {
 	if g_dv.mode == .Files do return false
+	if git_history_field() != nil do return true // git_history_ui.odin
 	return g_dv.editing || (g_df.open && g_df.focused) || g_dga.mode != .None
 }
 
 diff_view_active_text_field :: proc() -> (f: ^Text_Field, ctx_key: i64, allow_newlines: bool) {
+	if gf := git_history_field(); gf != nil do return gf, -6, false // git_history_ui.odin
 	if g_dga.mode != .None do return &g_dga.input, -5, false
 	if g_df.open && g_df.focused do return &g_df.field, -4, false
 	return &g_dv.edit_field, -3, true
@@ -1213,7 +1215,7 @@ diff_view_draw_header :: proc(dl: ^Draw_List, th: ^Theme, right, y, h, mx, my: f
 		v.tab_r = {}
 		return right
 	}
-	tabs := [4]string{"Last turn", "Uncommitted", "Branch", "Commits"}
+	tabs := [4]string{"Last turn", "Uncommitted", "Branch", "History"}
 	pad: f32 = 3
 	ws: [4]f32
 	total: f32 = pad * 2
@@ -1246,6 +1248,7 @@ diff_view_draw_header :: proc(dl: ^Draw_List, th: ^Theme, right, y, h, mx, my: f
 dv_side_w :: proc(v: ^Diff_View, w: f32) -> (side_w: f32, fits: bool) {
 	fits = w >= (v.mode == .Files ? 560 : 720)
 	if !fits || v.list_hidden do return 0, fits
+	if git_history_shown() do return git_history_side_w(w), true // git_history_ui.odin
 	// The minimum holds the toggle and both tabs with a three-digit count.
 	if v.mode == .Files do return clamp(math.floor(w * 0.28), 228, 320), true
 	return clamp(math.floor(w * 0.26), 228, 300), true
@@ -1439,6 +1442,7 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 		}
 	}
 	v.mode_r, v.list_tog_r = {}, {}
+	git_history_hide() // git_history_ui.odin
 	if v.mode == .Files {
 		v.list_r, v.body_r, v.refresh_r, v.find_btn_r, v.send_r, v.plus_r = {}, {}, {}, {}, {}, {}
 		v.layout_r, v.filter_r = {}, {}
@@ -1465,8 +1469,8 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 		_ = dv_draw_mode_tabs(dl, th, v, Rect{sr.x, sr.y, sr.w, DIFF_TOOLBAR_H}, mx, my, blocked, nfiles, true)
 		draw_rect(dl, Rect{sr.x, sr.y + DIFF_TOOLBAR_H - 1, sr.w, 1}, th.border)
 		if v.scope == .Commits {
-			lr := Rect{pane.x, pane.y + DIFF_TOOLBAR_H + 4, list_w, max(0, pane.h - DIFF_TOOLBAR_H - 10)}
-			anim |= diff_commits_draw_list(dl, th, lr, mx, my, blocked, dt)
+			lr := Rect{pane.x, pane.y + DIFF_TOOLBAR_H, list_w, max(0, pane.h - DIFF_TOOLBAR_H)}
+			anim |= git_history_draw(dl, th, app, lr, mx, my, focused, blocked, dt, out_ime_rect) // git_history_ui.odin
 		}
 	}
 
@@ -1559,7 +1563,12 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 	git_h := diff_git_bar_height(diff_view_tid())
 	git_r := Rect{right.x, right.y + right.h - git_h, right.w, git_h}
 	content_y := right.y + DIFF_TOOLBAR_H
-	if v.scope == .Commits && list_w == 0 && g_dc.log != nil && len(g_dc.log.commits) > 0 {
+	if v.scope == .Commits && !list_fits { // git_history_ui.odin
+		hr := Rect{right.x, content_y, right.w, git_history_top_h(right.y + right.h - git_h - content_y)}
+		anim |= git_history_draw(dl, th, app, hr, mx, my, focused, blocked, dt, out_ime_rect)
+		draw_rect(dl, Rect{hr.x, hr.y + hr.h, hr.w, 1}, th.border)
+		content_y += hr.h + 1
+	} else if v.scope == .Commits && list_w == 0 && g_dc.log != nil && len(g_dc.log.commits) > 0 {
 		cb_r := Rect{right.x, content_y, right.w, DIFF_COMMIT_BAR_H}
 		diff_commits_draw_narrow_bar(dl, th, cb_r, mx, my, blocked)
 		content_y += DIFF_COMMIT_BAR_H
@@ -2202,6 +2211,7 @@ diff_view_event :: proc(app: ^App_State, ev: Event) -> bool {
 		if !focused {
 			diff_view_focus(app, di)
 		}
+		if git_history_press(app, ev.x, ev.y) do return true // git_history_ui.odin
 		if diff_git_mouse_down(diff_view_cwd(), diff_view_tid(), ev.x, ev.y) {
 			g_df.focused = false
 			return true
@@ -2456,6 +2466,7 @@ diff_view_event :: proc(app: ^App_State, ev: Event) -> bool {
 		if !focused do return false
 		cmd := (ev.mods & MOD_CMD) != 0
 		shift := (ev.mods & MOD_SHIFT) != 0
+		if git_history_key(app, ev) do return true // git_history_ui.odin
 		if g_dga.mode != .None {
 			return diff_git_handle_key(diff_view_cwd(), diff_view_tid(), ev)
 		}

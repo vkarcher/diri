@@ -31,6 +31,7 @@ fk_clear :: proc() {
 	g_prof, g_prof_swipe, g_prof_notice, g_ccp, g_ccpp, g_ccpn, g_resume = {}, {}, {}, {}, {}, {}, {}
 	g_rename = {}
 	g_folder_drop = {}
+	git_history_reset()
 }
 
 // Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
@@ -1475,5 +1476,185 @@ test_fork_account_fault :: proc(t: ^testing.T) {
 
 		f := ccp_fault_of(.Use, "back", "ccp: l’API a répondu 409\n  échec\nccp: attribution du siège échouée\n")
 		testing.expect_value(t, f.kind, Ccp_Fault_Kind.No_Seat)
+	})
+}
+
+// History (git_history_ui.odin): from a session's menu to the graph, the branches, their menus and the names.
+@(test)
+test_fork_git_history :: proc(t: ^testing.T) {
+	fk_run(t, "git", proc(t: ^testing.T) {
+		dir := fmt.aprintf("%s/parser", os.get_env("HOME", context.temp_allocator))
+		defer delete(dir)
+		_ = os.make_directory_all(dir)
+		sh :: proc(t: ^testing.T, dir, script: string, loc := #caller_location) {
+			st, _, err, _ := proc_exec({command = {"/bin/sh", "-ec", script}, working_dir = dir}, context.temp_allocator)
+			testing.expectf(t, st.exit_code == 0, "%s", string(err), loc = loc)
+		}
+		sh(t, dir, `
+			c() { n=$((${n:-0}+1)); export GIT_AUTHOR_DATE="@$((1798000000 + n * 1800)) +0000"; export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"; echo "$1" >> "$2"; git add -A; git commit -q -m "$1"; }
+			git init -q -b main; git config user.name "Ada Martin"; git config user.email a@a; git config commit.gpgsign false
+			c "Start the parser" parser.txt; c "Read numbers" parser.txt; c "Read strings with escapes" parser.txt; git tag v0.1
+			git switch -q -c login; c "Keep one refresh in flight" login.txt; c "Wait for its answer" login.txt
+			git switch -q main; c "Report the line of an error" parser.txt
+			git switch -q -c cache; c "Cache the font atlas" cache.txt
+			git switch -q main; git merge -q --no-ff -m "Merge branch 'login'" login; c "Drop the old tokenizer, which nothing has called since the parser reads its own input" parser.txt
+			git init -q --bare "$PWD/../remote"; git remote add origin "$PWD/../remote"; git push -q -u origin main; git push -q origin main~2:refs/heads/theirs; git fetch -q
+			c "Name the token in errors" parser.txt; echo try >> cache2.txt; git stash -q -u; echo half >> parser.txt`)
+		git_reread(dir) // nothing is shown yet: no harm
+		a := find_agent_idx_by_id(&g_app, "s-a")
+		ts := app_store_thread_for_agent(&g_app, a)
+		delete(ts.cwd)
+		ts.cwd = strings.clone(dir)
+
+		// From the session's menu.
+		x, y := sc_at("s-a")
+		fk_press(x, y, right = true)
+		sc_shot("git_session_menu")
+		fk_pick(t, .Git_Act, int(Git_Act.Open))
+		testing.expect(t, git_history_shown() && diff_view_cwd() == dir, "the History tab, on the session's folder")
+		diff_commits_load_now(dir)
+		diff_git_status_load_now(dir)
+		sc_settle(10)
+		h := git_history_of()
+		testing.expect_value(t, len(h.nodes), 10)
+		testing.expect_value(t, git_name_of_head(h), "main")
+		sc_shot("git_graph")
+
+		// A row shows its commit; the first one shows what is not committed.
+		at :: proc(row: int) -> (x, y: f32) {
+			r := g_dc.list_r
+			return r.x + r.w * 0.7, r.y + 4 + (f32(row) + 0.5) * GIT_ROW_H - scroll_shown(&g_dc.scroll)
+		}
+		x, y = at(3)
+		fk_press(x, y)
+		testing.expect_value(t, diff_commits_selected_hash(), g_dc.log.commits[2].hash)
+		diff_commits_select_now(2)
+		sc_settle(8)
+		sc_shot("git_commit")
+		x, y = at(0)
+		fk_press(x, y)
+		testing.expect_value(t, g_dv.scope, Diff_Scope.Uncommitted)
+		diff_view_set_scope(.Commits)
+		sc_settle(4)
+
+		// A branch from a commit, by its menu and a typed name; spaces become dashes.
+		x, y = at(4)
+		want := strings.clone(g_dc.log.commits[3].hash, context.temp_allocator)
+		fk_press(x, y, right = true)
+		sc_shot("git_commit_menu")
+		fk_pick(t, .Git_Act, int(Git_Act.New_Branch))
+		sc_text("try this")
+		sc_shot("git_naming")
+		sc_key(.Enter)
+		sc_settle(6)
+		// Refused: the uncommitted change is to a file that differs there. The words are in the footer.
+		testing.expect(t, strings.has_prefix(dga_err_text(), "Commit or stash your changes first"), dga_err_text())
+		sc_shot("git_refused")
+		x, y = at(0)
+		fk_press(x, y, right = true)
+		fk_pick(t, .Git_Act, int(Git_Act.Stash))
+		testing.expect_value(t, len(git_history_of().stashes), 2)
+		testing.expect(t, dga_err_text() == "", "the next change clears the refusal")
+		for c, i in g_dc.log.commits do if c.hash == want do x, y = at(i)
+		fk_press(x, y, right = true)
+		fk_pick(t, .Git_Act, int(Git_Act.New_Branch))
+		sc_text("try this")
+		sc_key(.Enter)
+		sc_settle(6)
+		testing.expect_value(t, git_name_of_head(git_history_of()), "try-this")
+
+		// The branches: found by name, renamed, switched, merged, deleted.
+		bar :: proc() -> (x, y: f32) {return g_dc.list_r.x + 40, g_dv.pane_r.y + DIFF_TOOLBAR_H + GIT_BAR_H * 0.5}
+		x, y = bar()
+		if g_dv.list_r.w == 0 && g_dv.pane_r.w < 720 do y = g_dv.pane_r.y + DIFF_TOOLBAR_H + GIT_BAR_H * 0.5
+		fk_press(x, y)
+		sc_shot("git_branches")
+		row :: proc(name: string) -> (x, y: f32) {
+			h := git_history_of()
+			n := 0
+			for i in 0 ..< 40 {
+				if s, ok := git_row_name(h, i); ok && s == name do return at(i)
+				n += 1
+			}
+			return -1, -1
+		}
+		x, y = row("cache")
+		sc_frame(Event{kind = .Mouse_Move, x = x, y = y})
+		sc_settle(3)
+		sc_shot("git_branch_hover")
+		fk_press(x, y, right = true)
+		sc_shot("git_branch_menu")
+		fk_pick(t, .Git_Act, int(Git_Act.Rename))
+		testing.expect_value(t, field_str(git_history_field()), "cache")
+		sc_text("font cache")
+		sc_key(.Enter)
+		sc_settle(6)
+		_, renamed := cp_resolve_commit(dir, "refs/heads/font-cache")
+		testing.expect(t, renamed, "renamed")
+
+		// With commits of its own, a branch is deleted only once that is confirmed.
+		x, y = bar()
+		fk_press(x, y)
+		sc_text("font")
+		x, y = row("font-cache")
+		fk_press(x, y, right = true)
+		fk_pick(t, .Git_Act, int(Git_Act.Delete))
+		sc_settle(4)
+		_, still := cp_resolve_commit(dir, "refs/heads/font-cache")
+		testing.expect(t, still, "asked first")
+		sc_shot("git_ask")
+		x, y = git_yes_at()
+		fk_press(x, y)
+		_, still = cp_resolve_commit(dir, "refs/heads/font-cache")
+		testing.expect(t, !still, "deleted once confirmed")
+
+		// While a session works in the folder, a change of files asks too.
+		sc_key(.Escape)
+		sc_key(.Escape)
+		x, y = bar()
+		fk_press(x, y)
+		a = find_agent_idx_by_id(&g_app, "s-a") // the pane's row moved it
+		g_app.agents[a].turn = .Working
+		x, y = row("main")
+		fk_press(x, y, right = true)
+		fk_pick(t, .Git_Act, int(Git_Act.Switch))
+		testing.expect_value(t, git_name_of_head(git_history_of()), "try-this")
+		sc_shot("git_busy")
+		x, y = git_yes_at()
+		fk_press(x, y)
+		testing.expect_value(t, git_name_of_head(git_history_of()), "main")
+		g_app.agents[a].turn = .Idle
+
+		// A merge that stops: the strip says so, and gives a way back.
+		sh(t, dir, "git switch -q -c clash main~1; echo other >> parser.txt; git commit -q -am 'Another ending'; git switch -q main")
+		git_reread(dir)
+		sc_settle(4)
+		x, y = row("clash")
+		fk_press(x, y, right = true)
+		fk_pick(t, .Git_Act, int(Git_Act.Merge))
+		testing.expect(t, git_history_of().pending == .Merge && git_history_of().conflicts == 1, "stopped on a conflict")
+		testing.expect_value(t, dga_err_text(), "")
+		sc_settle(4)
+		sc_shot("git_conflict")
+		if len(g_sc.png) > 0 {
+			g_app.dark_mode = false
+			sc_settle(20)
+			sc_shot("git_conflict_light")
+			x, y = bar()
+			fk_press(x, y)
+			sc_shot("git_graph_light")
+			g_app.dark_mode = true
+		}
+
+		// Wide enough, the list stands beside the diff.
+		if di := diff_agent_idx(&g_app); di >= 0 {
+			select_agent(&g_app, di)
+			if si := split_active_index(&g_app); si >= 0 do for p, pi in g_app.splits[si].panes[:g_app.splits[si].pane_count] do if p != di {
+				split_remove_pane(&g_app, si, pi)
+				break
+			}
+			sc_settle(30)
+			sc_shot("git_wide")
+		}
 	})
 }
