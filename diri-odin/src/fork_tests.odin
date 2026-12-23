@@ -1663,6 +1663,73 @@ test_fork_git_history :: proc(t: ^testing.T) {
 
 // Agent cards: made, started, shown again, changed, moved and removed, with their faces on the sessions.
 @(test)
+test_fork_git_repositories :: proc(t: ^testing.T) {
+	fk_run(t, "git-repos", proc(t: ^testing.T) {
+		home := os.get_env("HOME", context.temp_allocator)
+		tmp, terr := os.make_directory_temp("", "diri-git-repos-*", context.allocator) // the scratch HOME is in Diri's own repository
+		testing.expect(t, terr == nil)
+		defer {
+			_ = os.remove_all(tmp)
+			delete(tmp)
+		}
+		dir := fmt.aprintf("%s/work", tmp)
+		defer delete(dir)
+		_ = os.make_directory_all(dir)
+		st, _, err, _ := proc_exec({command = {"/bin/sh", "-ec", `
+			r() { mkdir -p "$1"; git init -q -b "$2" "$1"; git -C "$1" -c user.name=Ada -c user.email=a@a -c commit.gpgsign=false commit -q --allow-empty -m "Start $1"; touch -t "$3" "$1/.git/logs/HEAD"; }
+			r mac-utility main 202601010000; r public/dockline a-long-branch-name-that-does-not-fit-anywhere 202601030000; r omnivolt main 202601020000
+			git -C omnivolt worktree add -q ../volt-fix -b fix; touch -t 202512310000 omnivolt/.git/worktrees/volt-fix/logs/HEAD
+			mkdir -p notes .hidden; git init -q .hidden/x; git init -q "$HOME/Documents/private"`}, working_dir = dir}, context.temp_allocator)
+		testing.expectf(t, st.exit_code == 0, "%s", string(err))
+		for r in git_repos_in(home, context.temp_allocator) do testing.expect(t, !strings.contains(r.path, "Documents"), "macOS would ask about this folder")
+
+		a := find_agent_idx_by_id(&g_app, "s-a")
+		ts := app_store_thread_for_agent(&g_app, a)
+		delete(ts.cwd)
+		ts.cwd = strings.clone(dir)
+		open :: proc(t: ^testing.T) {
+			x, y := sc_at("s-a")
+			fk_press(x, y, right = true)
+			fk_pick(t, .Git_Act, int(Git_Act.Open))
+			sc_settle(20)
+		}
+		open(t)
+		testing.expect(t, git_repos_listing() && diff_view_cwd() == dir, "the folder's repositories")
+		names: [dynamic]string
+		defer delete(names)
+		for r in git_repos_in(dir, context.temp_allocator) do append(&names, fmt.tprintf("%s@%s", r.path[len(dir) + 1:], r.branch))
+		testing.expect_value(t, strings.join(names[:], " ", context.temp_allocator), "public/dockline@a-long-branch-name-that-does-not-fit-anywhere omnivolt@main mac-utility@main volt-fix@fix")
+		sc_shot("git-repos")
+
+		// The second one, then back.
+		lr := g_dc.list_r
+		fk_press(lr.x + 60, lr.y + 4 + GIT_ROW_H * 1.5)
+		repo := fmt.tprintf("%s/omnivolt", dir)
+		testing.expect_value(t, diff_view_cwd(), repo)
+		diff_commits_load_now(diff_view_cwd())
+		diff_git_status_load_now(diff_view_cwd())
+		sc_settle(20)
+		testing.expect(t, !git_repos_listing() && git_name_of_head(git_history_of()) == "main")
+		sc_shot("git-repos-one")
+		fk_press(g_dv.pane_r.x + 20, git_bar_y())
+		testing.expect(t, diff_view_cwd() == dir, "back to the list")
+		sc_settle(20)
+		testing.expect(t, git_repos_listing())
+
+		// A press under the last row picks nothing.
+		fk_press(lr.x + 60, g_dc.list_r.y + 4 + GIT_ROW_H * 4.5)
+		testing.expect(t, diff_view_cwd() == dir)
+
+		// A folder without any.
+		delete(ts.cwd)
+		ts.cwd = fmt.aprintf("%s/notes", dir)
+		open(t)
+		testing.expect(t, git_repos_listing() && len(git_repos_words(400)) == 0)
+		sc_shot("git-repos-none")
+	})
+}
+
+@(test)
 test_fork_agent_cards :: proc(t: ^testing.T) {
 	testing.expect_value(t, card_line(" hermes -p steve\nrm x\x1b ", 64), "hermes -p steve rm x")
 	fk_run(t, "fork-cards", proc(t: ^testing.T) {

@@ -116,7 +116,10 @@ git_history_of :: proc() -> ^Git_History {
 	return g_dc.log != nil && g_dc.log.cwd == diff_view_cwd() ? g_dc.log.hist : nil
 }
 
-git_history_reset :: proc() {g_gh = {}} // tests
+git_history_reset :: proc() { // tests
+	g_gh = {}
+	git_repos_reset()
+}
 
 // ── Opening ──────────────────────────────────────────────────────────────────
 
@@ -126,8 +129,7 @@ GIT_OPEN_LABEL := [Locale]string {
 	.ZH = "Git 历史与分支",
 }
 
-// The local folder session `idx` is in, when it is under git.
-@(private = "file")
+// The local folder session `idx` is in: under git, or perhaps holding repositories (git_repos.odin).
 git_session_dir :: proc(app: ^App_State, idx: int) -> string {
 	if idx < 0 || idx >= app.agent_count do return ""
 	a := &app.agents[idx]
@@ -136,9 +138,7 @@ git_session_dir :: proc(app: ^App_State, idx: int) -> string {
 	app.active_agent = idx
 	dir, _ := prt_thread_location(app)
 	app.active_agent = was
-	dir = strings.trim_right(dir, "/")
-	for d := dir; len(d) > 0; d = d[:max(0, strings.last_index_byte(d, '/'))] do if os.exists(fmt.tprintf("%s/.git", d)) do return dir
-	return ""
+	return strings.trim_right(dir, "/")
 }
 
 git_session_ctx_item :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
@@ -161,6 +161,7 @@ git_history_open :: proc(app: ^App_State, idx: int) {
 		if si, pi := find_split_for_agent(app, idx); si >= 0 do focus_split_pane(app, si, pi)
 		else do select_agent(app, idx)
 	}
+	git_repos_reset() // the list is read again
 	diff_view_open(app, dir, false)
 	diff_view_set_mode(app, .Changes)
 	diff_view_set_scope(.Commits)
@@ -200,13 +201,14 @@ git_mtime :: proc(dir, f: string) -> i64 {
 // ── Drawing ──────────────────────────────────────────────────────────────────
 
 git_history_side_w :: proc(w: f32) -> f32 {return clamp(w * 0.42, 300, 560)}
-git_history_top_h :: proc(h: f32) -> f32 {return max(min(h, 170), h * 0.5)}
+git_history_top_h :: proc(h: f32) -> f32 {return git_repos_listing() ? h : max(min(h, 170), h * 0.5)}
 
 // diff_view_draw: nothing of the tab is on screen until it is drawn.
 git_history_hide :: proc() {
 	g := &g_gh
 	g.area, g.branch_r, g.fetch_r, g.pull_r, g.find_r, g.new_r = {}, {}, {}, {}, {}, {}
 	g.name_ok_r, g.name_no_r, g.yes_r, g.no_r, g.hover_r = {}, {}, {}, {}, {}
+	git_repos_hide()
 }
 
 @(private = "file")
@@ -232,6 +234,7 @@ git_history_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, area: Rect
 	}
 	g.area = area
 	g_dc.list_r = {}
+	if shown, moving := git_repos_draw(dl, th, app, area, mx, my, blocked, dt); shown do return moving
 	h := git_history_of()
 	if h == nil || area.h < GIT_BAR_H {
 		reading := g_dc.log == nil || g_dc.log.cwd != diff_view_cwd()
@@ -306,8 +309,9 @@ git_draw_bar :: proc(dl: ^Draw_List, th: ^Theme, h: ^Git_History, r: Rect, mx, m
 		}
 	}
 	name := h.cur >= 0 ? h.refs[h.cur].name : len(h.head) > 0 ? fmt.tprintf("No branch, at %s", h.head[:min(7, len(h.head))]) : "No commits yet"
-	w := min(measure_text(name, 12.5, .Medium) + 46, right - r.x - 14)
-	g.branch_r = Rect{r.x + 6, cy - 13, w, 26}
+	left := r.x + git_repos_draw_back(dl, th, r, mx, my, blocked)
+	w := min(measure_text(name, 12.5, .Medium) + 46, right - left - 14)
+	g.branch_r = Rect{left + 6, cy - 13, w, 26}
 	hov := !blocked && rect_contains(g.branch_r, mx, my)
 	if hov || g.branches do draw_rect(dl, g.branch_r, g.branches ? th.active_fill : th.hover_fill, 7)
 	draw_ui_icon(dl, .Git_Branch_02, g.branch_r.x + 14, cy, 13, th.text_secondary)
@@ -622,6 +626,7 @@ git_history_press :: proc(app: ^App_State, x, y: f32) -> bool {
 		return false
 	}
 	if g_dc.list_r.w > 0 && scroll_area_pointer_down(&g_dc.scroll, g_dc.list_r, x, y) do return true
+	if g.naming == .None && git_repos_press(x, y) do return true
 	h := git_history_of()
 	if h == nil do return true
 	hit :: proc(r: Rect, x, y: f32) -> bool {return r.w > 0 && rect_contains(r, x, y)}
@@ -779,7 +784,8 @@ git_start :: proc(app: ^App_State, op: Git_Op, a := "", b := "", from := "") {
 	if op in GIT_OP_TOUCHES_FILES {
 		for i in 0 ..< app.agent_count {
 			if !row_working(&app.agents[i]) do continue
-			if !wtc_inside(wtc_realpath(git_session_dir(app, i)), h.top) do continue // git gives h.top with its links followed
+			// The pane's own session may work here from a folder above. git gives h.top with its links followed.
+			if agent_id(&app.agents[i]) != diff_view_tid() && !wtc_inside(wtc_realpath(git_session_dir(app, i)), h.top) do continue
 			git_ask(op, a, b, at, true)
 			return
 		}
@@ -920,6 +926,7 @@ git_ctx_act :: proc(app: ^App_State, act: Git_Act) {
 // ── For the tests ────────────────────────────────────────────────────────────
 
 git_name_of_head :: proc(h: ^Git_History) -> string {return h != nil && h.cur >= 0 ? h.refs[h.cur].name : ""}
+git_bar_y :: proc() -> f32 {return g_gh.area.y + GIT_BAR_H * 0.5}
 git_yes_at :: proc() -> (x, y: f32) {return g_gh.yes_r.x + 8, g_gh.yes_r.y + 8}
 git_row_name :: proc(h: ^Git_History, i: int) -> (name: string, ok: bool) {
 	rows := git_rows(h)

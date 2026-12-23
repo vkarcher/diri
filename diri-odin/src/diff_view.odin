@@ -1585,6 +1585,7 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 		if v.scope == .Commits && g_dc.log != nil && !diff_commits_loading() {
 			msg = len(g_dc.log.err) > 0 ? g_dc.log.err : (len(g_dc.log.commits) == 0 ? "No commits yet" : "Select a commit")
 		}
+		if git_repos_listing() do msg = git_repos_words(content.h) // git_repos.odin
 		draw_text_center(dl, msg, content, 12.5, th.text_muted)
 		if git_h > 0 do anim |= diff_git_draw_bar(dl, th, app, git_r, diff_view_tid(), mx, my, focused, blocked, out_ime_rect)
 		else do g_dga.bar_r = {}
