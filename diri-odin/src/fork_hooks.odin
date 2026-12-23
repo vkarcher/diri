@@ -3,7 +3,7 @@ package diri
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
 // conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, term_resume,
-// resume_by_id, session_swap.
+// resume_by_id, session_swap, folder_tint.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 
@@ -34,6 +34,9 @@ fork_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item) -> (n
 	#partial switch app.ctx_menu.target_kind {
 	case .Section:
 		if si := app.ctx_menu.target_idx; si >= 0 && si < len(g_psec) do psec_folder_ctx_items(app, si, out, &n)
+	case .Draft:
+		out[0] = Ctx_Menu_Item{.Discard_Draft, tr(app.locale, .Tip_Discard_Draft), true, 0}
+		n = 1
 	case .Account:
 		ccp_ctx_items(app, out, &n)
 	case .Profile:
@@ -60,7 +63,7 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		if kind == .Group do psec_new(app, t)
 		else if on_agent do psec_new(app, app.agents[t].group, t)
 	case .Set_Section_Tint:
-		if kind == .Section do psec_set_tint(app, t, arg)
+		if kind == .Section do psec_set_tint(app, t, g_tint_at) // folder_tint.odin
 	case .Remove_Section:
 		if kind == .Section do psec_remove(app, t)
 	case .Rename_Section:
@@ -79,6 +82,8 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		rename_start_profile(app, arg)
 	case .Delete_Profile:
 		prof_delete(app, arg)
+	case .Discard_Draft:
+		if kind == .Draft do sbc_close_draft(app, t) // sidebar_close.odin
 	case .Swap_Session:
 		if on_agent do swap_session(app, t)
 	case .Copy_Resume_Command:
@@ -96,8 +101,10 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 fork_sidebar_ctx_target :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool {
 	kind, idx := Ctx_Target_Kind.None, 0
 	for row in sg.rows[:sg.row_count] do if row.kind == .Profiles && rect_contains(row.r, x, y) do kind, idx = .Profile, g_prof.active
+	for row in sg.rows[:sg.row_count] do if row.kind == .Draft && rect_contains(row.r, x, y) do kind, idx = .Draft, row.agent_idx
 	for si in 0 ..< len(g_psec) do if rect_contains(sg.sbg.psec_r[si], x, y) do kind, idx = .Section, si
 	if kind == .None do return false
+	g_tint_at = -1 // folder_tint.odin
 	app.ctx_menu = Ctx_Menu_State{target_kind = kind, target_idx = idx, pos_x = x, pos_y = y}
 	return true
 }

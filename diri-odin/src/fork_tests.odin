@@ -295,8 +295,34 @@ test_fork_folders :: proc(t: ^testing.T) {
 
 		// Its menu.
 		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
-		fk_pick(t, .Set_Section_Tint, 2)
-		testing.expect_value(t, g_psec[0].tint, 2)
+		swatch :: proc(t: int) -> (x, y: f32) {
+			top, _ := behavior_top_overlay(&g_app.beh)
+			r := tint_swatch_rect({top.bounds.x + 6, top.bounds.y + 6 + 30, top.bounds.w - 12, 28}, t)
+			return r.x + r.w * 0.5, r.y + r.h * 0.5
+		}
+		// Pointing at a swatch colours the folder; leaving the menu puts its own colour back.
+		x, y = swatch(4)
+		sc_frame(Event{kind = .Mouse_Move, x = x, y = y})
+		testing.expect(t, tint_shown(&g_app, 0) == 4 && g_psec[0].tint == 0, "a preview")
+		if len(g_sc.png) > 0 do time.sleep(1200 * time.Millisecond) // the colour's name, in the frame only
+		sc_settle(60)
+		sc_shot("tint_preview")
+		sc_key(.Escape)
+		testing.expect_value(t, tint_shown(&g_app, 0), 0)
+		for want in ([]int{2, 8, 0, 6}) {
+			fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+			x, y = swatch(want)
+			fk_press(x, y)
+			testing.expect_value(t, g_psec[0].tint, want)
+		}
+		sc_shot("tint_set")
+		// With the keys: down to the swatches, which start on its own colour, then along them.
+		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
+		for k in ([]Key_Code{.Down, .Left, .Left}) do sc_key(k)
+		sc_shot("tint_keys")
+		testing.expect(t, tint_shown(&g_app, 0) == 4 && g_psec[0].tint == 6)
+		sc_key(.Enter)
+		testing.expect_value(t, g_psec[0].tint, 4)
 		fk_press(hr.x + 60, hr.y + hr.h * 0.5, right = true)
 		fk_pick(t, .Section_To_Profile, 0)
 		testing.expect_value(t, sc_rows(), "cadef")
@@ -823,4 +849,60 @@ test_fork_profiles_file :: proc(t: ^testing.T) {
 		prof_parse(transmute([]u8)bad)
 		testing.expect_value(t, len(g_prof.names), 0)
 	}
+}
+
+// A draft row closes from its ✕ and from its menu, also as the only row of a project listed in a folder.
+@(test)
+test_fork_draft_close :: proc(t: ^testing.T) {
+	fk_run(t, "fork-draft", proc(t: ^testing.T) {
+		for id in ([]string{"s-g", "s-h"}) do g_app.agents[find_agent_idx_by_id(&g_app, id)].archived = true
+		sbg_mark_dirty(&g_app, true)
+		psec_new(&g_app, 1)
+		rename_end(&g_app, true)
+		sc_settle(12)
+		for shown in ([]bool{true, false}) {
+			start_new_chat_home(&g_app, 1)
+			sc_settle(12)
+			if !shown do sc_click("s-a")
+			sg := sc_geom()
+			at := -1
+			for row, ri in sg.rows[:sg.row_count] do if row.kind == .Draft do at = ri
+			if !testing.expect(t, at >= 0, "the draft is listed") do return
+			c := sg.row_close_r[at]
+			sc_frame(Event{kind = .Mouse_Move, x = c.x + 11, y = c.y + 11})
+			sc_settle(3)
+			sc_shot(shown ? "draft_hover" : "draft_hover_away")
+			fk_press(c.x + 11, c.y + 11)
+			sc_shot(shown ? "draft_closed" : "draft_closed_away")
+			testing.expect_value(t, home_draft_count(&g_app), 0)
+		}
+
+		// From its menu.
+		start_new_chat_home(&g_app, 1)
+		sc_settle(12)
+		draft :: proc() -> (r: Rect) {
+			sg := sc_geom()
+			for row in sg.rows[:sg.row_count] do if row.kind == .Draft do r = row.r
+			return
+		}
+		r := draft()
+		fk_press(r.x + 60, r.y + r.h * 0.5, right = true)
+		sc_shot("draft_menu")
+		fk_pick(t, .Discard_Draft)
+		testing.expect_value(t, home_draft_count(&g_app), 0)
+
+		// An empty profile opens on a home screen without a draft row; one made there closes without leaving
+		// the profile.
+		prof_switch(&g_app, 0)
+		sc_settle(60)
+		sc_shot("draft_empty_profile")
+		testing.expect(t, g_prof.active == 0 && sc_open() == "" && draft().w == 0, "an empty home")
+		start_new_chat_home(&g_app)
+		sc_settle(12)
+		r = draft()
+		if !testing.expect(t, r.w > 0, "a draft asked for is listed") do return
+		fk_press(r.x + r.w - 19, r.y + r.h * 0.5)
+		sc_settle(30)
+		testing.expect(t, g_prof.active == 0 && sc_open() == "" && home_draft_count(&g_app) == 0, "still in the profile")
+	})
 }

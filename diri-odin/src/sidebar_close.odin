@@ -80,7 +80,7 @@ sbc_next :: proc(app: ^App_State, ids: []Sbsel_Id) -> (next: Sbsel_Id) {
 	can :: proc(app: ^App_State, ids: []Sbsel_Id, i: int) -> bool {
 		if i < 0 || i >= app.agent_count || i == app.active_agent do return false
 		id := agent_id(&app.agents[i])
-		if len(id) == 0 || sbc_in(ids, id) || row_dup_hidden(&app.agents[i]) do return false
+		if len(id) == 0 || sbc_in(ids, id) || row_dup_hidden(&app.agents[i]) || prof_elsewhere(app, i) do return false // profiles.odin
 		return !sbg_closed_now(app, i)
 	}
 

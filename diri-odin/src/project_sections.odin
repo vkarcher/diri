@@ -32,7 +32,7 @@ Proj_Section :: struct {
 	profile:   string,          // profiles.odin: the profile it belongs to, "" = the last one
 }
 
-// Muted tints only: they sit behind a whole folder at a low opacity.
+// Muted tints only: they sit behind a whole folder at a low opacity. Far enough apart to tell as swatches.
 Psec_Tint :: struct {
 	key: string, // in sections.json
 	rgb: [3]f32,
@@ -40,14 +40,14 @@ Psec_Tint :: struct {
 
 PSEC_TINTS := [?]Psec_Tint {
 	{"", {0, 0, 0}},
-	{"slate", {0.48, 0.53, 0.58}},
-	{"sage", {0.54, 0.60, 0.48}},
-	{"sand", {0.66, 0.59, 0.48}},
-	{"brick", {0.60, 0.44, 0.38}},
-	{"plum", {0.55, 0.46, 0.56}},
-	{"mist", {0.48, 0.56, 0.61}},
-	{"moss", {0.44, 0.54, 0.49}},
-	{"ink", {0.42, 0.44, 0.53}},
+	{"slate", {0.55, 0.59, 0.64}},
+	{"sage", {0.51, 0.66, 0.46}},
+	{"sand", {0.78, 0.66, 0.42}},
+	{"brick", {0.74, 0.44, 0.38}},
+	{"plum", {0.66, 0.47, 0.70}},
+	{"mist", {0.42, 0.64, 0.76}},
+	{"moss", {0.34, 0.58, 0.52}},
+	{"ink", {0.43, 0.48, 0.74}},
 }
 
 psec_tint_color :: proc(t: int, alpha: f32) -> Color {
@@ -370,16 +370,13 @@ psec_move_to_items :: proc(app: ^App_State, skip, limit: int, out: ^[CTX_MENU_MA
 	}
 }
 
-// Folder header menu: rename, the other profiles, tints, then remove.
+// Folder header menu: rename, its colour, the other profiles, then remove.
 psec_folder_ctx_items :: proc(app: ^App_State, si: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
 	out[n^] = Ctx_Menu_Item{.Rename_Section, tr(app.locale, .Ctx_Rename), false, 0}
 	n^ += 1
+	out[n^] = Ctx_Menu_Item{.Set_Section_Tint, "", false, 0} // drawn as swatches (folder_tint.odin)
+	n^ += 1
 	prof_ctx_items(app, .Section_To_Profile, out, n) // profiles.odin
-	for t in 0 ..< len(PSEC_TINTS) {
-		if t == g_psec[si].tint || n^ >= FORK_MENU_MAX - 1 do continue
-		out[n^] = Ctx_Menu_Item{.Set_Section_Tint, t == 0 ? PSEC_STRINGS[app.locale][.No_Tint] : fmt.tprintf(PSEC_STRINGS[app.locale][.Tint], PSEC_TINT_NAMES[app.locale][t]), false, t}
-		n^ += 1
-	}
 	out[n^] = Ctx_Menu_Item{.Remove_Section, PSEC_STRINGS[app.locale][.Remove_Section], false, 0}
 	n^ += 1
 }
@@ -571,7 +568,8 @@ psec_handle_click :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool
 psec_draw_headers :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th: ^Theme, mx, my: f32, hov_ok: bool, lbl_pt, vp_top, vp_bot: f32) {
 	g := &sg.sbg
 	for si in 0 ..< len(g_psec) {
-		if b := g.psec_bg[si]; g_psec[si].tint > 0 && b.y < vp_bot && b.y + b.h > vp_top do draw_rect(dl, b, psec_tint_color(g_psec[si].tint, th.dark ? 0.10 : 0.14), 10.0)
+		tint := tint_shown(app, si) // folder_tint.odin
+		if b := g.psec_bg[si]; tint > 0 && b.y < vp_bot && b.y + b.h > vp_top do draw_rect(dl, b, psec_tint_color(tint, th.dark ? 0.16 : 0.18), 10.0)
 		r := g.psec_r[si]
 		if r.w <= 0 || r.y + r.h < vp_top || r.y > vp_bot do continue
 		if g_rename.on && g_rename.folder == si + 1 { // session_rename.odin: the name being edited
@@ -623,15 +621,14 @@ Psec_Str :: enum {
 	New_Section,
 	Out_Of_Section,
 	Remove_Section,
-	Tint,
 	No_Tint,
 	Project_Out,
 }
 
 PSEC_STRINGS := [Locale][Psec_Str]string {
-	.EN = {.New_Section = "New folder", .Out_Of_Section = "Remove from folder", .Remove_Section = "Remove folder", .Tint = "Tint: %s", .No_Tint = "No tint", .Project_Out = "Remove %s from folder"},
-	.ES = {.New_Section = "Nueva carpeta", .Out_Of_Section = "Quitar de la carpeta", .Remove_Section = "Quitar carpeta", .Tint = "Tono: %s", .No_Tint = "Sin tono", .Project_Out = "Quitar %s de la carpeta"},
-	.ZH = {.New_Section = "新建文件夹", .Out_Of_Section = "移出文件夹", .Remove_Section = "移除文件夹", .Tint = "色调：%s", .No_Tint = "无色调", .Project_Out = "将%s移出文件夹"},
+	.EN = {.New_Section = "New folder", .Out_Of_Section = "Remove from folder", .Remove_Section = "Remove folder", .No_Tint = "No color", .Project_Out = "Remove %s from folder"},
+	.ES = {.New_Section = "Nueva carpeta", .Out_Of_Section = "Quitar de la carpeta", .Remove_Section = "Quitar carpeta", .No_Tint = "Sin color", .Project_Out = "Quitar %s de la carpeta"},
+	.ZH = {.New_Section = "新建文件夹", .Out_Of_Section = "移出文件夹", .Remove_Section = "移除文件夹", .No_Tint = "无颜色", .Project_Out = "将%s移出文件夹"},
 }
 
 PSEC_TINT_NAMES := [Locale][9]string {

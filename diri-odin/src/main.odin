@@ -190,7 +190,7 @@ Ctx_Target_Kind :: enum {
 	Split_Whole,  // a split, by its map (split_motion.odin); target_idx = the split
 	File_Link,    // chat file link present in the session's diff
 	Move_Targets, // memory popover: Move to <host> target picker (machine_move.odin)
-	Section, Account, Profile, // fork_hooks.odin: a sidebar folder (target_idx), the Claude account, the profile shown
+	Section, Account, Profile, Draft, // fork_hooks.odin: a sidebar folder (target_idx), the Claude account, the profile shown, a draft row (target_idx)
 }
 
 Ctx_File_Diff :: struct {
@@ -236,7 +236,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Delete_Profile, // fork_hooks.odin: arg = the account or profile
+	Copy_Resume_Command, Use_Account, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Delete_Profile, // fork_hooks.odin: arg = the account or profile
 }
 
 CTX_MENU_MAX :: 24 // fork_hooks.odin: 16 upstream
@@ -3154,7 +3154,7 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
 			n += 1
 		}
-	case .Section, .Account, .Profile:
+	case .Section, .Account, .Profile, .Draft:
 		return fork_ctx_items(app, out) // fork_hooks.odin
 	}
 	return n
@@ -4876,6 +4876,7 @@ app_frame :: proc "c" (
 						ir := Rect{ctx_popup_r.x + 6, ctx_popup_r.y + 6 + f32(i) * 30, ctx_popup_r.w - 12, 28}
 						if rect_contains(ir, ev.x, ev.y) {
 							behavior_set_roving_index(&g_app.beh, ID_CONTEXT_MENU, i32(i))
+							tint_hover(ctx_items[i], ir, ev.x) // folder_tint.odin
 							break
 						}
 					}
@@ -5744,7 +5745,9 @@ app_frame :: proc "c" (
 			dlg_ring := [?]Widget_Id{ID_SETTINGS_CLOSE}
 			pp_sync(&g_app)
 			tfp_sync(&g_app)
+			if tint_key(&g_app, ctx_items[:ctx_count], ev.key) do continue // folder_tint.odin
 			outcome, oid, idx := behavior_key_down(&g_app.beh, ev.key, ev.mods, dlg_ring[:])
+			if outcome == .Roving_Moved && oid == ID_CONTEXT_MENU && int(idx) < ctx_count do tint_follow(&g_app, ctx_items[idx])
 			if outcome == .Roving_Moved && oid == ID_PROJECT_TARGET_MENU do pp_follow(int(idx))
 			if outcome == .Roving_Moved && oid == ID_TERM_FONT_MENU do tfp_follow(int(idx))
 			if outcome == .Roving_Moved && oid == ID_CHECKOUT_MENU do ckm_follow(&ckm, int(idx))
@@ -8296,6 +8299,7 @@ app_frame :: proc "c" (
 			for i in 0 ..< ctx_count {
 				item := ctx_items[i]
 				ir := Rect{ctx_popup_r.x + 6, ctx_popup_r.y + 6 + f32(i) * 30, ctx_popup_r.w - 12, 28}
+				if tint_draw(&dl, &g_app, item, ir, &th) do continue // folder_tint.odin
 				rov := (ov.roving_index == i32(i))
 				if rov {
 					fill := item.destructive ? Color{0.92, 0.32, 0.32, th.dark ? 0.16 : 0.11} : th.hover_fill

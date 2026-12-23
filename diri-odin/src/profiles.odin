@@ -193,6 +193,9 @@ prof_of_agent :: proc(app: ^App_State, idx: int) -> int {
 	return g_prof.active
 }
 
+// Whether session `idx` belongs to a profile that is not shown: closing a row must not land there.
+prof_elsewhere :: proc(app: ^App_State, idx: int) -> bool {return prof_enabled() && prof_of_agent(app, idx) != g_prof.active}
+
 // sbg_rebuild, once parents are known: files new sessions under the active profile, hides the other
 // profiles' rows, and keeps each profile's strongest signal for the switch.
 prof_filter :: proc(app: ^App_State) {
@@ -235,8 +238,7 @@ prof_show :: proc(app: ^App_State, p: int) {
 	sbg_mark_dirty(app, true)
 	app.sidebar_scroll.offset = 0
 	// An empty profile's home screen leaves no "Untitled" row behind, unless something is in its box.
-	blank := len(strings.trim_space(field_str(&app.composer_field))) == 0 && len(app.composer_attachments) == 0 && g_paste_chips.n == 0 && g_secret_chips.n == 0
-	draft := blank && hd_on_home(app) ? hd_current(app) : -1
+	draft := prof_home_blank(app) ? hd_current(app) : -1
 	defer if draft >= 0 && !home_draft_selected(app, draft) && !app.home_drafts.d[draft].pending do home_draft_remove(app, draft)
 	i := find_agent_idx_by_id(app, g_prof.last[p])
 	if i < 0 || app.agents[i].archived || prof_of_agent(app, i) != p do i = prof_latest(app, p)
@@ -246,7 +248,14 @@ prof_show :: proc(app: ^App_State, p: int) {
 		g := app.active_agent >= 0 && app.active_agent < app.agent_count ? app.agents[app.active_agent].group : app.new_chat_group
 		if si := psec_of_group(app, g); si >= 0 && prof_of_folder(si) != p do g = -1 // else the new session lands in the other profile
 		start_new_chat_home(app, g)
+		if prof_home_blank(app) do home_draft_remove(app, hd_current(app)) // no "Untitled" row nobody asked for
 	}
+}
+
+// The home screen is shown with nothing in its box: no words, file or paste.
+@(private = "file")
+prof_home_blank :: proc(app: ^App_State) -> bool {
+	return hd_on_home(app) && len(strings.trim_space(field_str(&app.composer_field))) == 0 && len(app.composer_attachments) == 0 && g_paste_chips.n == 0 && g_secret_chips.n == 0
 }
 
 // Profile `p`'s most recent session still in its list, -1 = none.
