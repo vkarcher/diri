@@ -100,7 +100,9 @@ settings_tab_scrolls :: proc(tab: Settings_Tab) -> bool {
 		return true
 	case .Hosts:
 		return g_rsetup.open // remote_setup.odin
-	case .Usage, .Events, .Notifications, .About, .Accounts, .Phone:
+	case .Accounts:
+		return ccp_on() // ccp_account.odin
+	case .Usage, .Events, .Notifications, .About, .Phone:
 		return false
 	}
 	return false
@@ -130,11 +132,13 @@ settings_page_key :: proc(app: ^App_State, ev: Event) -> bool {
 		return esc && notify_settings_escape(app)
 	case .Hosts:
 		return remote_setup_key(app, ev) || (esc && remote_settings_escape())
+	case .Accounts:
+		return ccp_settings_key(app, ev) // ccp_settings.odin
 	case .Mcp:
 		return mcpx_settings_key(app, ev) || (esc && mcpx_settings_escape(app))
 	case .Sandboxes:
 		return sandbox_settings_key(app, ev) || (esc && sandbox_settings_escape(app))
-	case .Appearance, .Usage, .About, .Accounts, .Phone, .Computer_Use, .Keyboard:
+	case .Appearance, .Usage, .About, .Phone, .Computer_Use, .Keyboard:
 		return false
 	}
 	return false
@@ -153,7 +157,9 @@ settings_page_text :: proc(app: ^App_State, ev: Event) -> bool {
 		return sandbox_settings_text(app, ev)
 	case .Hosts:
 		return remote_setup_text(app, ev)
-	case .Appearance, .Usage, .Notifications, .About, .Accounts, .Phone, .Computer_Use, .Keyboard:
+	case .Accounts:
+		return ccp_settings_text(ev) // ccp_settings.odin
+	case .Appearance, .Usage, .Notifications, .About, .Phone, .Computer_Use, .Keyboard:
 		return false
 	}
 	return false
@@ -179,7 +185,7 @@ settings_page_click :: proc(app: ^App_State, x, y: f32) -> bool {
 	case .Hosts:
 		return remote_settings_click(app, x, y)
 	case .Accounts:
-		return accounts_settings_click(app, x, y)
+		return ccp_settings_click(app, x, y) || accounts_settings_click(app, x, y) // ccp_settings.odin first
 	case .Phone:
 		return phone_settings_click(app, x, y)
 	case .Computer_Use:

@@ -236,7 +236,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Delete_Profile, // fork_hooks.odin: arg = the account or profile
+	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Delete_Profile, // fork_hooks.odin: arg = the account or profile
 }
 
 CTX_MENU_MAX :: 24 // fork_hooks.odin: 16 upstream
@@ -6201,6 +6201,7 @@ app_frame :: proc "c" (
 
 			if update_note_mouse_down(&g_app, sb_interactive, ev.x, ev.y) do continue // update_ready.odin
 			if feature_tips_mouse_down(&g_app, sb_interactive, ev.x, ev.y) do continue // feature_tips.odin
+			if ccp_notice_press(&g_app, ev.x, ev.y) do continue // ccp_settings.odin
 			if prof_notice_mouse_down(&g_app, ev.x, ev.y) do continue // profiles.odin
 			if first_line_mouse_down(&g_app, ev.x, ev.y) do continue // welcome_arrive.odin: sources, backup, theme after a first run
 
@@ -7806,6 +7807,7 @@ app_frame :: proc "c" (
 	if !canvas_on do anim |= sched_page_draw(&dl, &g_app, sheet, sheet.y + hdr_h, &th, mx, my, blocked, dt, out_ime_rect) // sched_page.odin
 	update_note_toolbar_draw(&dl, &g_app, &th, mx, my, blocked) // update_ready.odin: sidebar hidden
 	anim |= prof_notice_frame(&dl, &g_app, &th, sheet, mx, my, blocked, dt) // profiles.odin: the other profile needs you
+	anim |= ccp_notice_frame(&dl, &g_app, &th, mx, my, blocked, dt) // ccp_settings.odin: a change of account failed
 	anim |= home_send_draw(&dl, &th, dt) // home_send.odin: the prompt carried into its conversation
 
 	// The composer's popups, over everything else in the sheet (layers.odin).
@@ -8002,7 +8004,7 @@ app_frame :: proc "c" (
 	if !blocked && cursor == .Arrow && zoom_hovering_thumb(mx, my) do cursor = .Pointer // attachment_zoom.odin
 	if !blocked && cursor == .Arrow && update_note_back_hover(mx, my) do cursor = .Pointer // update_ready.odin: "Updated" opens What's New
 	if !blocked && cursor == .Arrow && feature_tips_hover_pointer(mx, my) do cursor = .Pointer // feature_tips.odin
-	if !blocked && cursor == .Arrow && prof_notice_hover_pointer(mx, my) do cursor = .Pointer // profiles.odin
+	if !blocked && cursor == .Arrow && (prof_notice_hover_pointer(mx, my) || ccp_notice_pointer(mx, my)) do cursor = .Pointer // profiles.odin, ccp_settings.odin
 	if !blocked && cursor == .Arrow && first_line_hover_pointer(mx, my) do cursor = .Pointer // welcome_arrive.odin
 	if !blocked && cursor == .Arrow && turn_pages_hover_pointer(mx, my) do cursor = .Pointer // turn_pages.odin: "Show more"
 	if !blocked && cursor == .Arrow && setup_card_hover_pointer(mx, my) do cursor = .Pointer // setup_card.odin
@@ -8174,7 +8176,7 @@ app_frame :: proc "c" (
 				ev_anim, _ := draw_events_settings_page(&dl, set_g.pane_r, &g_app.client.events, &g_app.events_view, &th, mx, my, is_top, dt)
 				anim |= ev_anim
 			case .Accounts:
-				anim |= accounts_settings_draw(&dl, &g_app, set_g.pane_r, &th, mx, my, is_top) // accounts_view.odin
+				anim |= ccp_settings_draw(&dl, &g_app, set_g.pane_r, &th, mx, my, is_top, dt) // ccp_settings.odin, then accounts_view.odin
 			case .Hosts:
 				anim |= remote_settings_draw(&dl, &g_app, set_g.pane_r, &th, mx, my, is_top, dt) // remote_settings.odin
 			case .Phone:

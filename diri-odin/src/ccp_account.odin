@@ -1,6 +1,5 @@
 package diri
 
-import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -9,23 +8,29 @@ import "core:strings"
 // The Claude account, through ccp (~/.local/bin/ccp, a Claude Code profile switcher; vkarcher fork).
 // ccp keeps one CLAUDE_CONFIG_DIR per account under ~/.claude-profiles, names the active one in
 // `active` and the switching order in `ring`; the shell's `claude` function launches the active
-// one. The sidebar footer shows it and switches it with `ccp use <name>`, so every terminal where
-// Claude is typed follows, and so does every chat on its next message. Folder mappings (`ccp map`) are left to ccp's own commands, as the
-// `claude` function does. Without ccp, nothing shows.
+// one. The sidebar footer shows it and switches it with `ccp use <name>` (ccp_manage.odin), so every
+// terminal where Claude is typed follows, and so does every chat on its next message. Folder mappings
+// (`ccp map`) are left to ccp's own commands, as the `claude` function does. Without ccp, nothing shows.
 
 CCP_MAX :: 8
 @(private = "file") CCP_NAME_CAP :: 32
 
 Ccp_State :: struct {
-	names:      [CCP_MAX][CCP_NAME_CAP]u8,
+	names:      [CCP_MAX][CCP_NAME_CAP]u8, // the rotation, in its order
 	name_len:   [CCP_MAX]int,
 	count:      int,
 	active:     [CCP_NAME_CAP]u8,
 	active_len: int,
 	read_at:    f64, // app.elapsed_sec of the last read; 0 = read again
-	busy_at:    f64, // app.elapsed_sec when `ccp use` started; 0 = not running
-	err:        [160]u8, // why the last switch failed, "" = it did not
-	err_len:    int,
+	info:       Ccp_Info, // ccp_manage.odin
+	busy_at:    f64, // app.elapsed_sec when a change started; 0 = none is running
+	busy_op:    Ccp_Op,
+	busy_name:  Ccp_Text, // the account it is about
+	seq:        int, // changes done, so that a read started before one is dropped
+	reading_at: f64, // app.elapsed_sec when a read started; 0 = none is running
+	want_quota: bool, // ask for the usage once the files are read
+	fault:      Ccp_Fault, // why the last change failed
+	files:      bool, // tests: read the scratch HOME's files
 }
 
 when ODIN_TEST {
@@ -36,97 +41,56 @@ when ODIN_TEST {
 
 ccp_name :: proc(i: int) -> string {return string(g_ccp.names[i][:g_ccp.name_len[i]])}
 ccp_active :: proc() -> string {return string(g_ccp.active[:g_ccp.active_len])}
-ccp_error :: proc() -> string {return string(g_ccp.err[:g_ccp.err_len])}
-// shortcut: a `ccp use` that never returns (proc_exec has no timeout) is forgotten after 30 s, its
-// thread left running; give proc_exec a deadline if that happens.
-ccp_busy :: proc(app: ^App_State) -> bool {return g_ccp.busy_at > 0 && app.elapsed_sec - g_ccp.busy_at < 30}
+// shortcut: a ccp that never returns (proc_exec has no timeout) is forgotten after 3 min,
+// its thread left running; give proc_exec a deadline if that happens. A switch may wait for Safari at
+// each of its steps.
+CCP_LIMIT_SEC :: 180
+ccp_busy :: proc(app: ^App_State) -> bool {return g_ccp.busy_at > 0 && app.elapsed_sec - g_ccp.busy_at < CCP_LIMIT_SEC}
+ccp_reading :: proc(app: ^App_State) -> bool {return g_ccp.reading_at > 0 && app.elapsed_sec - g_ccp.reading_at < CCP_LIMIT_SEC}
 
-@(private = "file")
-ccp_bin :: proc() -> string {
-	return fmt.tprintf("%s/.local/bin/ccp", os.get_env("HOME", context.temp_allocator))
+// Whether Claude's accounts are ccp's here: it is installed, and Diri was given none of its own.
+ccp_on :: proc() -> bool {
+	if g_ccp.count == 0 do return false
+	for &a in g_accounts_view.store.accounts do if a.provider == .Claude && !a.builtin do return false
+	return true
 }
 
 // Reads the active account and the list again, at most every two seconds: `ccp use` and `ccp next`
 // typed in a terminal show up here too.
 ccp_refresh :: proc(app: ^App_State) {
-	when ODIN_TEST do return
+	when ODIN_TEST do if !g_ccp.files do return
 	if g_ccp.read_at > 0 && app.elapsed_sec - g_ccp.read_at < 2 do return
 	g_ccp.read_at = max(app.elapsed_sec, 0.001)
+	was := ccp_text(ccp_active())
+	defer if g_ccp.fault.op == .Use && was.len > 0 && ccp_str(&was) != ccp_active() do g_ccp.fault = {} // switched from a terminal since
 	g_ccp.count, g_ccp.active_len = 0, 0
 	if !os.exists(ccp_bin()) do return
-	root := fmt.tprintf("%s/.claude-profiles", os.get_env("HOME", context.temp_allocator))
+	root := ccp_root()
 	active, aerr := os.read_entire_file_from_path(fmt.tprintf("%s/active", root), context.temp_allocator)
-	ring, rerr := os.read_entire_file_from_path(fmt.tprintf("%s/ring", root), context.temp_allocator)
-	if aerr != nil || rerr != nil do return
-	g_ccp.active_len = copy(g_ccp.active[:], strings.trim_space(string(active)))
-	it := string(ring)
-	for line in strings.split_lines_iterator(&it) {
-		n := strings.trim_space(line)
-		if !ccp_name_ok(n) || g_ccp.count >= CCP_MAX do continue
+	g_ccp.active_len = copy(g_ccp.active[:], aerr == nil ? strings.trim_space(string(active)) : "default")
+	for n in ccp_rotation(root) { // ccp_manage.odin
+		if g_ccp.count >= CCP_MAX do break
 		g_ccp.name_len[g_ccp.count] = copy(g_ccp.names[g_ccp.count][:], n)
 		g_ccp.count += 1
 	}
 }
 
 // A name ccp could have made: it goes into a shell command line.
-@(private = "file")
 ccp_name_ok :: proc(n: string) -> bool {
 	if len(n) == 0 || len(n) > CCP_NAME_CAP do return false
 	for ch in n do if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') do return false
 	return true
 }
 
-// ── Switching ────────────────────────────────────────────────────────────────
-
-@(private = "file")
-Ccp_Job :: struct {
-	name: string,
-	code: int,
-	msg:  string, // the last line ccp printed when it failed
-}
-
-// Runs `ccp use <name i>` off the main thread. ccp may also move a team seat (its seat mode), as it
-// does when typed.
-ccp_use :: proc(app: ^App_State, i: int) {
-	if ccp_busy(app) || i < 0 || i >= g_ccp.count || ccp_name(i) == ccp_active() do return
-	g_ccp.busy_at, g_ccp.err_len = max(app.elapsed_sec, 0.001), 0
-	job := new(Ccp_Job, runtime.heap_allocator())
-	job.name = strings.clone(ccp_name(i), runtime.heap_allocator())
-	diri_os_dispatch_async_bg(ccp_use_work, ccp_use_done, job)
-}
-
-@(private = "file")
-ccp_use_work :: proc "c" (ud: rawptr) {
-	context = runtime.default_context()
-	defer free_all(context.temp_allocator)
-	job := (^Ccp_Job)(ud)
-	shell := os.get_env("SHELL", context.temp_allocator)
-	if len(shell) == 0 do shell = "/bin/zsh"
-	// A login shell: ccp needs jq and curl from the PATH the person's terminals have.
-	st, stdout, stderr, err := proc_exec(os.Process_Desc{command = {shell, "-lc", fmt.tprintf("'%s' use %s", ccp_bin(), job.name)}}, context.temp_allocator)
-	job.code = err != nil ? -1 : st.exit_code
-	if job.code == 0 do return
-	out := strings.trim_space(string(stderr))
-	if len(out) == 0 do out = strings.trim_space(string(stdout))
-	if k := strings.last_index_byte(out, '\n'); k >= 0 do out = out[k + 1:]
-	if len(out) == 0 do out = err != nil ? "ccp could not start" : fmt.tprintf("ccp stopped (%d)", job.code)
-	job.msg = strings.clone(out, runtime.heap_allocator())
-}
-
-@(private = "file")
-ccp_use_done :: proc "c" (ud: rawptr) {
-	context = runtime.default_context()
-	job := (^Ccp_Job)(ud)
-	g_ccp.busy_at = 0
-	g_ccp.read_at = 0
-	g_ccp.err_len = job.code == 0 ? 0 : copy(g_ccp.err[:], clip_utf8(job.msg, len(g_ccp.err)))
-	delete(job.name, runtime.heap_allocator())
-	delete(job.msg, runtime.heap_allocator())
-	free(job, runtime.heap_allocator())
-	diri_os_request_render_after(0)
-}
-
 // ── In the sidebar footer ────────────────────────────────────────────────────
+
+CCP_MARK_W :: f32(18)
+
+ccp_switching :: proc(app: ^App_State) -> bool {return ccp_busy(app) && g_ccp.busy_op == .Use}
+
+// The account in use or, during a switch, the one it goes to.
+@(private = "file")
+ccp_footer_label :: proc(app: ^App_State) -> string {return ccp_switching(app) ? ccp_str(&g_ccp.busy_name) : ccp_active()}
 
 // compute_sidebar_geom_in_box, once the footer is laid out: the account takes the right end of the usage
 // summary, left of the gear and of whatever else is there.
@@ -134,7 +98,8 @@ ccp_footer_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, sm: Size_Metrics) 
 	ccp_refresh(app)
 	if g_ccp.count == 0 || g_ccp.active_len == 0 do return
 	u := &sg.usage_r
-	w := min(measure_text(ccp_active(), sm.cap_pt, .Regular) + 16.0, (sg.settings_r.x - u.x) * 0.4, u.w)
+	label := ccp_footer_label(app)
+	w := min(measure_text(label, sm.cap_pt, .Regular) + 16.0 + (ccp_switching(app) ? CCP_MARK_W : 0), (sg.settings_r.x - u.x) * 0.45, u.w)
 	sg.account_r = Rect{u.x + u.w - w, u.y, w, u.h}
 	u.w = max(0, u.w - w - 4.0)
 	g_un.usage_w = max(0, g_un.usage_w - w - 4.0) // update_ready.odin decides from it what of the usage fits
@@ -145,9 +110,16 @@ ccp_footer_draw :: proc(dl: ^Draw_List, app: ^App_State, sg: ^Sidebar_Geom, th: 
 	if r.w <= 0 do return
 	hov := !blocked && rect_contains(r, mx, my)
 	if hov do draw_rect(dl, r, th.hover_fill, 10.0)
-	col := g_ccp.err_len > 0 ? th.status_waiting : (hov ? th.text : th.text_secondary)
-	draw_text_ellipsized(dl, ccp_busy(app) ? "…" : ccp_active(), r.x + 8.0, r, r.w - 16.0, sm.cap_pt, col, .Regular)
-	tip_hov(hov && tip_clear, r, g_ccp.err_len > 0 ? ccp_error() : CCP_TIP[app.locale])
+	x := r.x + 8.0
+	if ccp_switching(app) { // the mark a session at work has
+		g_ca_mark_key = ca_mark_key_for("ccp-account")
+		draw_working_mark(dl, x + 6.0, r.y + r.h * 0.5, app.elapsed_sec, th.text_secondary)
+		g_ca_mark_key = 0
+		x += CCP_MARK_W
+	}
+	draw_text_ellipsized(dl, ccp_footer_label(app), x, r, r.x + r.w - 8.0 - x, sm.cap_pt, hov ? th.text : th.text_secondary, .Regular)
+	g_ccpn.at, g_ccpn.at_sec = r, app.elapsed_sec // ccp_settings.odin: the notice stands on it
+	tip_hov(hov && tip_clear && g_ccp.fault.kind == .None, r, CCP_TIP[app.locale])
 }
 
 // ── Starting Claude under the active account ─────────────────────────────────
@@ -207,13 +179,18 @@ ccp_prewarm_stale :: proc(s: ^Accounts_Store, acct: string) -> bool {
 	return strings.has_prefix(acct, "ccp:") && acct != ccp_turn_account(s)
 }
 
-// Footer menu: the other accounts.
+// Footer menu: the other accounts, from the next one in the rotation, then the page that manages them.
 ccp_ctx_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
-	for i in 0 ..< g_ccp.count {
-		if ccp_name(i) == ccp_active() || n^ >= FORK_MENU_MAX do continue
+	at := -1
+	for i in 0 ..< g_ccp.count do if ccp_name(i) == ccp_active() do at = i
+	for k in 1 ..= g_ccp.count {
+		i := (at + k) % g_ccp.count
+		if i == at || n^ >= FORK_MENU_MAX do continue
 		out[n^] = Ctx_Menu_Item{.Use_Account, ccp_name(i), false, i}
 		n^ += 1
 	}
+	out[n^] = Ctx_Menu_Item{.Manage_Accounts, CCP_MANAGE[app.locale], false, 0}
+	n^ += 1
 }
 
 // ── Words ────────────────────────────────────────────────────────────────────
@@ -222,6 +199,12 @@ CCP_TIP := [Locale]string {
 	.EN = "Claude account for new sessions",
 	.ES = "Cuenta de Claude para sesiones nuevas",
 	.ZH = "新会话使用的 Claude 账户",
+}
+
+CCP_MANAGE := [Locale]string {
+	.EN = "Manage accounts…",
+	.ES = "Gestionar cuentas…",
+	.ZH = "管理账户…",
 }
 
 // ── Claude processes ─────────────────────────────────────────────────────────
@@ -241,7 +224,7 @@ ccp_claude_procs :: proc(pid: i32, id := "") -> []Claude_Proc {
 	home := os.get_env("HOME", context.temp_allocator)
 	dirs := make([dynamic]string, context.temp_allocator)
 	append(&dirs, fmt.tprintf("%s/.claude/sessions", home))
-	root := fmt.tprintf("%s/.claude-profiles", home)
+	root := ccp_root()
 	if ents, err := os.read_all_directory_by_path(root, context.temp_allocator); err == nil {
 		for e in ents do append(&dirs, fmt.tprintf("%s/%s/sessions", root, e.name))
 	}

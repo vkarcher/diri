@@ -28,7 +28,7 @@ fk_clear :: proc() {
 	for k in g_prof.sessions do delete(k, h)
 	delete(g_prof.sessions)
 	delete(g_prof.pending, h)
-	g_prof, g_prof_swipe, g_prof_notice, g_ccp, g_resume = {}, {}, {}, {}, {}
+	g_prof, g_prof_swipe, g_prof_notice, g_ccp, g_ccpp, g_ccpn, g_resume = {}, {}, {}, {}, {}, {}, {}
 	g_rename = {}
 }
 
@@ -431,7 +431,7 @@ test_fork_claude_account :: proc(t: ^testing.T) {
 		sc_shot("account-menu")
 		items: [CTX_MENU_MAX]Ctx_Menu_Item
 		n := build_ctx_menu_items(&g_app, &items)
-		testing.expect(t, n == 1 && items[0].label == "back" && items[0].action == .Use_Account)
+		testing.expect(t, n == 2 && items[0].label == "back" && items[0].action == .Use_Account && items[1].action == .Manage_Accounts)
 		top, open := behavior_top_overlay(&g_app.beh)
 		testing.expect(t, open && top.bounds.y + top.bounds.h <= a.y, "above the footer")
 		sc_key(.Escape)
@@ -1089,5 +1089,226 @@ test_fork_last_project :: proc(t: ^testing.T) {
 		remove(t, 0)
 		sc_shot("no-project")
 		testing.expect(t, g_app.group_count == 0 && g_app.agent_count == 0, "nothing left")
+	})
+}
+
+// A ccp that keeps its files in the scratch HOME and writes down what it was asked. `refuse` holds what
+// it says when a switch fails.
+@(private = "file")
+FK_CCP :: `#!/bin/sh
+R="$HOME/.claude-profiles"
+echo "$*" >> "$HOME/asked"
+case "$1" in
+  use) if [ -f "$HOME/refuse" ]; then cat "$HOME/refuse" >&2; exit 1; fi; printf %s "$2" > "$R/active" ;;
+  ring) shift; printf '%s\n' "$@" > "$R/ring" ;;
+  mode) printf %s "$2" > "$R/seat-mode" ;;
+  admin) printf %s "$2" > "$R/admin-profile" ;;
+  email) printf %s "$3" > "$R/.expected/$2" ;;
+  add) mkdir "$R/$2"; echo '{}' > "$R/$2/.claude.json" ;;
+  rename) mv "$R/$2" "$R/$3"; sed "s/^$2\$/$3/" "$R/ring" > "$R/r"; mv "$R/r" "$R/ring" ;;
+  rm) mv "$R/$3" "$HOME/removed"; grep -vx "$3" "$R/ring" > "$R/r"; mv "$R/r" "$R/ring" ;;
+  seats) printf 'seats:\n\n  unassigned   back@example.com\n  team_tier_1  front@example.com\n' ;;
+esac
+`
+
+@(private = "file")
+fk_ccp_home :: proc() {
+	home := os.get_env("HOME", context.temp_allocator)
+	put :: proc(home, path, text: string) {_ = os.write_entire_file(fmt.tprintf("%s/%s", home, path), transmute([]u8)text)}
+	for d in ([]string{".local/bin", ".claude-profiles/.expected", ".claude-profiles/.usage"}) do _ = os.make_directory_all(fmt.tprintf("%s/%s", home, d))
+	put(home, ".local/bin/ccp", FK_CCP)
+	posix.chmod(strings.clone_to_cstring(fmt.tprintf("%s/.local/bin/ccp", home), context.temp_allocator), posix.S_IRWXU)
+	for n in ([]string{"front", "back", "tech"}) {
+		_ = os.make_directory_all(fmt.tprintf("%s/.claude-profiles/%s", home, n))
+		put(home, fmt.tprintf(".claude-profiles/%s/.claude.json", n), fmt.tprintf(`{{"oauthAccount":{{"emailAddress":"%s@example.com"}}}}`, n))
+	}
+	put(home, ".claude.json", `{}`)
+	put(home, ".claude-profiles/ring", "front\nback\ntech\n")
+	put(home, ".claude-profiles/active", "front")
+	put(home, ".claude-profiles/.usage/front.json", `{"five_hour":{"utilization":59.0,"resets_at":"2030-01-01T10:00:00Z"},"seven_day":{"utilization":10}}`)
+	put(home, ".claude-profiles/.usage/back.json", fmt.tprintf(`{{"five_hour":{{"utilization":96.0,"resets_at":"%s"}},"seven_day":{{"utilization":41.5}}}}`, "2030-01-01T10:00:00Z"))
+	g_ccp.files = true
+	sc_settle(6)
+}
+
+@(private = "file")
+fk_hit :: proc(r: Rect) {fk_press(r.x + r.w * 0.5, r.y + r.h * 0.5)}
+
+// What ccp was asked last.
+@(private = "file")
+fk_asked :: proc() -> string {
+	b, _ := os.read_entire_file_from_path(fmt.tprintf("%s/asked", os.get_env("HOME", context.temp_allocator)), context.temp_allocator)
+	s := strings.trim_space(string(b))
+	return s[strings.last_index_byte(s, '\n') + 1:]
+}
+
+@(private = "file")
+fk_account_pick :: proc(t: ^testing.T, name: string, it: Ccp_Item, loc := #caller_location) {
+	fk_hit(g_ccpp.more_r[ccp_info_find(&g_ccp.info, name)])
+	for k in 0 ..< g_ccpp.item_count do if g_ccpp.items[k] == it {
+		fk_hit(g_ccpp.item_r[k])
+		return
+	}
+	testing.expectf(t, false, "no %v for %s", it, name, loc = loc)
+	sc_key(.Escape)
+}
+
+// Settings › Accounts does what ccp does: order, rotation, switch, rename, address, seats, add, remove.
+@(test)
+test_fork_accounts_page :: proc(t: ^testing.T) {
+	fk_run(t, "fork-accounts", proc(t: ^testing.T) {
+		fk_ccp_home()
+		info := &g_ccp.info
+		name :: proc(i: int) -> string {return ccp_str(&g_ccp.info.accounts[i].name)}
+		a := sc_geom().account_r
+		fk_hit(a)
+		fk_pick(t, .Manage_Accounts)
+		sc_settle(20)
+		testing.expect(t, behavior_is_open(&g_app.beh, ID_SETTINGS_DIALOG) && g_app.settings_tab == .Accounts)
+		if !testing.expect_value(t, info.count, 4) do return
+		testing.expect(t, name(0) == "front" && name(1) == "back" && name(2) == "tech" && name(3) == "default" && !info.accounts[3].rotates)
+		testing.expect(t, int(info.accounts[0].used[0]) == 59 && int(info.accounts[0].used[1]) == 10 && info.accounts[2].used[0] < 0)
+		testing.expect(t, g_ccpp.use_r[0].w == 0 && g_ccpp.use_r[1].w > 0 && g_ccpp.signin_r[3].w > 0, "Use on the others, Sign in where nobody is")
+		sc_shot("accounts-dark")
+		g_app.dark_mode = false
+		sc_settle(30)
+		sc_shot("accounts-light")
+		g_app.dark_mode = true
+		fk_hit(g_ccpp.more_r[1])
+		sc_shot("accounts-menu")
+		sc_key(.Escape)
+		testing.expect(t, g_ccpp.menu == .None && behavior_is_open(&g_app.beh, ID_SETTINGS_DIALOG), "Esc closes the menu first")
+
+		fk_account_pick(t, "back", .Move_Up)
+		testing.expect_value(t, fk_asked(), "ring back front tech")
+		testing.expect_value(t, name(0), "back")
+		fk_hit(g_ccpp.more_r[2])
+		ccp_move(&g_app, "tech", -1)
+		testing.expect(t, g_ccpp.menu == .None, "a menu does not pass to the account that takes its row")
+		ccp_move(&g_app, "tech", 1)
+		sc_settle(2)
+		fk_account_pick(t, "tech", .Rotation_Out)
+		testing.expect_value(t, fk_asked(), "ring back front")
+		testing.expect(t, ccp_rotation_count(info) == 2)
+		fk_hit(g_ccpp.more_r[0])
+		for k in 0 ..< g_ccpp.item_count do testing.expect(t, g_ccpp.items[k] != .Rotation_Out, "two is the least")
+		sc_key(.Escape)
+		fk_account_pick(t, "tech", .Rotation_In)
+		testing.expect_value(t, fk_asked(), "ring back front tech")
+
+		fk_hit(g_ccpp.mode_r)
+		testing.expect(t, fk_asked() == "mode on" && info.seat_mode)
+		fk_hit(g_ccpp.admin_r)
+		fk_hit(g_ccpp.item_r[1])
+		testing.expect(t, fk_asked() == "admin front" && ccp_str(&info.admin) == "front")
+		fk_hit(g_ccpp.seats_r)
+		testing.expect(t, info.accounts[0].seat == .No && info.accounts[1].seat == .Yes && info.accounts[2].seat == .Unknown)
+		sc_shot("accounts-seats")
+		fk_account_pick(t, "back", .Give_Seat)
+		testing.expect_value(t, fk_asked(), "seat front back")
+		testing.expect(t, info.accounts[0].seat == .Yes && info.accounts[1].seat == .No)
+
+		fk_hit(g_ccpp.use_r[0])
+		testing.expect(t, fk_asked() == "use back" && ccp_active() == "back")
+		fk_hit(g_ccpp.more_r[0])
+		for k in 0 ..< g_ccpp.item_count do testing.expect(t, g_ccpp.items[k] != .Remove, "not the one in use")
+		sc_key(.Escape)
+
+		fk_account_pick(t, "tech", .Rename)
+		sc_shot("accounts-rename")
+		sc_text("back")
+		sc_key(.Enter)
+		testing.expect(t, fk_asked() == "use back" && ccp_info_find(info, "tech") == 2, "a name already taken is not sent")
+		fk_account_pick(t, "tech", .Rename)
+		sc_text("studio")
+		g_ccp.busy_at = g_app.elapsed_sec
+		sc_key(.Enter)
+		testing.expect(t, g_ccpp.edit == .Name, "the new name waits for the change under way")
+		g_ccp.busy_at = 0
+		sc_key(.Enter)
+		testing.expect(t, fk_asked() == "rename tech studio" && ccp_info_find(info, "studio") == 2)
+		fk_account_pick(t, "studio", .Address)
+		sc_text("other@example.com")
+		sc_key(.Enter)
+		testing.expect_value(t, fk_asked(), "email studio other@example.com")
+		words, wrong := ccp_row_words(.EN, &info.accounts[2], 0)
+		testing.expect(t, wrong && words == "Signed in as tech@example.com, not other@example.com")
+
+		fk_account_pick(t, "studio", .Remove)
+		sc_shot("accounts-remove")
+		fk_hit(g_ccpp.no_r)
+		testing.expect(t, ccp_info_find(info, "studio") == 2, "kept")
+		fk_account_pick(t, "studio", .Remove)
+		fk_hit(g_ccpp.yes_r)
+		testing.expect(t, fk_asked() == "rm --yes studio" && ccp_info_find(info, "studio") < 0)
+
+		g_app.settings_scroll.offset = 0
+		sc_settle(4)
+		fk_hit(g_ccpp.add_r)
+		sc_text("client")
+		sc_key(.Tab)
+		sc_text("nobody")
+		testing.expect(t, g_ccpp.submit_r.w == 0, "that is no address")
+		for _ in 0 ..< 6 do sc_key(.Backspace)
+		sc_text("client@example.com")
+		sc_shot("accounts-add")
+		n := g_app.agent_count
+		sc_key(.Enter)
+		sc_settle(10)
+		b, _ := os.read_entire_file_from_path(fmt.tprintf("%s/asked", os.get_env("HOME", context.temp_allocator)), context.temp_allocator)
+		testing.expect(t, strings.contains(string(b), "add client client@example.com\nring back front client"), "made, then put in the rotation")
+		testing.expect(t, !behavior_is_open(&g_app.beh, ID_SETTINGS_DIALOG) && g_app.agent_count == n + 1, "its sign-in runs in a terminal")
+	})
+}
+
+// A switch shows the mark of a session at work; one that fails says why over the footer, until closed.
+@(test)
+test_fork_account_fault :: proc(t: ^testing.T) {
+	fk_run(t, "fork-fault", proc(t: ^testing.T) {
+		fk_ccp_home()
+		plain := sc_geom().account_r.w
+		g_ccp.busy_at, g_ccp.busy_op, g_ccp.busy_name = g_app.elapsed_sec, .Use, ccp_text("front")
+		sc_settle(4)
+		testing.expect(t, abs(sc_geom().account_r.w - plain - CCP_MARK_W) < 0.5, "room for the mark")
+		sc_shot("account-switching")
+		g_ccp.busy_at = 0
+
+		refuse := fmt.aprintf("%s/refuse", os.get_env("HOME", context.temp_allocator))
+		defer delete(refuse)
+		_ = os.write_entire_file(refuse, transmute([]u8)string("ccp: aucun onglet claude.ai ouvert dans Safari.\nccp: liste des membres vide ou illisible\n"))
+		fk_hit(sc_geom().account_r)
+		fk_pick(t, .Use_Account, 1)
+		sc_settle(30)
+		testing.expect(t, g_ccp.fault.kind == .No_Tab && ccp_active() == "front")
+		n, a := g_ccpn.r, sc_geom().account_r
+		testing.expect(t, n.w > 0 && n.x >= 0 && n.y >= 0 && n.y + n.h <= a.y, "over the account's name")
+		testing.expect(t, g_ccpn.hit.again_r.w > 0 && g_ccpn.hit.help_r.w > 0)
+		testing.expect(t, g_ccpn.hit.help_r.x + g_ccpn.hit.help_r.w <= n.x + n.w - 8, "the buttons fit")
+		sc_shot("account-fault")
+		g_app.dark_mode = false
+		sc_settle(30)
+		sc_shot("account-fault-light")
+		g_app.dark_mode = true
+		_, body, _ := ccp_fault_words(.EN, &g_ccp.fault)
+		testing.expect_value(t, body, "Safari has no claude.ai tab open. You're still on front.")
+
+		settings_open_tab(&g_app, .Accounts, settings_dialog_rect(g_app.win_w, g_app.win_h), {})
+		sc_settle(20)
+		testing.expect(t, g_ccpn.r.w == 0 && g_ccpp.fault.again_r.w > 0, "said on the page while it is open")
+		sc_shot("accounts-fault")
+		fk_hit(g_ccpp.fault.close_r)
+		testing.expect(t, g_ccp.fault.kind == .None)
+		sc_key(.Escape)
+
+		_ = os.write_entire_file(refuse, transmute([]u8)string("ccp: organizationUuid introuvable\n"))
+		ccp_use(&g_app, "back")
+		sc_settle(30)
+		testing.expect(t, g_ccp.fault.kind == .Other && string(g_ccp.fault.said[:g_ccp.fault.len]) == "organizationUuid introuvable", "its own words when they are new")
+		_ = os.remove(refuse)
+		fk_hit(g_ccpn.hit.again_r)
+		testing.expect(t, ccp_active() == "back" && g_ccp.fault.kind == .None && g_ccpn.r.w == 0, "tried again, and it went")
+
+		f := ccp_fault_of(.Use, "back", "ccp: l’API a répondu 409\n  échec\nccp: attribution du siège échouée\n")
+		testing.expect_value(t, f.kind, Ccp_Fault_Kind.No_Seat)
 	})
 }

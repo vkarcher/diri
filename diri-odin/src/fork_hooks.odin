@@ -2,8 +2,8 @@ package diri
 
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
-// conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, term_resume,
-// resume_by_id, session_swap, folder_tint, session_restore.
+// conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, ccp_manage, ccp_settings,
+// term_resume, resume_by_id, session_swap, folder_tint, session_restore.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 
@@ -73,7 +73,10 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 	case .Session_To_Profile:
 		if on_agent do prof_move_session(app, t, arg)
 	case .Use_Account:
-		if kind == .Account do ccp_use(app, arg)
+		if kind == .Account && arg >= 0 && arg < g_ccp.count do ccp_use(app, ccp_name(arg))
+	case .Manage_Accounts:
+		for app.beh.overlay_count > 0 do behavior_dismiss_top(&app.beh)
+		settings_open_tab(app, .Accounts, settings_dialog_rect(app.win_w, app.win_h), g_ccpn.at) // update_row.odin
 	case .Show_Profile:
 		prof_go(app, arg)
 	case .New_Profile:

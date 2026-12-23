@@ -177,7 +177,7 @@ accounts_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane_r: Rect, th
 
 	g_accp.count = 0
 	for p in ([4]Agent_Provider{.Claude, .Codex, .Gemini, .Grok}) {
-		if accounts_count(s, p) == 0 do continue
+		if accounts_count(s, p) == 0 || (p == .Claude && ccp_on()) do continue // ccp_settings.odin lists those
 		p_lbl: Acc_Str = .Claude
 		if p == .Codex do p_lbl = .Codex
 		else if p == .Gemini do p_lbl = .Gemini
@@ -239,7 +239,8 @@ accounts_settings_draw :: proc(dl: ^Draw_List, app: ^App_State, pane_r: Rect, th
 	// One add button per agent, wrapping cleanly if the pane is narrow.
 	add_ids := [4]Acc_Str{.Add_Claude, .Add_Codex, .Add_Gemini, .Add_Grok}
 	bx := px
-	for k in 0 ..< 4 {
+	g_accp.add_r = {}
+	for k in (ccp_on() ? 1 : 0) ..< 4 { // ccp_settings.odin adds Claude's
 		lbl := atr(loc, add_ids[k])
 		bw := measure_text(lbl, 12.5, .Regular) + 28
 		if bx > px && bx + bw > px + pw {

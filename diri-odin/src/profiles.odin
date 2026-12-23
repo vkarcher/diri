@@ -778,8 +778,7 @@ prof_notice_frame :: proc(dl: ^Draw_List, app: ^App_State, th: ^Theme, sheet: Re
 	return moving
 }
 
-// The floating card the notice sits on.
-@(private = "file")
+// The floating card the notice sits on, and the accounts' (ccp_settings.odin).
 prof_draw_card :: proc(dl: ^Draw_List, r: Rect, radius: f32, th: ^Theme, a: f32, hovered: bool) {
 	if th.dark {
 		draw_shadow(dl, r, radius, 18.0, 6.0, Color{0, 0, 0, 0.36 * a})

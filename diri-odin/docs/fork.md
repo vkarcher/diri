@@ -9,6 +9,8 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Profiles (Pro, Perso, ...), swipe, ⌃1 to ⌃9, notice when another profile needs you | `src/profiles.odin` |
 | Sidebar folders, tints, order by hand | `src/project_sections.odin`, `src/folder_tint.odin` |
 | Claude account (ccp) in the footer, Claude started under it in terminals and chats | `src/ccp_account.odin` |
+| ccp's accounts read and changed through its commands; what a failure means | `src/ccp_manage.odin` |
+| Settings › Accounts for ccp, and the card that says why a change failed | `src/ccp_settings.odin` |
 | Resume a conversation from its id, on the home screen (as a terminal or a chat) or in ⌘K | `src/resume_by_id.odin` |
 | Swap a session between a terminal and a chat, in its row's menu | `src/session_swap.odin` |
 | Copy resume command in a terminal's menu | `src/term_resume.odin` |
