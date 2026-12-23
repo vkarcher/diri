@@ -51,7 +51,6 @@ resume_parse :: proc(text: string) -> (id, cmd: string) {
 }
 
 // Fills g_resume for `id` and its command. It reads the disk, so the last answer is kept unless `again`.
-@(private = "file")
 resume_find :: proc(id, cmd: string, again := false) {
 	s := &g_resume
 	defer s.cmd_len = copy(s.cmd[:], cmd)
@@ -94,34 +93,51 @@ resume_find :: proc(id, cmd: string, again := false) {
 resume_row :: proc(app: ^App_State, sid: string) -> int {
 	for i in 0 ..< app.agent_count {
 		a := &app.agents[i]
-		if row_kind(a) == .Terminal && !row_dup_hidden(a) && row_resume_id(a) == sid do return i
+		if row_kind(a) == .Terminal && !row_dup_hidden(a) && dup_agent_resumes(row_term_agent(a)) && row_resume_id(a) == sid do return i // not one whose agent has quit to its shell
 	}
 	return -1
 }
 
-// Opens the conversation in g_resume.
-resume_open :: proc(app: ^App_State) {
+// Whether conversation `id` runs already: a second process on it would write over the first. The row that
+// runs it is shown; when no row does, a line at the top says where it is.
+@(private = "file")
+resume_elsewhere :: proc(app: ^App_State, id: string) -> (live, shown: bool) {
+	for i in 0 ..< app.agent_count {
+		c := swap_conversation(app, i) // session_swap.odin
+		if c.id != id || (c.pid == 0 && (!c.busy || row_kind(&app.agents[i]) != .Chat)) do continue
+		if app.agents[i].archived do toggle_archive_session(app, i)
+		select_agent(app, i)
+		return true, true
+	}
+	r := dup_scan_live(id) // dup_resume.odin
+	if r.odin_pid <= 0 && r.other_pid <= 0 do return
+	swap_notice(r.app_len > 0 ? fmt.tprintf(RESUME_ELSEWHERE[app.locale], string(r.app_buf[:r.app_len])) : RESUME_OPEN[app.locale])
+	return true, false
+}
+
+// Opens the conversation in g_resume, in project `group` when given. Returns its row, or -1.
+resume_open :: proc(app: ^App_State, group := -1) -> int {
 	s := &g_resume
 	id := string(s.id[:])
-	if !claude_id_ok(id) do return
-	// shortcut: only rows Diri itself resumes are found; a conversation typed by hand into a shell
-	// gets a second tab. Match the running Claude's session id if that bites.
+	if !claude_id_ok(id) do return -1
+	if live, _ := resume_elsewhere(app, id); live do return -1
 	if i := resume_row(app, id); i >= 0 {
 		if app.agents[i].archived do toggle_archive_session(app, i)
 		select_agent(app, i)
-		return
+		return i
 	}
 	cwd := string(s.cwd[:s.cwd_len])
-	idx := create_terminal_session(app, history_group_for_path(app, cwd), .Shell, cwd)
-	if idx < 0 do return
+	idx := create_terminal_session(app, group >= 0 ? group : history_group_for_path(app, cwd), .Shell, cwd)
+	if idx < 0 do return -1
 	cmd := string(s.cmd[:s.cmd_len])
 	if len(cmd) == 0 do cmd = fmt.tprintf("%s %s", s.agent == .Codex ? "codex resume" : "claude --resume", id)
 	if ts := ensure_terminal_spawned(app, idx); ts != nil do term_write_str(ts, fmt.tprintf("%s\r", cmd))
 	select_agent(app, idx)
+	return idx
 }
 
 // Opens the conversation in g_resume as a chat, the way ⌘Y does: its messages are read from the
-// transcript, and the next one sent continues it. While it still runs somewhere, its terminal opens.
+// transcript, and the next one sent continues it.
 @(private = "file")
 resume_open_chat :: proc(app: ^App_State) {
 	s := &g_resume
@@ -135,10 +151,6 @@ resume_open_chat :: proc(app: ^App_State) {
 		path      = string(s.path[:s.path_len]),
 	}
 	for &h in g_hist.tr_rows do if h.sid == r.sid do r.title, r.prompt = h.title, h.prompt
-	if dup_resume_live_any(r.sid) { // dup_resume.odin
-		history_resume_in_terminal(app, &r)
-		return
-	}
 	h := history_hit_for_row(&r)
 	search_resume_hit(app, &h)
 }
@@ -184,10 +196,13 @@ resume_submit :: proc(app: ^App_State, chat := false) -> bool {
 	if len(id) == 0 do return false
 	resume_find(id, cmd, true)
 	if !g_resume.found || (chat && !daemon_client_connected(&app.client)) do return true
+	live, shown := resume_elsewhere(app, id)
+	if live && !shown do return true
 	field_clear(&app.composer_field)
 	home_draft_note_start(app)
+	if live do return true
 	if chat do resume_open_chat(app)
-	else do resume_open(app)
+	else do _ = resume_open(app)
 	return true
 }
 
@@ -216,11 +231,24 @@ RESUME_IN := [Locale]string {
 	.ZH = "在 %s 中恢复",
 }
 
-@(private = "file")
 RESUME_CHAT := [Locale]string {
 	.EN = "Open as a chat",
 	.ES = "Abrir como chat",
 	.ZH = "以聊天方式打开",
+}
+
+@(private = "file")
+RESUME_ELSEWHERE := [Locale]string {
+	.EN = "Still open in %s. Quit it there first.",
+	.ES = "Sigue abierta en %s. Ciérrala allí primero.",
+	.ZH = "仍在 %s 中打开，请先在那里退出。",
+}
+
+@(private = "file")
+RESUME_OPEN := [Locale]string {
+	.EN = "Still open in another tab. Quit it there first.",
+	.ES = "Sigue abierta en otra pestaña. Ciérrala allí primero.",
+	.ZH = "仍在其他标签页中打开，请先在那里退出。",
 }
 
 @(private = "file")

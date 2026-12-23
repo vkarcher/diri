@@ -301,6 +301,14 @@ prof_move_session :: proc(app: ^App_State, idx, p: int) {
 	prof_follow_selection(app)
 }
 
+// Session `new` is listed in the profile `old` was in (session_swap.odin).
+prof_replace_session :: proc(old, new: string) {
+	p, ok := g_prof.sessions[old]
+	if !ok do return
+	prof_assign(new, p)
+	prof_save()
+}
+
 // After a move: the open session stays in view, so the sidebar follows it to its new profile.
 prof_follow_selection :: proc(app: ^App_State) {
 	sbg_mark_dirty(app, true)

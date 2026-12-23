@@ -244,6 +244,18 @@ psec_move_session :: proc(app: ^App_State, idx, si: int) {
 	psec_prune(app)
 }
 
+// Session `new` takes `old`'s place in the folders (session_swap.odin).
+psec_replace_session :: proc(app: ^App_State, old, new: string) {
+	context.allocator = runtime.heap_allocator()
+	hit := false
+	for &s in g_psec do for list in ([2][]string{s.sessions[:], s.order[:]}) do for &id in list do if id == old {
+		delete(id)
+		id = strings.clone(new)
+		hit = true
+	}
+	if hit do psec_changed(app)
+}
+
 // Folder `si` shows sessions `ids` first, in that order (a drag in the sidebar, sidebar_order.odin).
 // Which folder a session is in does not change.
 psec_set_order :: proc(app: ^App_State, si: int, ids: []string) {

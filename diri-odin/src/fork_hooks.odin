@@ -3,7 +3,7 @@ package diri
 // Where this fork (vkarcher) meets the upstream code. Every upstream file it touches holds one-line
 // calls to the procedures here or in the fork's own files, so that merging an upstream release seldom
 // conflicts. The fork's own files: fork_hooks, profiles, project_sections, ccp_account, term_resume,
-// resume_by_id.
+// resume_by_id, session_swap.
 // Keep it so: a new feature goes in a file of its own, with one line where upstream calls it.
 // docs/fork.md lists the features and how to merge upstream.
 
@@ -20,6 +20,7 @@ fork_init :: proc() {
 
 // build_ctx_menu_items: what the fork adds to a session's menu.
 fork_session_ctx_items :: proc(app: ^App_State, idx: int, out: ^[CTX_MENU_MAX]Ctx_Menu_Item, n: ^int) {
+	swap_ctx_item(app, idx, out, n) // session_swap.odin
 	if len(term_resume_command(app, idx)) > 0 { // term_resume.odin
 		out[n^] = Ctx_Menu_Item{.Copy_Resume_Command, TERM_RESUME_LABEL[app.locale], false, 0}
 		n^ += 1
@@ -78,6 +79,8 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		rename_start_profile(app, arg)
 	case .Delete_Profile:
 		prof_delete(app, arg)
+	case .Swap_Session:
+		if on_agent do swap_session(app, t)
 	case .Copy_Resume_Command:
 		if on_agent do if cmd := term_resume_command(app, t); len(cmd) > 0 do diri_os_clipboard_set(raw_data(cmd), i32(len(cmd)))
 	case:

@@ -1,6 +1,7 @@
 package diri
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -222,3 +223,60 @@ CCP_TIP := [Locale]string {
 	.ES = "Cuenta de Claude para sesiones nuevas",
 	.ZH = "新会话使用的 Claude 账户",
 }
+
+// ── Claude processes ─────────────────────────────────────────────────────────
+
+// A running Claude keeps <its account's folder>/sessions/<pid>.json up to date with the conversation it is
+// in now, which its command line does not say after /clear or /resume.
+Claude_Proc :: struct {
+	id:       string, // the conversation
+	pid:      i32,
+	idle:     bool,
+	terminal: bool, // typed in a terminal, not a chat's turn
+}
+
+// Process `pid`, or every one in conversation `id`, whichever account runs it. Temp allocator.
+ccp_claude_procs :: proc(pid: i32, id := "") -> []Claude_Proc {
+	out := make([dynamic]Claude_Proc, context.temp_allocator)
+	home := os.get_env("HOME", context.temp_allocator)
+	dirs := make([dynamic]string, context.temp_allocator)
+	append(&dirs, fmt.tprintf("%s/.claude/sessions", home))
+	root := fmt.tprintf("%s/.claude-profiles", home)
+	if ents, err := os.read_all_directory_by_path(root, context.temp_allocator); err == nil {
+		for e in ents do append(&dirs, fmt.tprintf("%s/%s/sessions", root, e.name))
+	}
+	for d in dirs {
+		if pid > 0 {
+			if p, ok := ccp_claude_proc(fmt.tprintf("%s/%d.json", d, pid)); ok do append(&out, p)
+			continue
+		}
+		ents, err := os.read_all_directory_by_path(d, context.temp_allocator)
+		if err != nil do continue
+		for e in ents do if strings.has_suffix(e.name, ".json") {
+			if p, ok := ccp_claude_proc(fmt.tprintf("%s/%s", d, e.name)); ok && p.id == id do append(&out, p)
+		}
+	}
+	return out[:]
+}
+
+@(private = "file")
+ccp_claude_proc :: proc(path: string) -> (p: Claude_Proc, ok: bool) {
+	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
+	if err != nil || len(data) > 64 * 1024 do return
+	v, perr := json.parse(data, allocator = context.temp_allocator)
+	if perr != .None do return
+	o := v.(json.Object) or_return
+	p = {json_obj_str(o, "sessionId", ""), i32(json_obj_i64(o, "pid", 0)), json_obj_str(o, "status", "idle") == "idle", json_obj_str(o, "entrypoint", "cli") == "cli"}
+	// A file left by a crash names a pid that is another program's by now: the start times differ.
+	start := p.pid > 0 ? diri_proc_start_us(p.pid) : 0
+	return p, claude_id_ok(p.id) && start > 0 && abs(start / 1_000_000 - json_obj_i64(o, "startedAt", 0) / 1000) <= 30
+}
+
+// daemon_launch_thread_turn: conversation `id` is open in a terminal, so a chat must not go on with it.
+ccp_terminal_holds :: proc(id: string) -> bool {
+	if len(id) == 0 do return false
+	for p in ccp_claude_procs(0, id) do if p.terminal do return true
+	return false
+}
+
+CCP_HELD :: "This conversation is open in a terminal. Quit it there, then send again."

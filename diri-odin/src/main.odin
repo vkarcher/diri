@@ -236,7 +236,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Delete_Profile, // fork_hooks.odin: arg = the account or profile
+	Copy_Resume_Command, Use_Account, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Delete_Profile, // fork_hooks.odin: arg = the account or profile
 }
 
 CTX_MENU_MAX :: 24 // fork_hooks.odin: 16 upstream
@@ -4339,6 +4339,7 @@ app_frame :: proc "c" (
 	term_ambient_anim := false
 	if poll_all_terminals(&g_app) do diri_os_request_term_pump_after(TERM_POLL_MS) // term_pump.odin
 	open_handler_tick(&g_app) // open_handler.odin: ssh links, man pages and scripts macOS hands us
+	swap_tick(&g_app) // session_swap.odin
 	term_end_tick(&g_app) // term_end.odin: close, keep or restart tabs whose process ended
 	dup_resume_tick(&g_app) // dup_resume.odin: one row and one process per conversation
 	d1_row_tick(&g_app) // d1_row.odin: sessions that run in Diri 1.0

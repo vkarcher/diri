@@ -256,6 +256,8 @@ dup_scan_live :: proc(id: string) -> (out: Dup_Live) {
 		}
 	}
 
+	for p in ccp_claude_procs(0, id) do dup_note(&out, p.pid, self_name) // ccp_account.odin: the other accounts' folders
+
 	// Every agent CLI: argv names the conversation.
 	pids := make([]i32, 8192, context.temp_allocator)
 	n := int(darwin.proc_listallpids(raw_data(pids), i32(len(pids) * size_of(i32))))

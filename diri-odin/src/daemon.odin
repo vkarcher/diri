@@ -915,10 +915,11 @@ daemon_launch_thread_turn :: proc(
 	out_fd: i32 = -1
 	err_fd: i32 = -1
 	in_fd: i32 = -1
-	spawn_rc := stdin_prompt ? diri_proc_spawn_argv_stdin(raw_data(argv), ccwd, &pid, &in_fd, &out_fd, &err_fd) : diri_proc_spawn_argv(raw_data(argv), ccwd, &pid, &out_fd, &err_fd)
+	held := launch_spec.provider == .Claude && ccp_terminal_holds(sid) // ccp_account.odin: one process per conversation
+	spawn_rc := held ? -1 : stdin_prompt ? diri_proc_spawn_argv_stdin(raw_data(argv), ccwd, &pid, &in_fd, &out_fd, &err_fd) : diri_proc_spawn_argv(raw_data(argv), ccwd, &pid, &out_fd, &err_fd)
 	if spawn_rc != 0 {
 		th.running = false
-		th.last_error = strings.clone(len(cwd) > 0 && !os.exists(cwd) ? fmt.tprintf("This session's folder no longer exists: %s", cwd) : fmt.tprintf("Failed to launch %s CLI", launch_spec.label)) // a worktree cleaned up (worktree_cleanup.odin)
+		th.last_error = strings.clone(held ? CCP_HELD : len(cwd) > 0 && !os.exists(cwd) ? fmt.tprintf("This session's folder no longer exists: %s", cwd) : fmt.tprintf("Failed to launch %s CLI", launch_spec.label)) // a worktree cleaned up (worktree_cleanup.odin)
 		_ = group_settle_child_turn(&d.state, th.id, "", 0, th.last_error) // group_chat.odin
 		th = &d.state.threads[store_find_thread(&d.state, th.id)]
 		if len(th.parent_id) > 0 do group_relay_check(&d.state, th.parent_id)
@@ -1332,6 +1333,7 @@ daemon_handle_client_line :: proc(d: ^Daemon, client_fd: i32, line: string) {
 		tid := json_obj_str(obj, "thread_id", "")
 		// Never deletes, never stops a working agent: on disk, in history, ⌘⇧T (thread_journal.odin).
 		if journal_daemon_close_thread(d, tid) {
+			if !json_obj_bool(obj, "undo", true) do swap_forget_undo(d, tid) // session_swap.odin
 			for rid in d.closed_redo do delete(rid)
 			clear(&d.closed_redo)
 			daemon_save_state(d)

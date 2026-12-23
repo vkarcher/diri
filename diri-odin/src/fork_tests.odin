@@ -520,6 +520,208 @@ test_fork_resume_by_id :: proc(t: ^testing.T) {
 	})
 }
 
+// A conversation goes from its terminal to a chat and back, in its place, and never while it works.
+@(test)
+test_fork_session_swap :: proc(t: ^testing.T) {
+	fk_run(t, "fork-swap", proc(t: ^testing.T) {
+		ID :: "5a1c6d3e-0b7f-4c28-a94d-3e2f1a0b9c8d"
+		// Perl, since a shell script would count as the shell.
+		FAKE :: `#!/usr/bin/perl
+open F, ">", "HOME/started"; print F "@ARGV"; close F;
+sub say { open S, ">", "HOME/.claude-profiles/front/sessions/$$.json"; print S qq({"pid":$$,"sessionId":"ID","startedAt":@{[time*1000]},"status":"$_[0]"}); close S }
+$SIG{TERM} = sub { exit 0 }; $SIG{USR1} = sub { say("idle") };
+say("busy"); sleep 1 while 1;
+`
+		home := os.get_env("HOME", context.allocator)
+		shell := os.get_env("SHELL", context.allocator)
+		os.set_env("SHELL", "/bin/bash")
+		defer {os.set_env("SHELL", shell); delete(shell); delete(home)}
+		g_dup_claude_home, g_dup_codex_home = fmt.aprintf("%s/.claude", home), fmt.aprintf("%s/.codex", home)
+		defer {
+			delete(g_dup_claude_home)
+			delete(g_dup_codex_home)
+			g_dup_claude_home, g_dup_codex_home = "", ""
+		}
+		folder := fmt.tprintf("%s/parser", home)
+		filed := fmt.tprintf("%s/projects/%s", g_dup_claude_home, dup_claude_project_dir(folder))
+		sessions := fmt.tprintf("%s/.claude-profiles/front/sessions", home)
+		for d in ([]string{folder, filed, sessions, fmt.tprintf("%s/bin", home)}) do _ = os.make_directory_all(d)
+		_ = os.write_entire_file(fmt.tprintf("%s/%s.jsonl", filed, ID), transmute([]u8)fmt.tprintf("{{\"type\":\"user\",\"cwd\":\"%s\",\"sessionId\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"why is it slow\"}}}}\n", folder, ID))
+		// A stand-in for Claude: it keeps its session file, and quits when asked to.
+		fake := fmt.tprintf("%s/bin/claude", home)
+		script, _ := strings.replace_all(FAKE, "HOME", home, context.temp_allocator)
+		script, _ = strings.replace_all(script, "ID", ID, context.temp_allocator)
+		_ = os.write_entire_file(fake, transmute([]u8)script)
+		_ = posix.chmod(strings.clone_to_cstring(fake, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+		_ = os.write_entire_file(fmt.tprintf("%s/.bash_profile", home), transmute([]u8)fmt.tprintf("PATH='%s/bin':$PATH\n", home))
+
+		sv: [2]posix.FD
+		if !testing.expect(t, posix.socketpair(.UNIX, .STREAM, .IP, &sv) == .OK) do return
+		defer {posix.close(sv[0]); posix.close(sv[1])}
+		for fd in sv do _ = posix.fcntl(fd, .SETFL, posix.O_Flags{.NONBLOCK})
+		saved_client := g_app.client.fd
+		defer g_app.client.fd = saved_client
+		heard :: proc(fd: posix.FD) -> string {
+			buf := make([]u8, 32 * 1024, context.temp_allocator)
+			return string(buf[:max(0, posix.read(fd, &buf[0], len(buf)))])
+		}
+
+		// Started by hand in a shell, in a folder of the sidebar, beside another session.
+		start_new_chat_home(&g_app)
+		sc_settle(12)
+		_, _ = composer_paste_text(&g_app, "claude --dangerously-skip-permissions --resume " + ID, false)
+		sc_key(.Enter)
+		term := strings.clone(agent_id(&g_app.agents[g_app.active_agent]))
+		defer delete(term)
+		c: Swap_Conv
+		for _ in 0 ..< 250 {
+			sc_frame()
+			if c = swap_conversation(&g_app, g_app.active_agent); c.pid > 0 && c.id == ID && c.busy do break
+			time.sleep(20 * time.Millisecond)
+		}
+		if !testing.expectf(t, c.id == ID && c.pid > 0 && c.busy && c.full, "%v", c) do return
+		pid := c.pid
+		defer _ = posix.kill(posix.pid_t(pid), .SIGKILL)
+		append(&g_psec, Proj_Section{name = strings.clone("Client", runtime.heap_allocator()), profile = strings.clone("Perso", runtime.heap_allocator())})
+		g_psec[0].sessions.allocator = runtime.heap_allocator()
+		psec_move_session(&g_app, find_agent_idx_by_id(&g_app, term), 0)
+		_ = split_put(&g_app, find_agent_idx_by_id(&g_app, term), find_agent_idx_by_id(&g_app, "s-b"), .Right)
+
+		item :: proc(id: string) -> (label: string) {
+			items: [CTX_MENU_MAX]Ctx_Menu_Item
+			g_app.ctx_menu = {target_kind = .Agent, target_idx = find_agent_idx_by_id(&g_app, id)}
+			n := build_ctx_menu_items(&g_app, &items)
+			for it in items[:n] do if it.action == .Swap_Session do label = it.label
+			return
+		}
+		testing.expect_value(t, item(term), "") // the service is away
+		g_app.client.fd = i32(sv[0])
+		testing.expect_value(t, item("s-c"), "") // a chat that has not reached Claude yet
+		testing.expect_value(t, item(term), "Open as a chat")
+
+		// It works: nothing is stopped.
+		execute_ctx_action(&g_app, .Swap_Session)
+		testing.expect(t, !g_swap.running && strings.has_prefix(g_keys.notice, "Still working"), g_keys.notice)
+		testing.expect(t, posix.kill(posix.pid_t(pid), posix.Signal(0)) == .OK, "Claude still runs")
+
+		// Nor is it started a second time: a chat's turn is refused, and its id shows the terminal.
+		testing.expect(t, ccp_terminal_holds(ID))
+		rows := g_app.agent_count
+		start_new_chat_home(&g_app)
+		sc_settle(12)
+		sc_text(ID)
+		sc_key(.Enter)
+		testing.expect(t, g_app.agent_count == rows && g_app.active_agent == find_agent_idx_by_id(&g_app, term), "the terminal that runs it")
+
+		_ = posix.kill(posix.pid_t(pid), .SIGUSR1)
+		for _ in 0 ..< 200 {
+			if c = swap_conversation(&g_app, find_agent_idx_by_id(&g_app, term)); !c.busy do break
+			sc_frame()
+			time.sleep(10 * time.Millisecond)
+		}
+		testing.expect(t, !c.busy, "idle")
+		_ = item(term)
+		sc_shot("swap-menu")
+		_ = heard(sv[1])
+		execute_ctx_action(&g_app, .Swap_Session)
+		if !testing.expect(t, g_swap.running, g_keys.notice) do return
+		for _ in 0 ..< 300 do if len(g_swap.msgs) == 0 do time.sleep(10 * time.Millisecond)
+		if !testing.expect(t, g_swap.ended && len(g_swap.msgs) > 0, "Claude has quit and the transcript is read") do return
+		swap_done(nil) // no main queue in the tests
+		line := heard(sv[1])
+		chat := strings.clone(g_swap.tid)
+		defer delete(chat)
+		testing.expect(t, strings.contains(line, "resume_session") && strings.contains(line, "why is it slow") && strings.contains(line, chat), line)
+		testing.expect(t, strings.contains(line, `"mode":"full"`), "it keeps its access")
+		testing.expect(t, !ccp_terminal_holds(ID), "a chat may go on with it")
+		sc_frame()
+		testing.expect(t, find_agent_idx_by_id(&g_app, term) >= 0, "the terminal stays until the chat is there")
+
+		inject_at(&g_app.client.state.threads, 0, Store_Thread{id = strings.clone(chat), title = strings.clone("Slow parser"), claude_sid = strings.clone(ID), cwd = strings.clone(folder), model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude, perm_mode = .Full})
+		sync_app_from_daemon(&g_app)
+		sc_settle(12)
+		at := find_agent_idx_by_id(&g_app, chat)
+		if !testing.expect(t, at >= 0, "the chat is listed") do return
+		testing.expect(t, g_app.active_agent == at && find_agent_idx_by_id(&g_app, term) < 0 && !g_swap.running, "it took the terminal's place")
+		si, _ := find_split_for_agent(&g_app, at)
+		testing.expect(t, si >= 0 && si == split_active_index(&g_app), "in its pane")
+		f, own := psec_of_agent(&g_app, at)
+		testing.expect(t, f == 0 && own, "in its folder")
+		sc_shot("swap-chat")
+
+		// And back.
+		_ = os.remove(fmt.tprintf("%s/started", home))
+		sc_text("not sent yet")
+		testing.expect_value(t, item(chat), "Open in a terminal")
+		execute_ctx_action(&g_app, .Swap_Session)
+		testing.expect(t, find_agent_idx_by_id(&g_app, chat) >= 0 && strings.has_prefix(g_keys.notice, "Send or clear"), g_keys.notice)
+		testing.expect_value(t, field_str(&g_app.composer_field), "not sent yet")
+		sc_key(.A, MOD_CMD)
+		sc_key(.Backspace)
+		_ = heard(sv[1])
+		testing.expect_value(t, item(chat), "Open in a terminal")
+		execute_ctx_action(&g_app, .Swap_Session)
+		line = heard(sv[1])
+		testing.expect(t, strings.contains(line, "delete_thread") && strings.contains(line, chat), line)
+		at = g_app.active_agent
+		if !testing.expect(t, at >= 0 && row_kind(&g_app.agents[at]) == .Terminal && find_agent_idx_by_id(&g_app, chat) < 0, "a terminal again") do return
+		defer close_session_at(&g_app, g_app.active_agent, false)
+		f, own = psec_of_agent(&g_app, at)
+		si, _ = find_split_for_agent(&g_app, at)
+		testing.expect(t, f == 0 && own && si >= 0, "folder and pane")
+		started := ""
+		for _ in 0 ..< 250 {
+			sc_frame()
+			if b, err := os.read_entire_file_from_path(fmt.tprintf("%s/started", home), context.temp_allocator); err == nil && len(b) > 0 {
+				started = strings.trim_space(string(b))
+				break
+			}
+			time.sleep(20 * time.Millisecond)
+		}
+		testing.expect_value(t, started, "--dangerously-skip-permissions --resume " + ID)
+		sc_shot("swap-terminal")
+	})
+}
+
+// The service does not go on with a conversation that is open in a terminal, and ⌘Z skips a swapped chat.
+@(test)
+test_fork_chat_yields_to_terminal :: proc(t: ^testing.T) {
+	fk_run(t, "fork-yield", proc(t: ^testing.T) {
+		ID :: "7e2d9b14-3c5a-4f60-8b7e-1d0c9a8f6e5b"
+		dir := fmt.tprintf("%s/.claude-profiles/front/sessions", os.get_env("HOME", context.temp_allocator))
+		_ = os.make_directory_all(dir)
+		me := i32(os.get_pid())
+		file := fmt.tprintf("%s/%d.json", dir, me)
+		say :: proc(file: string, pid: i32, at: i64, entry: string) {
+			_ = os.write_entire_file(file, transmute([]u8)fmt.tprintf("{{\"pid\":%d,\"sessionId\":\"%s\",\"startedAt\":%d,\"entrypoint\":\"%s\"}}", pid, ID, at, entry))
+		}
+		start := diri_proc_start_us(me) / 1000
+		say(file, me, start - 3_600_000, "cli")
+		testing.expect(t, !ccp_terminal_holds(ID), "left by an earlier process with this number")
+		say(file, me, start, "sdk-cli")
+		testing.expect(t, !ccp_terminal_holds(ID), "a chat's own turn")
+		say(file, me, start, "cli")
+
+		d := Daemon{state_path = fmt.aprintf("%s/state.json", dir)}
+		defer {
+			for &u in d.closed_undo do store_thread_destroy(&u.thread)
+			delete(d.closed_undo)
+			delete(d.jobs)
+			store_state_destroy(&d.state)
+			delete(d.state_path)
+		}
+		append(&d.state.threads, Store_Thread{id = strings.clone("t-held"), title = strings.clone("Held"), named = true, model_id = strings.clone("claude-opus-5-5"), last_provider = .Claude, claude_sid = strings.clone(ID), cwd = strings.clone(dir), group_idx = -1})
+		daemon_launch_thread_turn(&d, 0, model_spec_by_id("claude-opus-5-5"), "go on", dir, nil, false)
+		th := &d.state.threads[0]
+		testing.expect_value(t, len(d.jobs), 0)
+		testing.expect_value(t, th.last_error, CCP_HELD)
+		testing.expect(t, !th.running && len(th.messages) > 0 && th.messages[0].text == "go on", "what was typed stays")
+
+		daemon_handle_client_line(&d, -1, `{"op":"delete_thread","undo":false,"thread_id":"t-held"}`)
+		testing.expect(t, len(d.state.threads) == 0 && len(d.closed_undo) == 0, "nothing for undo")
+	})
+}
+
 // A chat's next turn runs under ccp's active account, and under Diri's own when it has one.
 @(test)
 test_fork_chat_account :: proc(t: ^testing.T) {
