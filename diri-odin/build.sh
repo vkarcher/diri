@@ -143,7 +143,7 @@ for arg in "$@"; do
             opt_flag="-o:speed"
             build_app=1
             release_build=1
-            release_define="-define:DIRI_RELEASE=true"
+            release_define="-define:DIRI_RELEASE=${DIRI_RELEASE:-true}" # false: scripts/install_fork.sh
             debug_flag="-debug" # line tables for crash reports; scripts/dsym.sh takes them out again
             ;;
         --app)
@@ -234,7 +234,7 @@ if [[ "${build_app}" -eq 1 ]]; then
     # Assets.car is the Icon Composer catalog macOS 26+ draws, named by CFBundleIconName; without it
     # the system re-skins the .icns into a generic glass tile. AppIcon.icns stays the fallback for
     # macOS 14/15. Release builds get the ribbon d; --app (dev) builds get the same d in blue.
-    if [[ "${release_define}" == *true ]]; then
+    if [[ "${release_build}" -eq 1 ]]; then
         icon_name="diri"; icon_car="assets/Assets.car"; icon_icns="assets/icon.icns"
     else
         icon_name="diri-dev"; icon_car="assets/dev-Assets.car"; icon_icns="assets/dev-icon.icns"

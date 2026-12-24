@@ -37,8 +37,11 @@ real window code. Product decisions are in `docs/sidebar-folders.md`.
 ```sh
 scripts/merge_upstream.sh --status   # what is new, and where it would conflict
 scripts/merge_upstream.sh            # merge the latest release on a new branch, type check, test
-./build.sh --app                     # build the app
+scripts/install_fork.sh              # build it as a release and put it in Applications
 ```
+
+`install_fork.sh` keeps running agents. Unlike upstream's release build, the fork's sends no usage
+statistics to upstream and never looks for upstream's updates. `./build.sh --app` only builds.
 
 It pushes nothing and leaves the previous branch as it was: to go back, switch to that branch and
 build again. After solving a conflict, commit and run `scripts/merge_upstream.sh --check`.
