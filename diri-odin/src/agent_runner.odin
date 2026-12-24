@@ -342,6 +342,13 @@ thread_provider_sid :: proc(t: ^Store_Thread, provider: Agent_Provider) -> strin
 	return ""
 }
 
+// The conversation the next turn continues from, and whether it branches off it (thread_branch.odin).
+thread_resume_sid :: proc(t: ^Store_Thread, provider: Agent_Provider) -> (sid: string, fork: bool) {
+	sid = thread_provider_sid(t, provider)
+	if provider != .Claude || len(sid) > 0 do return sid, false
+	return t.fork_from_sid, len(t.fork_from_sid) > 0
+}
+
 thread_set_provider_sid :: proc(t: ^Store_Thread, provider: Agent_Provider, sid: string) {
 	if len(sid) == 0 do return
 	switch provider {
@@ -452,7 +459,7 @@ build_effective_prompt :: proc(
 	attachments: []string = nil,
 	prior_limit := -1,
 ) -> string {
-	existing_sid := thread_provider_sid(t, target_provider)
+	existing_sid, _ := thread_resume_sid(t, target_provider)
 
 	prompt_with_att := prompt_with_attachments(user_prompt, attachments)
 
@@ -551,6 +558,8 @@ build_provider_argv :: proc(
 	stdin_prompt: bool = false, // Claude: prompt goes in on stdin as stream-json (ask_user.odin)
 	perm: Perm_Mode = .Unset, // permission mode flags (approvals.odin); Unset = PERM_MODE_DEFAULT, never the CLI's ask-first default
 	code_mode := false, // Claude Code Mode (code_mode.odin)
+	cl := Claude_Launch{}, // Claude's style, sandbox and newer flags (claude_cli.odin)
+	fork := false, // Claude: branch off `sid` into a conversation of its own (thread_branch.odin)
 ) -> [dynamic]cstring {
 	argv := make([dynamic]cstring, 0, 24, allocator)
 	switch spec.provider {
@@ -570,18 +579,23 @@ build_provider_argv :: proc(
 			append(&argv, cstring("--effort"))
 			append(&argv, strings.clone_to_cstring(effort_wire(spec.effort), allocator))
 		}
+		auto_compact_append_args(&argv, cl.auto_compact, extra_args, allocator)
 		if len(sid) > 0 {
 			append(&argv, cstring("--resume"))
 			append(&argv, strings.clone_to_cstring(sid, allocator))
+			if fork do append(&argv, cstring("--fork-session"))
+			if cl.account_switch do append(&argv, cstring("--allow-account-switch"))
 		}
+		if cl.subagent_text do append(&argv, cstring("--forward-subagent-text"))
 		append(&argv, cstring("--disallowedTools"))
 		append(&argv, cstring(CLAUDE_CHAT_NO_TOOLS))
 		append_unique_attachment_dirs(&argv, attachments, allocator)
-		for ea in extra_args {
+		launch := cl
+		launch.modes = spec.modes // claude_modes.odin
+		for ea in claude_settings_args(extra_args, launch, code_mode) {
 			if len(ea) > 0 do append(&argv, strings.clone_to_cstring(ea, allocator))
 		}
 		for pa in perm_mode_args(.Claude, perm) do append(&argv, strings.clone_to_cstring(pa, allocator))
-		for ca in code_mode_args(code_mode) do append(&argv, strings.clone_to_cstring(ca, allocator))
 		if stdin_prompt {
 			// Answers AskUserQuestion / permission prompts over the stdio control protocol.
 			append(&argv, cstring("--input-format"))
@@ -608,6 +622,10 @@ build_provider_argv :: proc(
 				append(&argv, cstring("-c"))
 				append(&argv, strings.clone_to_cstring(fmt.tprintf("model_reasoning_effort=\"%s\"", effort_wire(spec.effort)), allocator))
 			}
+			if tier := spec.speed; len(tier) > 0 && tier != SPEED_STANDARD { // codex_modes.odin
+				append(&argv, cstring("-c"))
+				append(&argv, strings.clone_to_cstring(fmt.tprintf("service_tier=\"%s\"", tier), allocator))
+			}
 			for ea in extra_args {
 				if len(ea) > 0 do append(&argv, strings.clone_to_cstring(ea, allocator))
 			}
@@ -630,6 +648,10 @@ build_provider_argv :: proc(
 			if spec.effort != .Default {
 				append(&argv, cstring("-c"))
 				append(&argv, strings.clone_to_cstring(fmt.tprintf("model_reasoning_effort=\"%s\"", effort_wire(spec.effort)), allocator))
+			}
+			if tier := spec.speed; len(tier) > 0 && tier != SPEED_STANDARD { // codex_modes.odin
+				append(&argv, cstring("-c"))
+				append(&argv, strings.clone_to_cstring(fmt.tprintf("service_tier=\"%s\"", tier), allocator))
 			}
 			for ea in extra_args {
 				if len(ea) > 0 do append(&argv, strings.clone_to_cstring(ea, allocator))

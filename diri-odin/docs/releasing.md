@@ -99,6 +99,14 @@ normal check at once: Sparkle's background check on macOS, the check above elsew
 reaches running copies within about 16 minutes of its feed going up (the Worker caches for one).
 Without automatic update checks there are no requests; dev builds ask only with `DIRI_UPDATE_POLL=1`.
 
+- **Mac**: Sparkle downloads, checks and stages the update in the background. From one of the last five
+  releases it downloads a small update (about 2 MB from the release before, instead of 22 MB), which
+  `scripts/make_deltas.sh` makes during packaging; `release.sh` uploads them with the zip and the feed
+  names them. A copy that can't use one gets the whole zip. Sparkle only patches apps whose files
+  everyone can read, so packaging sets those modes whatever the Mac's umask is; 2.0.17 and earlier
+  were private to their owner, so the first release after them is a whole download. If the small
+  updates fail, the release stops before anything is published; `DIRI_DELTAS=0` releases without them.
+  The staged app is run once (`--handoff-caps`) while it waits, so macOS has scanned it before Restart.
 - **AppImage**: downloads the new AppImage next to the running one, checks its size and SHA-256,
   and shows "Update ready". Restart to update renames it over the old file and opens it.
 - **Windows installer**: downloads the new installer into `~\.diri-odin\updates`, checks it, and
@@ -133,20 +141,21 @@ Diri 2 on Linux does not import 1.0's sessions, settings or schedules (that impo
 
 ### Windows code signing
 
-Unsigned unless set up; Windows SmartScreen warns about unsigned installers. The `windows-sign`
-job uses the same Azure Artifact Signing setup Diri 1.0 planned (none of it exists yet):
+Windows binaries (`diri-odin.exe` and the Inno Setup installer) are signed through
+[SignPath.io](https://signpath.io) with a certificate from the
+[SignPath Foundation](https://signpath.org):
 
-1. An Azure Artifact Signing account with a Public Trust certificate profile.
-2. An Entra app with a federated credential for
-   `repo:cristicretu/diri:environment:windows-signing` and the Artifact Signing Certificate Profile
-   Signer role.
-3. A GitHub environment `windows-signing` with secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and
-   `AZURE_SUBSCRIPTION_ID`, allowed to run for tags `odin-v*`.
-4. Repository variables `DIRI_ARTIFACT_SIGNING_ENDPOINT`, `DIRI_ARTIFACT_SIGNING_ACCOUNT`,
-   `DIRI_ARTIFACT_SIGNING_PROFILE`, and `DIRI_WINDOWS_SIGNING=artifact-signing` to turn it on.
+1. Repository secret `SIGNPATH_API_TOKEN` holds the API token for the SignPath `CI builds` user.
+2. Repository variable `DIRI_WINDOWS_SIGNING` controls signing:
+   - `signpath-test`: signs non-tag CI builds using SignPath's self-signed `test-signing` policy
+     (release tags remain unsigned until the production certificate is imported).
+   - `signpath`: signs `odin-v*` tags using the production `release-signing` policy (requires manual
+     approval in SignPath) and non-tag CI builds using `test-signing`.
+3. SignPath artifact configurations `diri-app` and `diri-installer` enforce `ProductName=Diri` and
+   `ProductVersion=<version>` on `diri-odin.exe` and `diri-<version>-windows-x86_64-setup.exe`.
 
-With that, a tag's run signs `diri-odin.exe`, builds the installer and zip from it, signs the
-installer, and releases those instead of the unsigned ones.
+With that enabled, a tag's run signs `diri-odin.exe`, builds the installer and zip from it, signs
+the installer, and releases those instead of the unsigned ones.
 
 ### Checking a Linux download
 

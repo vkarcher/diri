@@ -182,56 +182,6 @@ static inline float edge_dot_level(float k, float n, float head) {
 }
 
 
-// ── Screensaver rim (kind 23) ───────────────────────────────────────────────
-// The welcome wave's rim (wave.metal): its "colorful" palette in Oklab, flowing along the window's
-// edge in a soft band with a white hairline on the very edge.
-constant float3 ss_pal[7] = {
-    float3(0.8597, 0.0043, 0.1727), float3(0.7967, -0.0461, -0.0999), float3(0.5886, 0.1866, -0.1896),
-    float3(0.6875, 0.1765, -0.0154), float3(0.8215, 0.0669, 0.0947), float3(0.7398, 0.0231, -0.1346),
-    float3(0.8365, -0.0750, -0.0515),
-};
-static inline float3 ss_palette(float v) {
-    float x = fract(v) * 7.0;
-    int i = min(int(x), 6);
-    int j = i == 6 ? 0 : i + 1;
-    float m = fract(x);
-    return mix(ss_pal[i], ss_pal[j], m * m * (3.0 - 2.0 * m));
-}
-static inline float3 ss_oklab_srgb(float3 c) {
-    float l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
-    float m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
-    float s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
-    l = l * l * l; m = m * m * m; s = s * s * s;
-    float3 lin = saturate(float3(
-         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s));
-    return select(1.055 * pow(lin, float3(1.0 / 2.4)) - 0.055, 12.92 * lin, lin <= float3(0.0031308));
-}
-// How deep p (from the centre) is inside a rounded window, and how far along its edge, as
-// wave.metal's edge_at measures them for points near the edge.
-static inline float2 ss_edge(float2 p, float2 hs, float r) {
-    float ex = max(hs.x - r, 0.0), ey = max(hs.y - r, 0.0), arc = 0.5 * 3.14159265 * r;
-    float quarter = ex + arc + ey;
-    float2 from = hs - abs(p);
-    float depth, s;
-    float2 q = r - from;
-    if (q.x > 0.0 && q.y > 0.0) { // in a corner's arc
-        depth = r - length(q);
-        s = ex + atan2(q.x, q.y) / (0.5 * 3.14159265) * arc;
-    } else if (from.x < from.y) { // a side
-        depth = from.x;
-        s = quarter - abs(p.y);
-    } else { // the top or bottom
-        depth = from.y;
-        s = abs(p.x);
-    }
-    float along;
-    if (p.x >= 0.0) along = p.y < 0.0 ? s : 2.0 * quarter - s;
-    else along = p.y >= 0.0 ? 2.0 * quarter + s : 4.0 * quarter - s;
-    return float2(depth, along);
-}
-
 // ── Theme editor (themes.odin / theme_editor.odin) ──────────────────────────
 // OKLCH -> sRGB with chroma reduced (bisection) until it fits sRGB, matching oklch_color on the CPU.
 static inline float3 diri_oklab_to_lin(float L, float a, float b) {
@@ -673,6 +623,127 @@ static inline float4 diri_shade(
         return float4(in.color.rgb * a2, a2);
     }
 
+    // Kind 30: a message thrown as a snowball (christmas.odin), and the snow round its bubble where it
+    // hits. uv.x = 1 in dark themes, plus 10 for the splat. The ball: uv.y = how far it has turned. The
+    // splat: the bubble is the quad less 26 points a side, and nothing is drawn over it; uv.y = which
+    // splat, color.r = how far out it is, color.g = how much has slid off, color.b = the bubble's corners / 64.
+    if (in.kind > 29.5 && in.kind < 30.5) {
+        bool ball = in.uv.x < 5.0;
+        float dark = ball ? in.uv.x : in.uv.x - 10.0;
+        float3 lit = mix(float3(1.0, 1.0, 1.0), float3(0.955, 0.972, 1.0), dark);
+        float3 low = mix(float3(0.60, 0.69, 0.83), float3(0.50, 0.59, 0.75), dark);
+        float px = max(fwidth(in.local_pos.y), 0.25);
+        float cov = 0.0, k = 0.0;
+        float2 g = in.local_pos;
+        if (ball) {
+            float R = in.half_size.y * 0.8;
+            float cs = cos(in.uv.y), sn = sin(in.uv.y);
+            float2 p = in.local_pos / R, s = float2(p.x * cs + p.y * sn, p.y * cs - p.x * sn); // s turns with it
+            float len = length(p);
+            float2 dir = s / max(len, 0.001);
+            float rim = 0.98 + 0.20 * (face_noise(dir * 1.6 + float2(7.0, 7.0)) - 0.5) + 0.10 * (face_noise(dir * 4.0 + float2(20.0, 20.0)) - 0.5);
+            float up = sqrt(max(1.0 - len * len / (rim * rim), 0.0));
+            float light = dot(float3(p, up), float3(-0.42, -0.70, 0.58));
+            light += (face_noise(s * 2.4 + float2(30.0, 30.0)) - 0.5) * 0.55 + (face_noise(s * 5.5 + float2(50.0, 50.0)) - 0.5) * 0.35;
+            k = 1.0 - smoothstep(-0.35, 0.75, light);
+            k = max(k, (1.0 - dark) * 0.8 * smoothstep(rim - 0.16, rim, len));
+            cov = saturate((rim - len) * R / px + 0.5);
+            g = s * R;
+        } else {
+            float2 h = max(in.half_size - float2(26.0, 26.0), float2(1.0, 1.0));
+            float rad = min(in.color.b * 64.0, min(h.x, h.y));
+            float2 q = abs(in.local_pos) - h + float2(rad, rad), o = max(q, float2(0.0, 0.0));
+            float d = length(o) + min(max(q.x, q.y), 0.0) - rad;
+            float2 way = o / max(length(o), 0.001) * float2(in.local_pos.x < 0.0 ? -1.0 : 1.0, in.local_pos.y < 0.0 ? -1.0 : 1.0);
+            float2 e = in.local_pos - way * d + float2(400.0, 400.0) + in.uv.y * 91.0; // the nearest place on the bubble's edge
+            float big = smoothstep(0.22, 0.95, face_noise(e * 0.062)), thin = face_noise(e * 0.21); // clumps, and bare places between
+            float reach = in.color.r * (19.0 * big + 5.0 * thin - 1.0) * (1.0 - 0.6 * in.color.g);
+            reach += in.color.g * 6.0 * big * max(way.y, 0.0); // it sags as it goes
+            k = smoothstep(0.1, 1.0, d / max(reach, 0.5)) * 0.8 + 0.12 * step(0.0, in.local_pos.y);
+            cov = saturate((reach - d) / px + 0.5) * saturate(d / px + 0.5);
+        }
+        if (cov < 0.004) discard_fragment();
+        float3 c = mix(lit, low, k * 0.9);
+        c = saturate(c + (face_noise(g * 1.7 + float2(200.0, 200.0)) - 0.5) * 0.10);
+        float a = in.color.a * cov;
+        return float4(c * a, a);
+    }
+
+    // Kind 29: what a mention wears (christmas.odin). uv.x = 0 a Santa hat, 10 a bow,
+    // plus how far the hat's tip is thrown over; uv.y = its tilt, radians. The quad is 22 by 22 units of
+    // the drawing whatever its size, so it scales with it.
+    if (in.kind > 28.5 && in.kind < 29.5) {
+        float2 e = in.local_pos / in.half_size * 11.0;
+        float cs = cos(in.uv.y), sn = sin(in.uv.y);
+        float2 p = float2(e.x * cs + e.y * sn, e.y * cs - e.x * sn);
+        float px = max(fwidth(e.y), 0.05);
+        float3 white = float3(0.97, 0.975, 0.985);
+        float3 c = in.color.rgb;
+        float cov = 0.0;
+        if (in.uv.x < 5.0) {
+            float v = saturate((1.4 - p.y) / 7.6); // 0 at the brim, 1 at the tip
+            float mid = -(3.2 + in.uv.x * 2.0) * v * v; // it hangs over to the left
+            float wide = 4.3 * pow(max(1.0 - v, 0.0), 0.8) + 0.35;
+            float cone = max(abs(p.x - mid) - wide, max(p.y - 1.8, -6.2 - p.y)) * 0.85;
+            float2 q = abs(p - float2(0.0, 2.0)) - float2(4.1, 0.35);
+            float brim = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - 1.35;
+            float pom = length(p - float2(-(3.2 + in.uv.x * 2.0) - 0.3, -6.0)) - 1.75;
+            float a_cone = saturate(0.5 - cone / px), a_brim = saturate(0.5 - brim / px), a_pom = saturate(0.5 - pom / px);
+            float side = saturate((p.x - mid) / max(wide, 0.5) * 0.5 + 0.5);
+            c = c * (1.08 - 0.40 * side);
+            c = mix(c, white * (1.0 - 0.13 * saturate((p.y - 2.0) / 1.5)), a_brim);
+            c = mix(c, white * (1.0 - 0.13 * saturate((p.y + 6.0) / 1.7)), a_pom);
+            cov = max(a_cone, max(a_brim, a_pom));
+        } else {
+            float2 m = float2(abs(p.x), p.y); // both loops at once
+            float2 l = m - float2(3.7, -1.5);
+            l = float2(l.x * 0.92 - l.y * 0.39, l.y * 0.92 + l.x * 0.39);
+            float loop = (length(l / float2(3.5, 2.3)) - 1.0) * 2.3;
+            float hole = (length((l - float2(0.5, 0.1)) / float2(1.7, 0.85)) - 1.0) * 0.85;
+            float2 t0 = m - float2(0.6, 0.6), t1 = float2(2.7, 4.6);
+            float tail = length(t0 - t1 * saturate(dot(t0, t1) / dot(t1, t1))) - 0.95;
+            float knot = length(p / float2(1.0, 0.9)) - 1.75;
+            float a_hole = saturate(0.5 - hole / px), a_knot = saturate(0.5 - knot / px);
+            c = mix(c * (1.05 - 0.10 * saturate(p.y * 0.3)), c * 0.62, a_hole);
+            c = mix(c, in.color.rgb * 1.14, a_knot);
+            cov = max(saturate(0.5 - min(loop, tail) / px), a_knot);
+        }
+        if (cov < 0.004) discard_fragment();
+        float a = in.color.a * cov;
+        return float4(saturate(c) * a, a);
+    }
+
+    // Kind 28: snow lying on the composer (christmas.odin), one column of it. border = how deep it is
+    // before, at the start of, at the end of and after the column; radius = the box's corners;
+    // border_width = where on the box the column starts; shadow_blur = the box's width; uv.x = 1 in dark
+    // themes. The quad starts 12 points above the box; on the
+    // canvas all of it is scaled, and sc says how much.
+    if (in.kind > 27.5 && in.kind < 28.5) {
+        float sc = max(in.half_size.y * 2.0 - in.radius, 0.5) / 12.0, rad = in.radius / sc, wide = in.shadow_blur / sc;
+        float xl = in.local_pos.x + in.half_size.x, t = xl / (in.half_size.x * 2.0);
+        float X = (in.border_width + xl) / sc, y = (in.local_pos.y + in.half_size.y) / sc - 12.0;
+        float4 q = in.border_color;
+        float h = max(0.5 * (2.0 * q.y + (q.z - q.x) * t + (2.0 * q.x - 5.0 * q.y + 4.0 * q.z - q.w) * t * t + (3.0 * q.y - q.x - 3.0 * q.z + q.w) * t * t * t), 0.0);
+        float edge = rad - min(min(X, wide - X), rad);
+        float base = rad - sqrt(max(rad * rad - edge * edge, 0.0)); // the box's own top edge
+        float some = saturate(h * 0.5);
+        float top = h + ((face_noise(float2(X * 0.55, 3.0)) - 0.5) * 1.5 + (face_noise(float2(X * 0.16, 9.0)) - 0.5) * 1.8) * some;
+        float hang = (0.7 + 2.2 * face_noise(float2(X * 0.13, 21.0))) * some; // over the edge, unevenly
+        float px = max(fwidth(y), 0.25);
+        float cov = saturate((y - base + top) / px + 0.5) * saturate((base + hang - y) / px + 0.5) * saturate(h * 2.0);
+        if (cov < 0.004) discard_fragment();
+        float k = saturate((y - base + top) / max(top + hang, 1.0)); // 0 its top, 1 its underside
+        float dark = in.uv.x;
+        float3 lit = mix(float3(1.0, 1.0, 1.0), float3(0.955, 0.972, 1.0), dark);
+        float3 low = mix(float3(0.66, 0.74, 0.86), float3(0.56, 0.65, 0.80), dark);
+        float3 c = mix(lit, low, smoothstep(0.15, 1.0, k) * 0.85);
+        c = mix(c, low, (1.0 - dark) * 0.75 * (1.0 - smoothstep(0.0, 1.3, y - base + top))); // white on white: a thin edge
+        float speck = face_noise(float2(X, y) * 1.9) - 0.5;
+        c = saturate(c + speck * 0.10);
+        float a = in.color.a * cov;
+        return float4(c * a, a);
+    }
+
     // Kind 14: the open attachment at full size (attachment_zoom.odin). uv is the crop, which with
     // the rect and radius morphs per frame from the thumbnail's square to the whole image. Mipmapped,
     // so it doesn't shimmer while still small, and premultiplied as CoreGraphics decoded it.
@@ -883,48 +954,6 @@ static inline float4 diri_shade(
         return float4(rgb * a, a);
     }
 
-    // Kind 23: one bounce of the screensaver (screensaver.odin) lighting the window's edge. The rim
-    // runs out both ways from where the mark hit and fades; a corner hit runs it all the way round.
-    // uv.x = where it hit, along the edge; uv.y = seconds since; border_width = window corner radius;
-    // shadow_blur = seconds since the screensaver came on (the colours' flow); border_color.r = 1
-    // for a corner.
-    if (in.kind > 22.5 && in.kind < 23.5) {
-        float2 hs = in.half_size;
-        float2 e = ss_edge(in.local_pos, hs, in.border_width);
-        float inset = max(e.x, 0.0);
-        if (inset > 44.0) discard_fragment();
-        float around = 4.0 * (max(hs.x - in.border_width, 0.0) + max(hs.y - in.border_width, 0.0) + 0.5 * 3.14159265 * in.border_width);
-        float age = in.uv.y, t = in.shadow_blur;
-        bool ring = in.border_color.r > 0.5;
-        float ds = e.y - in.uv.x;
-        ds = abs(ds - around * floor(ds / around + 0.5));
-        float front = age * (ring ? 1400.0 : 700.0);
-        float reached = 1.0 - smoothstep(front - 60.0, front + 60.0, ds);
-        float life = ring ? 2.6 : 1.8;
-        float fade = exp(-age / (life * 0.45)) * (1.0 - smoothstep(life * 0.8, life, age));
-        float spot = exp(-ds * ds / (140.0 * 140.0)) * exp(-age / 0.35); // brightest where it hit
-        float strength = saturate(reached * fade * (ring ? 0.9 : 0.75) + spot * 0.5) * in.color.a;
-        // Uneven like the wave's rim: a few slow swells along the edge, drifting.
-        // Whole numbers of swells around, so there is no seam where `along` wraps.
-        float turn = e.y / around * 6.28318531;
-        float n1 = round(around * 0.011 / 6.28318531), n2 = round(around * 0.0047 / 6.28318531);
-        float swell = 0.5 + 0.5 * sin(turn * n1 + t * 0.7) * cos(turn * n2 - t * 0.45 + 1.3);
-        float width = 16.0 * (0.7 + 0.9 * swell) * (1.0 + 0.5 * spot);
-        float hk = inset / width;
-        float rim = exp(-hk * hk) * strength;
-        float line = (1.0 - smoothstep(0.75, 1.5, inset)) * strength;
-        float shimmer = 0.5 + 0.5 * sin(t * 3.4 - e.y / around * 4.0 * 3.14159265);
-        float cycles = max(1.0, round(around / 1400.0)); // about a colour every 200 pt, seamless all the way round
-        float3 lab = ss_palette(e.y / around * cycles + t * 0.12 + inset * 0.0012);
-        lab.yz *= 1.1;
-        float3 rgb = ss_oklab_srgb(lab);
-        float3 hc = mix(rgb, float3(1.0), 0.95 * (0.5 + 0.5 * shimmer));
-        float a = 1.0 - (1.0 - rim) * (1.0 - line);
-        if (a < 0.002) discard_fragment();
-        float3 pm = rgb * rim * (1.0 - line) + hc * line;
-        return float4(pm, a);
-    }
-
     // Kind 25: Streaming Soft Mask glyph (stream_soft_mask.odin). Continuous 120Hz gradient
     // feather + decoupled 13-tap optical blur (clears ahead of opacity so text never feels foggy).
     // border_color.r = line head X (pt), border_color.g = mask width (pt), shadow_blur = max blur (pt).
@@ -1081,14 +1110,6 @@ static inline float4 diri_shade(
         return float4(rgb * a, a);
     }
 
-    // Kind 24: an alpha mask from the image atlas, tinted with color (the screensaver's mark).
-    if (in.kind > 23.5 && in.kind < 24.5) {
-        float m = img_atlas.sample(img_samp, in.uv).a;
-        float a = m * in.color.a;
-        if (a < 0.002) discard_fragment();
-        return float4(in.color.rgb * a, a);
-    }
-
     // Kind 4: Browser snapshot (premultiplied RGBA), shown while an overlay covers a WKWebView
     if (in.kind > 3.5) {
         float d = sd_rounded_box(in.local_pos, in.half_size, in.radius);
@@ -1099,29 +1120,32 @@ static inline float4 diri_shade(
         return tex * (cov * in.color.a);
     }
 
-    // Kind 3: Rounded-corner RGBA Image Preview (async-decoded into 4096x4096 RGBA atlas)
+    // Kind 3: Rounded-corner RGBA Image Preview (async-decoded into the RGBA atlas)
     if (in.kind > 2.5) {
         float d = sd_rounded_box(in.local_pos, in.half_size, in.radius);
         float aa = max(fwidth(d), 0.5);
-        float2 fw = fwidth(in.uv);
+        float2 atlas_sz = float2(img_atlas.get_width(), img_atlas.get_height());
+        // Places are fractions of the full 4096 (IMG_ATLAS_SIZE); the texture is smaller until it fills.
+        float2 grown = 4096.0 / atlas_sz;
+        float2 uv = in.uv * grown;
+        float2 fw = fwidth(uv);
         float cov = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
         if (cov < 0.002) discard_fragment();
-        float2 atlas_sz = float2(img_atlas.get_width(), img_atlas.get_height());
         float2 fp = fw * atlas_sz;
         float4 tex;
         if (max(fp.x, fp.y) > 1.25) {
             float2 half_px = 0.5 / atlas_sz;
-            float2 uv_min = in.uv_bounds.xy + half_px;
-            float2 uv_max = max(uv_min, in.uv_bounds.zw - half_px);
+            float2 uv_min = in.uv_bounds.xy * grown + half_px;
+            float2 uv_max = max(uv_min, in.uv_bounds.zw * grown - half_px);
             float2 o = fw * 0.25;
             tex = 0.25 * (
-                img_atlas.sample(img_samp, clamp(in.uv + float2(-o.x, -o.y), uv_min, uv_max)) +
-                img_atlas.sample(img_samp, clamp(in.uv + float2( o.x, -o.y), uv_min, uv_max)) +
-                img_atlas.sample(img_samp, clamp(in.uv + float2(-o.x,  o.y), uv_min, uv_max)) +
-                img_atlas.sample(img_samp, clamp(in.uv + float2( o.x,  o.y), uv_min, uv_max))
+                img_atlas.sample(img_samp, clamp(uv + float2(-o.x, -o.y), uv_min, uv_max)) +
+                img_atlas.sample(img_samp, clamp(uv + float2( o.x, -o.y), uv_min, uv_max)) +
+                img_atlas.sample(img_samp, clamp(uv + float2(-o.x,  o.y), uv_min, uv_max)) +
+                img_atlas.sample(img_samp, clamp(uv + float2( o.x,  o.y), uv_min, uv_max))
             );
         } else {
-            tex = img_atlas.sample(img_samp, in.uv);
+            tex = img_atlas.sample(img_samp, uv);
         }
         float a = tex.a * in.color.a * cov;
         float3 pm = tex.rgb * a;

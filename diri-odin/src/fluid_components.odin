@@ -137,39 +137,6 @@ draw_ff_segmented_row :: proc(
 	return seg_r, slot_w
 }
 
-// Fluid Functionalism Banner: clean dismissible top strip with optional pill action button
-draw_ff_banner :: proc(
-	dl: ^Draw_List,
-	r: Rect,
-	message: string,
-	action_label: string,
-	th: ^Theme,
-	tier: Size_Tier,
-	mx, my: f32,
-	blocked: bool,
-) -> (action_r: Rect, dismiss_r: Rect) {
-	sm := size_metrics(tier)
-	draw_rect(dl, r, th.banner_bg, 12.0, th.banner_border, 1.0)
-
-	dismiss_r = Rect{r.x + r.w - 30, r.y + (r.h - 24) * 0.5, 24, 24}
-	d_hov := !blocked && rect_contains(dismiss_r, mx, my)
-	if d_hov do draw_rect(dl, dismiss_r, th.hover_fill, 12.0)
-	draw_close_icon(dl, dismiss_r.x + 12, dismiss_r.y + 12, d_hov ? th.text : th.text_muted)
-
-	right_edge := dismiss_r.x - 6
-	if len(action_label) > 0 {
-		aw := max(64.0, measure_text(action_label, sm.cap_pt, .Regular) + 22.0)
-		action_r = Rect{right_edge - aw, r.y + (r.h - 26) * 0.5, aw, 26}
-		draw_ff_button(dl, action_r, action_label, .Outline, th, .Compact, !blocked && rect_contains(action_r, mx, my), false, false)
-		right_edge = action_r.x - 10
-	}
-
-	draw_status_circle(dl, r.x + 16, r.y + r.h * 0.5, true, th.status_active)
-	msg_x := r.x + 28
-	draw_text_ellipsized(dl, message, msg_x, r, max(0, right_edge - msg_x), sm.cap_pt + 0.5, th.text_secondary, .Regular)
-	return action_r, dismiss_r
-}
-
 // Fluid Functionalism Breadcrumb, static form (no session behind it yet). The live, interactive
 // trail with ancestors, collapse and hover is bc_draw in breadcrumb.odin.
 draw_ff_breadcrumb :: proc(
@@ -313,25 +280,35 @@ draw_ff_text_input :: proc(
 			out_ime_rect^ = {tx, caret_y, 2, caret_h}
 		}
 	} else {
-		w := measure_text(txt, pt, .Regular)
+		c := field_cursor(field)
+		pre_w := measure_text(txt[:c], pt, .Regular)
+		mw := len(marked) > 0 ? measure_text(marked, pt, .Regular) : 0.0
 		avail := max(30.0, inner.w - 14.0)
-		scroll_x := w > avail ? (w - avail) : 0.0
+		scroll_x := (pre_w + mw) > avail ? (pre_w + mw - avail) : 0.0
 		dx := tx - scroll_x
-		if focused && field_all_selected(field) {
+		sel_lo, sel_hi, has_sel := field_sel_range(field)
+		show_sel := has_sel && focused && len(marked) == 0
+		if show_sel {
 			// Hugs exact line height cleanly (never a giant tall box!)
-			draw_rect(dl, Rect{dx - 2, line_box.y + 1, w + 4, line_box.h - 2}, th.active_fill, 5.0)
+			sx0 := dx + measure_text(txt[:sel_lo], pt, .Regular)
+			sx1 := dx + measure_text(txt[:sel_hi], pt, .Regular)
+			draw_rect(dl, Rect{sx0 - 1, line_box.y + 1, max(4.0, sx1 - sx0 + 2), line_box.h - 2}, th.dark ? FF_SEL_DARK : FF_SEL_LIGHT, 4.0)
 		}
-		if len(txt) > 0 {
-			draw_text_centered_y(dl, txt, dx, line_box, pt, th.text, .Regular)
+		x := dx
+		if c > 0 {
+			x += draw_text_centered_y(dl, txt[:c], x, line_box, pt, th.text, .Regular)
 		}
-		mw: f32 = 0
 		if len(marked) > 0 {
-			mw = draw_text_centered_y(dl, marked, dx + w, line_box, pt, th.text, .Regular)
-			draw_rect(dl, Rect{dx + w, line_box.y + line_box.h - 2, mw, 1.5}, caret_col)
+			mw = draw_text_centered_y(dl, marked, x, line_box, pt, th.text, .Regular)
+			draw_rect(dl, Rect{x, line_box.y + line_box.h - 2, mw, 1.5}, caret_col)
+			x += mw
 		}
-		if focused && !field_all_selected(field) {
-			cx := dx + w + mw + 1.5
-			if caret_visible(cx, caret_y, 1.5, caret_h) do draw_rect(dl, Rect{cx, caret_y, 1.5, caret_h}, caret_col, 0.75)
+		if c < len(txt) {
+			draw_text_centered_y(dl, txt[c:], x, line_box, pt, th.text, .Regular)
+		}
+		if focused {
+			cx := x + 1.0
+			if !show_sel && caret_visible(cx, caret_y, 1.5, caret_h) do draw_rect(dl, Rect{cx, caret_y, 1.5, caret_h}, caret_col, 0.75)
 			out_ime_rect^ = {cx, caret_y, 2, caret_h}
 		}
 	}
@@ -500,7 +477,7 @@ draw_ff_multiline_input :: proc(
 
 	if len(txt) == 0 && len(marked) == 0 {
 		field.scroll_y = 0
-		snap_caret := composer_smooth_sync_text(field, 0)
+		snap_caret := composer_smooth_sync_text(field, "", 0, false, focused)
 		_ = composer_smooth_scroll_y(field, 0.0, false)
 		line_box := Rect{r.x, r.y, r.w, line_h}
 		caret_local_y := (line_h - caret_h) * 0.5
@@ -520,7 +497,7 @@ draw_ff_multiline_input :: proc(
 		full, mark_end, sel_lo, sel_hi = privacy_redact_composer_display(full, mark_end, sel_lo, sel_hi, context.temp_allocator)
 		mark_start = mark_end
 	}
-	snap_caret := composer_smooth_sync_text(field, len(full))
+	snap_caret := composer_smooth_sync_text(field, full, mark_end, len(marked) > 0, focused)
 	scratch: [dynamic]Composer_Wrapped_Line
 	scratch.allocator = context.temp_allocator
 	avail_w := composer_wrap_w(r.w)
@@ -561,9 +538,11 @@ draw_ff_multiline_input :: proc(
 	caret_top := composer_rows_top(&rows, caret_line_idx)
 	caret_bot := caret_top + line_h
 	if caret_moved do field.stick_bottom = caret_full_pos == len(full) // whatever moved it: the end holds only while it is there
+	// A new width wraps the draft anew and moves the caret's line: a caret that was in view stays there.
+	refit := field == &g_app.composer_field && g_cq.caret_seen && g_cq.view != {r.w, r.h} && g_cq.hold == 0
 	if field.stick_bottom || max_scroll <= 0 {
 		field.scroll_y = max_scroll
-	} else if !caret_moved {
+	} else if !caret_moved && !refit {
 		if rows.n > 0 do composer_quotes_hold(&rows, &field.scroll_y, r.h, caret_top, caret_bot) // one was just opened or closed
 		field.scroll_y = clamp(field.scroll_y, 0.0, max_scroll)
 	} else {
@@ -577,6 +556,7 @@ draw_ff_multiline_input :: proc(
 	}
 	if field == &g_app.composer_field {
 		g_cq.hold = 0
+		g_cq.view = {r.w, r.h}
 		g_cq.caret_seen = caret_top >= field.scroll_y - 0.5 && caret_bot <= field.scroll_y + r.h + 0.5
 	}
 	shown_scroll_y := composer_smooth_scroll_y(field, max_scroll, caret_moved)
@@ -624,9 +604,11 @@ draw_ff_multiline_input :: proc(
 		// Render prefix text, optional IME marked text with underline, and suffix text
 		end_x := r.x
 		if len(marked) == 0 {
+			q0 := dl.count
 			if len(seg) > 0 && !composer_draw_line_with_mentions(dl, field, full, ln.start, ln.end, end_x, line_box, pt, th.text, th) { // mention_tokens.odin
 				end_x += draw_text_centered_y(dl, seg, end_x, line_box, pt, th.text, .Regular)
 			}
+			composer_smooth_line_reveals(dl, q0, field, full, ln.start, ln.end, r.x, pt)
 		} else {
 			// Prefix before IME marked range
 			if ln.start < mark_start {

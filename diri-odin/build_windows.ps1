@@ -17,16 +17,22 @@ $tag = if ($env:DIRI_BUILD_TAG) { $env:DIRI_BUILD_TAG } else { "g" + (git rev-pa
 $version = if ($env:DIRI_VERSION) { $env:DIRI_VERSION } else { "2.0.0" }
 $label = if ($Release) { "" } else { "dev $tag" }
 
+if ($version -match '^(\d+)\.(\d+)\.(\d+)') {
+    $verMajor = $Matches[1]; $verMinor = $Matches[2]; $verPatch = $Matches[3]
+} else {
+    $verMajor = 2; $verMinor = 0; $verPatch = 0
+}
+# The version strings go in a header: Windows PowerShell 5.1 drops quotes inside native arguments.
+Set-Content "$out\diri_build.h" -Encoding ascii "#define DIRI_VERSION `"$version`"`n#define DIRI_BUILD `"$tag`"`n#define DIRI_BUILD_LABEL `"$label`"`n#define DIRI_VER_MAJOR $verMajor`n#define DIRI_VER_MINOR $verMinor`n#define DIRI_VER_PATCH $verPatch`n#define DIRI_NUMERIC_VERSION `"$verMajor.$verMinor.$verPatch.0`""
+
 foreach ($s in @("vs", "ps")) {
     Run "$sdk\fxc.exe" /nologo /O3 /T "${s}_4_0" /E "${s}_main" /D HLSL=1 /Fh "$out\quad_$s.h" /Vn "g_${s}_main" src\plat\quad.shader
 }
 foreach ($s in @("blur_vs", "down_ps", "axis_ps", "comp_ps")) {
     Run "$sdk\fxc.exe" /nologo /O3 /T "$($s.Substring($s.Length - 2))_4_0" /E $s /D HLSL=1 /Fh "$out\$s.h" /Vn "g_$s" src\plat\blur.shader
 }
-Run "$sdk\rc.exe" /nologo /fo "$out\diri.res" windows\diri.rc
+Run "$sdk\rc.exe" /nologo /I "$out" /fo "$out\diri.res" windows\diri.rc
 
-# The version strings go in a header: Windows PowerShell 5.1 drops quotes inside native arguments.
-Set-Content "$out\diri_build.h" -Encoding ascii "#define DIRI_VERSION `"$version`"`n#define DIRI_BUILD `"$tag`"`n#define DIRI_BUILD_LABEL `"$label`""
 $stb = Join-Path (odin root) "vendor\stb\src"
 $flags = @("--target=x86_64-pc-windows-msvc", "-O2", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-missing-braces", "-Wno-missing-field-initializers",
     "-Dstrdup=_strdup", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_WARNINGS", "-I$out", "-I$stb", "-include", "$out\diri_build.h")
@@ -40,7 +46,7 @@ foreach ($f in "plat\plat_common.c", "plat\plat_icons.c", "plat\plat_events.c", 
 }
 Run $ar /nologo "/out:src\platform_windows.lib" @objs
 
-$libs = "d3d11.lib dxgi.lib dwrite.lib dwmapi.lib imm32.lib ole32.lib oleaut32.lib uuid.lib shell32.lib user32.lib gdi32.lib ws2_32.lib winhttp.lib advapi32.lib psapi.lib userenv.lib /STACK:8388608 /OPT:REF /OPT:ICF" # the stack macOS and Linux give the main thread
+$libs = "d3d11.lib dxgi.lib dwrite.lib dwmapi.lib imm32.lib ole32.lib oleaut32.lib uuid.lib shell32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib advapi32.lib psapi.lib userenv.lib /STACK:8388608 /OPT:REF /OPT:ICF" # the stack macOS and Linux give the main thread
 if ($Test) {
     # In quotes: PowerShell cuts a bare -build-mode:test in two, and odin then builds the app instead.
     Run odin build src "-build-mode:test" "-o:minimal" "-define:ODIN_TEST_FANCY=false" "-define:ODIN_TEST_THREADS=1" "-define:DIRI_BUILD_TAG=$tag" "-out:$out\diri-tests.exe" "-extra-linker-flags:$libs"

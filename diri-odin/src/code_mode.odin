@@ -26,13 +26,7 @@ g_code_mode_draft: bool
 
 // Once Claude has a session for the chat (or a turn is starting one), the setting can't change.
 code_mode_locked :: proc(th: ^Store_Thread) -> bool {
-	return th != nil && (len(th.claude_sid) > 0 || th.running)
-}
-
-// Claude argv: the --settings that turn it on.
-code_mode_args :: proc(on: bool) -> []string {
-	@(static, rodata) args := [2]string{"--settings", CODE_MODE_SETTINGS}
-	return on ? args[:] : nil
+	return th != nil && (len(th.claude_sid) > 0 || len(th.fork_from_sid) > 0 || th.running)
 }
 
 // ── State ───────────────────────────────────────────────────────────────────

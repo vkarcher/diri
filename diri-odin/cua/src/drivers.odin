@@ -241,7 +241,10 @@ foreign cua_shims {
 	cua_hal_is_screen_locked       :: proc() -> bool ---
 	cua_hal_locked_on_screen_siblings :: proc(pid: i32, target_window_id: u32, out_target_onscreen: ^bool) -> i32 ---
 	cua_hal_focus_watch_begin      :: proc(prior_pid, target_pid: i32) -> u64 ---
-	cua_hal_focus_watch_end        :: proc(watch_id: u64, out_taken, out_restored: ^bool) ---
+	cua_hal_focus_watch_target     :: proc(watch_id: u64, target_pid, keep_ms: i32) ---
+	cua_hal_focus_watch_end        :: proc(watch_id: u64, tail_ms: i32, out_taken, out_restored: ^bool) ---
+	cua_hal_focus_watch_settle     :: proc(max_ms: i32) ---
+	cua_focus_switch_is_person     :: proc(since_begin, mouse_idle: f64, click_pid, prior_pid: i32, modifier_idle: f64, launch_key_down: bool) -> bool ---
 
 	cua_hal_list_windows           :: proc(out: ^Cua_Window_Info, cap: i32) -> i32 ---
 	cua_hal_get_window_info        :: proc(window_id: u32, out: ^Cua_Window_Info) -> bool ---
@@ -2249,7 +2252,7 @@ registry_exec_action :: proc(
 					}
 				}
 				polls := 0
-				use_reflex_wait := reflex_sidecar_ready_for_wait() && reflex_sidecar_session_open(info.window_id, info.pid)
+				use_reflex_wait := reflex_sidecar_ready_for_wait() && reflex_sidecar_session_open(info.window_id, info.pid, to_wait = true)
 				use_reflex_ocr := use_reflex_wait
 				// Speculative zero-token watch fast-path for clean single-target text_appear when Reflex is live.
 				tried_watch := false
@@ -2358,7 +2361,7 @@ registry_exec_action :: proc(
 				}
 				return false, wait_timeout_err(a, limit)
 			}
-			use_desk_reflex := info.kind == .Desktop_Window && len(a.not_text) == 0 && reflex_sidecar_ready_for_wait() && reflex_sidecar_session_open(info.window_id, info.pid)
+			use_desk_reflex := info.kind == .Desktop_Window && len(a.not_text) == 0 && reflex_sidecar_ready_for_wait() && reflex_sidecar_session_open(info.window_id, info.pid, to_wait = true)
 			if use_desk_reflex {
 				trig, ab, sup, _, _ := reflex_sidecar_watch(info.window_id, info.pid, "text_appear", a.text, "", 0, 0, 1, 1, 0.012, limit)
 				if sup {
@@ -2559,7 +2562,7 @@ registry_exec_action :: proc(
 
 		// Event-driven focus guard: 0ms overhead when nothing stole focus!
 		taken, restored: bool
-		cua_hal_focus_watch_end(watch, &taken, &restored)
+		cua_hal_focus_watch_end(watch, 550, &taken, &restored)
 		if taken {
 			tname := focus_native_app_name(info.pid, context.temp_allocator)
 			pname := focus_native_app_name(before, context.temp_allocator)

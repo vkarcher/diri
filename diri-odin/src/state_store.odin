@@ -27,7 +27,13 @@ Model_Spec :: struct {
 	logo_id:  Logo_Kind,
 	efforts:  Effort_Set,   // reasoning levels the CLI reports for this model (empty = none)
 	default_effort: Effort_Level, // level the plain ID runs at (agy effort variants), else Default
+	cli_effort:     Effort_Level, // level the CLI picks when Diri sends none (Codex's per-model default), else Default
 	effort:   Effort_Level, // requested level for a run (set per send; catalog entries keep Default)
+	tiers:    []Model_Tier, // speeds the CLI offers besides its standard one (codex_modes.odin), in its order
+	supports: Model_Supports, // what else the CLI reports for this model (claude_modes.odin)
+	modes:    Claude_Modes,   // requested for a run, like effort
+	speed:    string,         // likewise, one of `tiers` (codex_modes.odin); "" = the chat's
+	more:           bool, // under "More models" in the pickers (model_catalog.odin)
 }
 
 DEFAULT_MODEL_ID :: "claude-haiku-4-5"
@@ -164,9 +170,13 @@ Store_Prefs :: struct {
 	code_font_family:      string,         // custom code/diff monospace font family (term_font.odin); "" = system monospace
 	chat_text_size:        Chat_Text_Size, // independent chat transcript text size (term_font.odin)
 	preferred_editor:      string,         // explicit preferred editor id (workspace_panel.odin); "" = Automatic
+	christmas_off:         bool,           // Settings › Appearance › Snow and lights turned off (christmas.odin)
 	screensaver_off:       bool,           // Settings › Appearance › Screensaver turned off (screensaver.odin)
+	pages_stay_closed:     bool,           // Settings › Browser › Open pages agents write, turned off (browser_written.odin)
+	cookies_until_quit:    bool,           // Settings › Browser › Keep cookies after quitting, turned off (browser_cookies.odin)
 	prompt_suggestions:    bool,   // Opt-in follow-up predictions for Claude (off by default: adds a full-context turn)
 	auto_resume_turns:     bool,   // Settings › General › Resume interrupted sessions (turn_resume.odin; default true)
+	keep_awake:            bool,   // Settings › General › Prevent sleep while running (keep_awake.odin; default false)
 }
 
 Store_Group :: struct {
@@ -248,9 +258,10 @@ Queued_Message :: struct {
 	queued_at:   i64,
 	effort:      Effort_Level,
 	extra_args:  string,
-	jid:         string, // journal id of the prompt (thread_journal.odin)
-	by:          string, // session that queued it; "" = the person (term_family.odin)
-	steer:       bool, // Next: the person pressed Steer and it could not go yet (followup_queue.odin)
+	jid:           string, // journal id of the prompt (thread_journal.odin)
+	by:            string, // session that queued it; "" = the person (term_family.odin)
+	steer:         bool,   // Next: the person pressed Steer and it could not go yet (followup_queue.odin)
+	is_tag_prompt: bool,   // queued via @tag: compute fresh parent context delta on drain (group_chat.odin)
 }
 
 queued_message_destroy :: proc(q: ^Queued_Message) {
@@ -343,9 +354,11 @@ Store_Thread :: struct {
 	title:                   string,
 	cwd:                     string,
 	model_id:                string,
+	efforts:                 string, // the level it runs each of its models at (chat_effort.odin)
 	extra_args:              string, // optional per-session/per-schedule CLI launch arguments
 	last_provider:           Maybe(Agent_Provider),
 	claude_sid:              string,
+	fork_from_sid:           string, // Claude: the conversation the next turn branches off (thread_branch.odin); not this chat's own
 	codex_sid:               string,
 	suggestion:              string, // client only, for the last completed reply
 	gemini_sid:              string,
@@ -358,6 +371,9 @@ Store_Thread :: struct {
 	gemini_retrying:         bool, // waiting for Gemini to resume
 	updated_at:              i64,
 	parent_synced_msg_count: int,
+	parent_pending_idxs:     [dynamic]int, // unsettled parent msg indices < parent_synced_msg_count (group_chat.odin)
+	main_synced_msg_count:   int,          // how far the main agent has seen group-chat updates (group_chat.odin)
+	main_pending_idxs:       [dynamic]int, // unsettled tagged blocks < main_synced_msg_count (group_chat.odin)
 	// Reactive Event Engine routing & provenance taint state
 	event_route_id:          string,
 	event_thread_key:        string,
@@ -370,6 +386,7 @@ Store_Thread :: struct {
 	ctx_used_tokens:         i64,
 	ctx_window_tokens:       i64,
 	ctx_model:               string,
+	ctx_parts:               string, // what fills it, as Claude last said (context_usage.odin)
 	// Chat on a host (remote_chat.odin): ssh target, host-side checkout ("" = the host finds
 	// the clone of `origin` under $HOME)
 	host:                    string,
@@ -381,6 +398,7 @@ Store_Thread :: struct {
 	relay_held:              bool, // the person stopped it: replies for its agent wait for their next message (group_chat.odin)
 	stopped:                 bool, // the person stopped its last turn (family.odin)
 	relay_check:             bool, // daemon only, never saved: look for replies to give its agent (daemon_relay_pump)
+	codex_plan:              string, // daemon only, never saved: an approved Codex plan its next turn implements (codex_server.odin)
 	limit:                   Thread_Limit, // paused for a usage limit (usage_limit.odin)
 	auto:                    Auto_Resume,  // its agent was killed: continues by itself (auto_resume.odin)
 	turn_resume:             Thread_Turn_Resume, // crash/reboot/OOM/update auto-resume state (turn_resume.odin)
@@ -388,6 +406,13 @@ Store_Thread :: struct {
 	acp_sid:                 string, // that agent's ACP sessionId, for session/load
 	perm_mode:               Perm_Mode,             // approvals.odin; Unset = project default
 	code_mode:               bool,                  // Claude Code Mode, fixed once its session starts (code_mode.odin)
+	speed:                   string,                // the Codex tier it runs at, "" = no Codex turn yet (codex_modes.odin)
+	codex_persistent:        bool,                  // Codex Persistent: each message is the thread's goal (codex_modes.odin)
+	codex_goal:              Codex_Goal,            // the goal's status as Codex last reported it
+	claude_modes:            Claude_Modes,          // Ultracode and Fast, from the next message (claude_modes.odin)
+	fast_off:                Fast_Off,              // why Claude turned Fast off
+	claude_style:            string,                // the output style and
+	claude_sandbox:          Claude_Sandbox,        // sandbox its Claude session started with (claude_cli.odin)
 	tool_approvals:          [dynamic]Tool_Approval, // queued permission requests (approvals.odin)
 	setup_cards:             [dynamic]Setup_Card,    // inline integration setup cards (setup_card.odin)
 	// From the daemon only, never saved (live_turns.odin); `running` = the main agent is in a turn
@@ -401,11 +426,16 @@ Store_Thread :: struct {
 	commands:                string, // commands its agent left running (live_commands_write)
 	turn_by:                 string, // session that started the latest turn; "" = the person, a schedule or an event (term_family.odin)
 	task_by:                 string, // who gave its agent the work it is on: "" = the person, or its parent session (group_chat.odin)
+	turn_reported_targets:   [dynamic]string, // daemon only, never saved: targets that already got a terminal report_to_parent this turn (term_family.odin)
 	result_schema:           string, // JSON Schema its result must match, "" = none asked for (session_result.odin)
 	result:                  string, // the JSON it handed in, "" = not yet
 	notify_on_completion:    bool,   // diri_open_session(notify_on_completion=true): wake notify_caller_id when run finishes
 	notify_caller_id:        string, // caller session id to notify when this child session finishes
 	notify_completion_sent:  bool,   // idempotency guard: true once completion notice has been queued
+	// Brought over from T3 Code (t3_import.odin)
+	from_id:                 string, // T3 Code's id for this chat, "" = started here
+	from_at:                 i64,    // T3 Code's time for what is here; -1 = written in here since, it no longer follows
+	elsewhere:               bool,   // T3 Code's agent is in a turn on it: messages wait
 	// In the app only: what of `messages` has arrived (state_tail.odin)
 	wire:                    Thread_Wire,
 	load_from:               int, // messages below this are still to be fetched
@@ -476,17 +506,22 @@ store_thread_destroy :: proc(t: ^Store_Thread) {
 	delete(t.title)
 	delete(t.cwd)
 	delete(t.model_id)
+	delete(t.efforts)
+	delete(t.speed)
 	delete(t.extra_args)
 	delete(t.claude_sid)
 	delete(t.codex_sid)
+	delete(t.codex_plan)
 	delete(t.suggestion)
 	delete(t.gemini_sid)
 	delete(t.grok_sid)
+	delete(t.fork_from_sid)
 	delete(t.last_error)
 	delete(t.event_route_id)
 	delete(t.event_thread_key)
 	delete(t.taint_source)
 	delete(t.ctx_model)
+	delete(t.ctx_parts)
 	delete(t.host)
 	delete(t.remote_cwd)
 	delete(t.origin)
@@ -495,9 +530,15 @@ store_thread_destroy :: proc(t: ^Store_Thread) {
 	delete(t.commands)
 	delete(t.turn_by)
 	delete(t.task_by)
+	for s in t.turn_reported_targets do delete(s)
+	delete(t.turn_reported_targets)
 	delete(t.result_schema)
+	delete(t.claude_style)
 	delete(t.result)
 	delete(t.notify_caller_id)
+	delete(t.parent_pending_idxs)
+	delete(t.main_pending_idxs)
+	delete(t.from_id)
 	pending_ask_destroy(&t.pending_ask)
 	approvals_thread_destroy(t)
 	setup_cards_thread_destroy(t)
@@ -659,10 +700,16 @@ json_write_prefs :: proc(sb: ^strings.Builder, p: ^Store_Prefs) {
 	if p.theme_auto do strings.write_string(sb, ",\"theme_auto\":true")
 	if p.start_in_terminal do strings.write_string(sb, ",\"start_in_terminal\":true")
 	if p.confirm_close do strings.write_string(sb, ",\"confirm_close\":true")
+	if p.christmas_off do strings.write_string(sb, ",\"christmas_off\":true")
 	if p.screensaver_off do strings.write_string(sb, ",\"screensaver_off\":true")
+	if p.pages_stay_closed do strings.write_string(sb, ",\"pages_stay_closed\":true")
+	if p.cookies_until_quit do strings.write_string(sb, ",\"cookies_until_quit\":true")
 	if p.prompt_suggestions do strings.write_string(sb, ",\"prompt_suggestions\":true")
 	strings.write_string(sb, ",\"auto_resume_turns\":")
 	strings.write_string(sb, p.auto_resume_turns ? "true" : "false")
+	// Always written: save_prefs merges, so a missing key would leave the daemon's copy on.
+	strings.write_string(sb, ",\"keep_awake\":")
+	strings.write_string(sb, p.keep_awake ? "true" : "false")
 	if len(p.theme_id) > 0 {
 		strings.write_string(sb, ",\"theme_id\":")
 		json_write_str(sb, p.theme_id)
@@ -749,7 +796,9 @@ store_message_write_json :: proc(sb: ^strings.Builder, m: ^Store_Message) {
 store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_running: bool = true, for_clients := false, tail: ^State_Tail = nil) {
 	strings.write_string(sb, "{\"version\":")
 	fmt.sbprintf(sb, "%d,\"prefs\":", STORE_VERSION[.State])
-	json_write_prefs(sb, &s.prefs)
+	part := tail != nil ? tail.part : nil // state_part.odin
+	if part == nil do json_write_prefs(sb, &s.prefs)
+	else do strings.write_string(sb, "{}")
 
 	strings.write_string(sb, ",\"groups\":[")
 	for &g, gi in s.groups {
@@ -766,6 +815,7 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 	n_written := 0
 	for &t in s.threads {
 		if for_clients && t.closed_bg do continue // closed: the apps no longer list it
+		if part != nil && !state_part_wants(part, t.id) do continue
 		if n_written > 0 do strings.write_byte(sb, ',')
 		n_written += 1
 		strings.write_string(sb, t.closed_bg ? "{\"closed_bg\":true,\"id\":" : "{\"id\":")
@@ -785,6 +835,10 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 		json_write_str(sb, t.cwd)
 		strings.write_string(sb, ",\"model_id\":")
 		json_write_str(sb, len(t.model_id) > 0 ? t.model_id : DEFAULT_MODEL_ID)
+		if len(t.efforts) > 0 {
+			strings.write_string(sb, ",\"efforts\":")
+			json_write_str(sb, t.efforts)
+		}
 		if len(t.extra_args) > 0 {
 			strings.write_string(sb, ",\"extra_args\":")
 			json_write_str(sb, t.extra_args)
@@ -800,6 +854,10 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 		if len(t.grok_sid) > 0 {
 			strings.write_string(sb, ",\"grok_sid\":")
 			json_write_str(sb, t.grok_sid)
+		}
+		if len(t.fork_from_sid) > 0 {
+			strings.write_string(sb, ",\"fork_from_sid\":")
+			json_write_str(sb, t.fork_from_sid)
 		}
 		strings.write_string(sb, ",\"running\":")
 		strings.write_string(sb, (include_running && t.running) ? "true" : "false")
@@ -824,6 +882,25 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 		if t.parent_synced_msg_count > 0 {
 			fmt.sbprintf(sb, ",\"parent_synced_msg_count\":%d", t.parent_synced_msg_count)
 		}
+		if len(t.parent_pending_idxs) > 0 {
+			strings.write_string(sb, ",\"parent_pending_idxs\":[")
+			for idx, ii in t.parent_pending_idxs {
+				if ii > 0 do strings.write_byte(sb, ',')
+				fmt.sbprintf(sb, "%d", idx)
+			}
+			strings.write_byte(sb, ']')
+		}
+		if t.main_synced_msg_count > 0 {
+			fmt.sbprintf(sb, ",\"main_synced_msg_count\":%d", t.main_synced_msg_count)
+		}
+		if len(t.main_pending_idxs) > 0 {
+			strings.write_string(sb, ",\"main_pending_idxs\":[")
+			for idx, ii in t.main_pending_idxs {
+				if ii > 0 do strings.write_byte(sb, ',')
+				fmt.sbprintf(sb, "%d", idx)
+			}
+			strings.write_byte(sb, ']')
+		}
 		if len(t.event_route_id) > 0 {
 			strings.write_string(sb, ",\"event_route_id\":")
 			json_write_str(sb, t.event_route_id)
@@ -846,6 +923,10 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 			fmt.sbprintf(sb, ",\"ctx_used\":%d,\"ctx_window\":%d", t.ctx_used_tokens, t.ctx_window_tokens)
 			strings.write_string(sb, ",\"ctx_model\":")
 			json_write_str(sb, t.ctx_model)
+			if len(t.ctx_parts) > 0 {
+				strings.write_string(sb, ",\"ctx_parts\":")
+				json_write_str(sb, t.ctx_parts)
+			}
 		}
 		if len(t.host) > 0 {
 			strings.write_string(sb, ",\"host\":")
@@ -858,6 +939,12 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 		if t.relay_held do strings.write_string(sb, ",\"relay_held\":true")
 		if t.stopped do strings.write_string(sb, ",\"stopped\":true")
 		if t.cwd_fixed do strings.write_string(sb, ",\"cwd_fixed\":true")
+		if len(t.from_id) > 0 {
+			strings.write_string(sb, ",\"from_id\":")
+			json_write_str(sb, t.from_id)
+			fmt.sbprintf(sb, ",\"from_at\":%d", t.from_at)
+			if t.elsewhere do strings.write_string(sb, ",\"elsewhere\":true")
+		}
 		if len(t.turn_by) > 0 {
 			strings.write_string(sb, ",\"turn_by\":")
 			json_write_str(sb, t.turn_by)
@@ -890,6 +977,9 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 		acp_write_thread_json(sb, &t) // acp_driver.odin
 		approvals_write_thread_json(sb, &t, for_clients)
 		code_mode_write_thread_json(sb, &t)
+		codex_modes_write_thread_json(sb, &t) // codex_modes.odin
+		claude_modes_write_thread_json(sb, &t)
+		claude_launch_write_thread_json(sb, &t)
 		setup_cards_write_thread_json(sb, &t)
 		msg_from := state_tail_write(sb, &t, tail) // state_tail.odin
 		strings.write_string(sb, ",\"messages\":[")
@@ -940,6 +1030,7 @@ store_state_write_json :: proc(sb: ^strings.Builder, s: ^Store_State, include_ru
 					json_write_str(sb, q.by)
 				}
 				if q.steer do strings.write_string(sb, ",\"steer\":true")
+				if q.is_tag_prompt do strings.write_string(sb, ",\"is_tag_prompt\":true")
 				strings.write_byte(sb, '}')
 			}
 			strings.write_byte(sb, ']')
@@ -1036,9 +1127,13 @@ store_prefs_from_json :: proc(obj: json.Object, p: ^Store_Prefs) {
 	p.onboarding_completed = json_obj_bool(obj, "onboarding_completed", p.onboarding_completed)
 	p.start_in_terminal = json_obj_bool(obj, "start_in_terminal", p.start_in_terminal)
 	p.confirm_close = json_obj_bool(obj, "confirm_close", p.confirm_close)
+	p.pages_stay_closed = json_obj_bool(obj, "pages_stay_closed", p.pages_stay_closed)
+	p.cookies_until_quit = json_obj_bool(obj, "cookies_until_quit", p.cookies_until_quit)
+	p.christmas_off = json_obj_bool(obj, "christmas_off", p.christmas_off)
 	p.screensaver_off = json_obj_bool(obj, "screensaver_off", p.screensaver_off)
 	p.prompt_suggestions = json_obj_bool(obj, "prompt_suggestions", p.prompt_suggestions)
 	p.auto_resume_turns = json_obj_bool(obj, "auto_resume_turns", p.auto_resume_turns)
+	p.keep_awake = json_obj_bool(obj, "keep_awake", p.keep_awake)
 	p.dark_mode = json_obj_bool(obj, "dark_mode", p.dark_mode)
 	p.theme_preset = json_obj_enum(obj, "theme_preset", p.theme_preset)
 	p.tint_surfaces = json_obj_bool(obj, "tint_surfaces", p.tint_surfaces)
@@ -1190,12 +1285,14 @@ store_state_parse_obj :: proc(root: json.Object, out: ^Store_State) -> bool {
 						title         = strings.clone(json_obj_str(tobj, "title", "")),
 						cwd           = strings.clone(json_obj_str(tobj, "cwd", "")),
 						model_id      = strings.clone(json_obj_str(tobj, "model_id", DEFAULT_MODEL_ID)),
+						efforts       = strings.clone(json_obj_str(tobj, "efforts", "")),
 						extra_args    = strings.clone(json_obj_str(tobj, "extra_args", "")),
 						last_provider = provider_parse(json_obj_str(tobj, "last_provider", "")),
 						claude_sid    = strings.clone(json_obj_str(tobj, "claude_sid", "")),
 						codex_sid     = strings.clone(json_obj_str(tobj, "codex_sid", "")),
 						gemini_sid    = strings.clone(json_obj_str(tobj, "gemini_sid", "")),
 						grok_sid      = strings.clone(json_obj_str(tobj, "grok_sid", "")),
+						fork_from_sid = strings.clone(json_obj_str(tobj, "fork_from_sid", "")),
 						running       = json_obj_bool(tobj, "running", false),
 						background    = json_obj_bool(tobj, "background", false),
 						only_commands = json_obj_bool(tobj, "only_commands", false),
@@ -1212,6 +1309,7 @@ store_state_parse_obj :: proc(root: json.Object, out: ^Store_State) -> bool {
 						last_error              = strings.clone(json_obj_str(tobj, "last_error", "")),
 						updated_at              = json_obj_i64(tobj, "updated_at", 0),
 						parent_synced_msg_count = json_obj_int(tobj, "parent_synced_msg_count", 0),
+						main_synced_msg_count   = json_obj_int(tobj, "main_synced_msg_count", 0),
 						event_route_id          = strings.clone(json_obj_str(tobj, "event_route_id", "")),
 						event_thread_key        = strings.clone(json_obj_str(tobj, "event_thread_key", "")),
 						tainted                 = json_obj_bool(tobj, "tainted", false),
@@ -1220,6 +1318,7 @@ store_state_parse_obj :: proc(root: json.Object, out: ^Store_State) -> bool {
 						ctx_used_tokens         = json_obj_i64(tobj, "ctx_used", 0),
 						ctx_window_tokens       = json_obj_i64(tobj, "ctx_window", 0),
 						ctx_model               = strings.clone(json_obj_str(tobj, "ctx_model", "")),
+						ctx_parts               = strings.clone(json_obj_str(tobj, "ctx_parts", "")),
 						host                    = strings.clone(json_obj_str(tobj, "host", "")),
 						remote_cwd              = strings.clone(json_obj_str(tobj, "remote_cwd", "")),
 						origin                  = strings.clone(json_obj_str(tobj, "origin", "")),
@@ -1234,6 +1333,9 @@ store_state_parse_obj :: proc(root: json.Object, out: ^Store_State) -> bool {
 						notify_on_completion    = json_obj_bool(tobj, "notify_on_completion", false),
 						notify_caller_id        = strings.clone(json_obj_str(tobj, "notify_caller_id", "")),
 						notify_completion_sent  = json_obj_bool(tobj, "notify_completion_sent", false),
+						from_id                 = strings.clone(json_obj_str(tobj, "from_id", "")),
+						from_at                 = json_obj_i64(tobj, "from_at", 0),
+						elsewhere               = json_obj_bool(tobj, "elsewhere", false),
 					}
 					ask_parse_thread_json(tobj, &th)
 					limit_parse_thread_json(tobj, &th) // usage_limit.odin
@@ -1241,8 +1343,31 @@ store_state_parse_obj :: proc(root: json.Object, out: ^Store_State) -> bool {
 					acp_parse_thread_json(tobj, &th) // acp_driver.odin
 					approvals_parse_thread_json(tobj, &th)
 					code_mode_parse_thread_json(tobj, &th)
+					codex_modes_parse_thread_json(tobj, &th) // codex_modes.odin
+					claude_modes_parse_thread_json(tobj, &th)
+					claude_launch_parse_thread_json(tobj, &th)
 					setup_cards_parse_thread_json(tobj, &th)
 					state_tail_parse_thread(tobj, &th) // state_tail.odin
+					if pv, pok := tobj["parent_pending_idxs"]; pok {
+						if parr, is_pa := pv.(json.Array); is_pa {
+							for pitem in parr {
+								#partial switch iv in pitem {
+								case json.Integer: append(&th.parent_pending_idxs, int(iv))
+								case json.Float:   append(&th.parent_pending_idxs, int(iv))
+								}
+							}
+						}
+					}
+					if mv2, mok2 := tobj["main_pending_idxs"]; mok2 {
+						if marr2, is_ma2 := mv2.(json.Array); is_ma2 {
+							for mitem2 in marr2 {
+								#partial switch iv in mitem2 {
+								case json.Integer: append(&th.main_pending_idxs, int(iv))
+								case json.Float:   append(&th.main_pending_idxs, int(iv))
+								}
+							}
+						}
+					}
 					if mv, mok := tobj["messages"]; mok {
 						if marr, is_ma := mv.(json.Array); is_ma {
 							reserve(&th.messages, len(marr))
@@ -1265,9 +1390,10 @@ store_state_parse_obj :: proc(root: json.Object, out: ^Store_State) -> bool {
 										cwd        = strings.clone(json_obj_str(qobj, "cwd", "")),
 										extra_args = strings.clone(json_obj_str(qobj, "extra_args", "")),
 										queued_at  = json_obj_i64(qobj, "queued_at", 0),
-										jid       = strings.clone(json_obj_str(qobj, "jid", "")),
-										by        = strings.clone(json_obj_str(qobj, "by", "")),
-										steer     = json_obj_bool(qobj, "steer", false),
+										jid           = strings.clone(json_obj_str(qobj, "jid", "")),
+										by            = strings.clone(json_obj_str(qobj, "by", "")),
+										steer         = json_obj_bool(qobj, "steer", false),
+										is_tag_prompt = json_obj_bool(qobj, "is_tag_prompt", false),
 									}
 									qm.effort, _ = effort_parse(json_obj_str(qobj, "effort", ""))
 									if av, aok := qobj["attachments"]; aok {
@@ -1721,9 +1847,13 @@ sjp_parse_prefs :: proc(p: ^Store_Json_Parser, pr: ^Store_Prefs) -> bool {
 		case "onboarding_completed": pr.onboarding_completed, vok = sjp_val_bool(p, pr.onboarding_completed)
 		case "start_in_terminal":    pr.start_in_terminal, vok = sjp_val_bool(p, pr.start_in_terminal)
 		case "confirm_close":        pr.confirm_close, vok = sjp_val_bool(p, pr.confirm_close)
+		case "christmas_off":        pr.christmas_off, vok = sjp_val_bool(p, pr.christmas_off)
 		case "screensaver_off":      pr.screensaver_off, vok = sjp_val_bool(p, pr.screensaver_off)
+		case "pages_stay_closed":    pr.pages_stay_closed, vok = sjp_val_bool(p, pr.pages_stay_closed)
+		case "cookies_until_quit":   pr.cookies_until_quit, vok = sjp_val_bool(p, pr.cookies_until_quit)
 		case "prompt_suggestions":   pr.prompt_suggestions, vok = sjp_val_bool(p, pr.prompt_suggestions)
 		case "auto_resume_turns":    pr.auto_resume_turns, vok = sjp_val_bool(p, pr.auto_resume_turns)
+		case "keep_awake":           pr.keep_awake, vok = sjp_val_bool(p, pr.keep_awake)
 		case "dark_mode":            pr.dark_mode, vok = sjp_val_bool(p, pr.dark_mode)
 		case "theme_preset":         pr.theme_preset, vok = sjp_val_enum(p, pr.theme_preset)
 		case "tint_surfaces":        pr.tint_surfaces, vok = sjp_val_bool(p, pr.tint_surfaces)
@@ -2233,6 +2363,7 @@ sjp_parse_thread :: proc(p: ^Store_Json_Parser, th: ^Store_Thread) -> bool {
 		case "codex_sid":               vok = sjp_val_str(p, &th.codex_sid)
 		case "gemini_sid":              vok = sjp_val_str(p, &th.gemini_sid)
 		case "grok_sid":                vok = sjp_val_str(p, &th.grok_sid)
+		case "fork_from_sid":           vok = sjp_val_str(p, &th.fork_from_sid)
 		case "running":                 th.running, vok = sjp_val_bool(p, false)
 		case "background":              th.background, vok = sjp_val_bool(p, false)
 		case "only_commands":           th.only_commands, vok = sjp_val_bool(p, false)
@@ -2252,6 +2383,53 @@ sjp_parse_thread :: proc(p: ^Store_Json_Parser, th: ^Store_Thread) -> bool {
 		case "last_error":              vok = sjp_val_str(p, &th.last_error)
 		case "updated_at":              th.updated_at, vok = sjp_val_i64(p, 0)
 		case "parent_synced_msg_count": th.parent_synced_msg_count, vok = sjp_val_int(p, 0)
+		case "main_synced_msg_count":   th.main_synced_msg_count, vok = sjp_val_int(p, 0)
+		case "parent_pending_idxs":
+			sjp_ws(p)
+			if p.pos >= len(p.data) do return false
+			if p.data[p.pos] != '[' {
+				vok = sjp_skip_value(p)
+			} else {
+				p.pos += 1
+				sjp_ws(p)
+				if p.pos < len(p.data) && p.data[p.pos] == ']' {
+					p.pos += 1
+				} else {
+					for {
+						iv, iok := sjp_val_int(p, -1)
+						if !iok do return false
+						if iv >= 0 do append(&th.parent_pending_idxs, iv)
+						sjp_ws(p)
+						if p.pos >= len(p.data) do return false
+						if p.data[p.pos] == ',' { p.pos += 1; continue }
+						if p.data[p.pos] == ']' { p.pos += 1; break }
+						return false
+					}
+				}
+			}
+		case "main_pending_idxs":
+			sjp_ws(p)
+			if p.pos >= len(p.data) do return false
+			if p.data[p.pos] != '[' {
+				vok = sjp_skip_value(p)
+			} else {
+				p.pos += 1
+				sjp_ws(p)
+				if p.pos < len(p.data) && p.data[p.pos] == ']' {
+					p.pos += 1
+				} else {
+					for {
+						iv, iok := sjp_val_int(p, -1)
+						if !iok do return false
+						if iv >= 0 do append(&th.main_pending_idxs, iv)
+						sjp_ws(p)
+						if p.pos >= len(p.data) do return false
+						if p.data[p.pos] == ',' { p.pos += 1; continue }
+						if p.data[p.pos] == ']' { p.pos += 1; break }
+						return false
+					}
+				}
+			}
 		case "event_route_id":          vok = sjp_val_str(p, &th.event_route_id)
 		case "event_thread_key":        vok = sjp_val_str(p, &th.event_thread_key)
 		case "tainted":                 th.tainted, vok = sjp_val_bool(p, false)
@@ -2260,6 +2438,7 @@ sjp_parse_thread :: proc(p: ^Store_Json_Parser, th: ^Store_Thread) -> bool {
 		case "ctx_used":                th.ctx_used_tokens, vok = sjp_val_i64(p, 0)
 		case "ctx_window":              th.ctx_window_tokens, vok = sjp_val_i64(p, 0)
 		case "ctx_model":               vok = sjp_val_str(p, &th.ctx_model)
+		case "ctx_parts":               vok = sjp_val_str(p, &th.ctx_parts)
 		case "host":                    vok = sjp_val_str(p, &th.host)
 		case "remote_cwd":              vok = sjp_val_str(p, &th.remote_cwd)
 		case "origin":                  vok = sjp_val_str(p, &th.origin)
@@ -2269,11 +2448,15 @@ sjp_parse_thread :: proc(p: ^Store_Json_Parser, th: ^Store_Thread) -> bool {
 		case "cwd_fixed":               th.cwd_fixed, vok = sjp_val_bool(p, false)
 		case "turn_by":                 vok = sjp_val_str(p, &th.turn_by)
 		case "task_by":                 vok = sjp_val_str(p, &th.task_by)
+		case "efforts":                 vok = sjp_val_str(p, &th.efforts)
 		case "result_schema":           vok = sjp_val_str(p, &th.result_schema)
 		case "result":                  vok = sjp_val_str(p, &th.result)
 		case "notify_on_completion":    th.notify_on_completion, vok = sjp_val_bool(p, false)
 		case "notify_caller_id":        vok = sjp_val_str(p, &th.notify_caller_id)
 		case "notify_completion_sent":  th.notify_completion_sent, vok = sjp_val_bool(p, false)
+		case "from_id":                 vok = sjp_val_str(p, &th.from_id)
+		case "from_at":                 th.from_at, vok = sjp_val_i64(p, 0)
+		case "elsewhere":               th.elsewhere, vok = sjp_val_bool(p, false)
 		// limit_parse_thread_json
 		case "limit_at":                th.limit.resume_at, vok = sjp_val_i64(p, 0)
 		case "network_at":              th.auto.at, vok = sjp_val_i64(p, 0); th.auto.network = true
@@ -2293,6 +2476,30 @@ sjp_parse_thread :: proc(p: ^Store_Json_Parser, th: ^Store_Thread) -> bool {
 		case "acp_sid":                 vok = sjp_val_str(p, &th.acp_sid)
 		// code_mode_parse_thread_json
 		case "code_mode":               th.code_mode, vok = sjp_val_bool(p, false)
+		// codex_modes_parse_thread_json
+		case "speed":                   vok = sjp_val_str(p, &th.speed)
+		case "codex_persistent":        th.codex_persistent, vok = sjp_val_bool(p, false)
+		case "codex_goal":
+			s, is_s, sok := sjp_val_str_tmp(p)
+			vok = sok
+			th.codex_goal = codex_goal_parse(is_s ? s : "")
+		// claude_modes_parse_thread_json
+		case "ultracode", "fast_mode":
+			on, bok := sjp_val_bool(p, false)
+			vok = bok
+			mode: Claude_Mode = key == "fast_mode" ? .Fast : .Ultracode
+			if on do th.claude_modes += {mode}
+			else do th.claude_modes -= {mode}
+		case "fast_off":
+			s, is_s, sok := sjp_val_str_tmp(p)
+			vok = sok
+			th.fast_off = fast_off_parse(is_s ? s : "")
+		// claude_launch_parse_thread_json
+		case "claude_style":            vok = sjp_val_str(p, &th.claude_style)
+		case "claude_sandbox":
+			s, is_s, sok := sjp_val_str_tmp(p)
+			vok = sok
+			th.claude_sandbox = claude_sandbox_parse(is_s ? s : "")
 		// approvals_parse_thread_json
 		case "perm_mode":
 			s, is_s, sok := sjp_val_str_tmp(p)
@@ -2571,7 +2778,8 @@ sjp_parse_thread :: proc(p: ^Store_Json_Parser, th: ^Store_Thread) -> bool {
 									case "queued_at":  qm.queued_at, qok = sjp_val_i64(p, 0)
 									case "jid":        qok = sjp_val_str(p, &qm.jid)
 									case "by":         qok = sjp_val_str(p, &qm.by)
-									case "steer":      qm.steer, qok = sjp_val_bool(p, false)
+									case "steer":         qm.steer, qok = sjp_val_bool(p, false)
+									case "is_tag_prompt": qm.is_tag_prompt, qok = sjp_val_bool(p, false)
 									case "effort":
 										s, is_s, sok := sjp_val_str_tmp(p)
 										qok = sok
@@ -3110,9 +3318,13 @@ test_state_store_streaming_parity_and_edges :: proc(t: ^testing.T) {
 	s.prefs.theme_auto = true
 	s.prefs.start_in_terminal = true
 	s.prefs.confirm_close = true
+	s.prefs.pages_stay_closed = true
+	s.prefs.cookies_until_quit = true
 	s.prefs.screensaver_off = true
+	s.prefs.christmas_off = true
 	s.prefs.prompt_suggestions = true
 	s.prefs.auto_resume_turns = false
+	s.prefs.keep_awake = true
 	s.prefs.notify_bg_only = true
 	delete(s.prefs.default_model)
 	s.prefs.default_model = strings.clone("claude-opus-5-5")
@@ -3137,12 +3349,14 @@ test_state_store_streaming_parity_and_edges :: proc(t: ^testing.T) {
 		title                  = strings.clone("Quote \"hi\"\t\\path\nemoji \U0001F680"),
 		cwd                    = strings.clone("/tmp/api"),
 		model_id               = strings.clone("claude-opus-5-5"),
+		efforts                = strings.clone("claude-opus-5-5\tmax\nclaude-haiku-4-5\tdefault\n"),
 		extra_args             = strings.clone("--verbose"),
 		last_provider          = .Grok,
 		claude_sid             = strings.clone("csid"),
 		codex_sid              = strings.clone("xsid"),
 		gemini_sid             = strings.clone("gsid"),
 		grok_sid               = strings.clone("ksid"),
+		fork_from_sid          = strings.clone("fsid"),
 		running                = true,
 		background             = true,
 		live_ok                = true,
@@ -3159,6 +3373,7 @@ test_state_store_streaming_parity_and_edges :: proc(t: ^testing.T) {
 		ctx_used_tokens        = 4200,
 		ctx_window_tokens      = 200000,
 		ctx_model              = strings.clone("claude-opus-5-5"),
+		ctx_parts              = strings.clone("total\t4200\t200000\t0\nused\tmessages\t4200\t0\tMessages"),
 		host                   = strings.clone("devbox"),
 		remote_cwd             = strings.clone("/home/u/api"),
 		origin                 = strings.clone("git@example:api.git"),
@@ -3169,6 +3384,13 @@ test_state_store_streaming_parity_and_edges :: proc(t: ^testing.T) {
 		acp_sid                = strings.clone("asid-1"),
 		perm_mode              = .Plan,
 		code_mode              = true,
+		codex_persistent       = true,
+		speed                  = strings.clone("priority"),
+		codex_goal             = .Paused,
+		claude_modes           = {.Ultracode, .Fast},
+		fast_off               = .Credits,
+		claude_style           = strings.clone("Concise"),
+		claude_sandbox         = .Strict,
 		turn_by                = strings.clone("t-parent"),
 		task_by                = strings.clone("t-parent"),
 		result_schema          = strings.clone(`{"type":"object"}`),

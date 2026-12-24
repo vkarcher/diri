@@ -25,6 +25,7 @@ Daemon_Prewarm :: struct {
 	perm:       Perm_Mode,
 	cwd:        string,
 	extra_key:  string,
+	auto_compact: i64,
 	acct:       string,
 	pid:        i32,
 	stdin_fd:   i32,
@@ -69,7 +70,9 @@ daemon_handle_prewarm :: proc(d: ^Daemon, obj: json.Object) {
 	if e, ok_e := effort_parse(json_obj_str(obj, "effort", "")); ok_e do spec.effort = effort_clamp(spec, e)
 	launch_spec := model_resolve_for_launch(spec)
 	agent_defaults_reload()
-	extra_key := agent_defaults_effective_extra_key(.Claude, "")
+	style, sandbox := agent_defaults_claude()
+	extra_key := claude_launch_key(agent_defaults_effective_extra_key(.Claude, ""), style, sandbox)
+	auto_compact := agent_defaults_auto_compact(.Claude)
 
 	group_idx := json_obj_int(obj, "group_idx", 0)
 	req_cwd := json_obj_str(obj, "cwd", "")
@@ -83,7 +86,7 @@ daemon_handle_prewarm :: proc(d: ^Daemon, obj: json.Object) {
 	now := diri_now_unix()
 
 	// Already warm for this exact draft and still alive: refresh TTL.
-	if prewarm_matches(&d.prewarm, tid, launch_spec.id, launch_spec.effort, perm, cwd, extra_key) {
+	if d.prewarm.auto_compact == auto_compact && prewarm_matches(&d.prewarm, tid, launch_spec.id, launch_spec.effort, perm, cwd, extra_key) {
 		ec: i32 = 0
 		if diri_proc_wait_nonblock(d.prewarm.pid, &ec) == 0 {
 			d.prewarm.touched_at = now
@@ -118,7 +121,9 @@ daemon_handle_prewarm :: proc(d: ^Daemon, obj: json.Object) {
 	}
 	agent_extra_args_append(&extra, .Claude, "", context.temp_allocator)
 
-	argv := build_provider_argv(launch_spec, "", "", context.temp_allocator, nil, extra[:], true, perm, false)
+	cl := claude_launch_for(style, sandbox, false, cwd)
+	cl.auto_compact = auto_compact
+	argv := build_provider_argv(launch_spec, "", "", context.temp_allocator, nil, extra[:], true, perm, false, cl)
 	ask_apply_bin_override(.Claude, argv)
 	acct := accounts_apply_argv(&g_accounts, .Claude, &argv)
 	if len(g_ask_agent_bin_override[.Claude]) == 0 {
@@ -126,6 +131,7 @@ daemon_handle_prewarm :: proc(d: ^Daemon, obj: json.Object) {
 			_ = cli_resolve_local_argv(&argv, "claude", context.temp_allocator)
 		}
 	}
+	claude_mcp_wait_argv(&argv, launch_spec.id, claude_config_dir(), cwd) // claude_startup.odin
 	ccwd := len(cwd) > 0 ? strings.clone_to_cstring(cwd, context.temp_allocator) : cstring("")
 
 	pid: i32 = -1
@@ -158,6 +164,7 @@ daemon_handle_prewarm :: proc(d: ^Daemon, obj: json.Object) {
 		perm       = perm,
 		cwd        = strings.clone(cwd),
 		extra_key  = strings.clone(extra_key),
+		auto_compact = auto_compact,
 		acct       = strings.clone(acct),
 		pid        = pid,
 		stdin_fd   = in_fd,
@@ -248,7 +255,7 @@ home_prewarm_take_tid :: proc(app: ^App_State) -> string {
 }
 
 home_prewarm_tick :: proc(app: ^App_State, on_home: bool) {
-	if !on_home || !daemon_client_connected(&app.client) || app.composer_field.len == 0 || len(app.composer_attachments) > 0 || g_code_mode_draft || g_remote.machine != 0 {
+	if !on_home || !daemon_client_connected(&app.client) || app.composer_field.len == 0 || len(app.composer_attachments) > 0 || g_code_mode_draft || g_codex_persistent_draft || g_remote.machine != 0 || cloud_chosen(app) { // a prewarmed chat is made without either
 		home_prewarm_cancel(app)
 		return
 	}

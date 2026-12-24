@@ -253,6 +253,53 @@ test_live_claude_resume_after_stop :: proc(t: ^testing.T) {
 	testing.expect(t, l.d.jobs[0].stdin_fd <= 0)
 }
 
+// What fills the context is asked as the reply ends, before stdin closes, and read from the answer.
+@(test)
+test_live_claude_context_breakdown :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	th, job := live_test_begin(&l)
+	defer live_test_end(&l)
+	job.live.auto_compact = 200_000
+	feed(&l, `{"type":"system","subtype":"init","session_id":"s1"}`, replay("m-one"),
+		`{"type":"assistant","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":4138,"cache_read_input_tokens":27816,"output_tokens":8}},"parent_tool_use_id":null}`)
+	testing.expect_value(t, th.ctx_used_tokens, i64(31964))
+	_ = live_test_written(&l)
+
+	// Opened while it works.
+	v, _ := json.parse_string(`{"op":"context_ask","thread_id":"t-live"}`, allocator = context.temp_allocator)
+	ctx_daemon_handle_ask(&l.d, v.(json.Object))
+	testing.expect(t, strings.contains(live_test_written(&l), `"subtype":"get_context_usage","detail":"summary"`))
+
+	feed(&l, `{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","modelUsage":{"claude-opus-5-5":{"contextWindow":1000000}}}`)
+	testing.expect(t, strings.contains(live_test_written(&l), `"subtype":"get_context_usage"`), "asked as the reply ends")
+	testing.expect(t, job.stdin_fd <= 0, "and its stdin is closed as before")
+	testing.expect_value(t, th.ctx_window_tokens, i64(1_000_000)) // all that is known until the answer
+
+	feed(&l, fmt.tprintf(`{{"type":"control_response","response":{{"subtype":"success","request_id":"diri-context-9","response":%s}}}}`, CTX_TEST_ANSWER))
+	testing.expect_value(t, th.ctx_used_tokens, i64(31956))
+	testing.expect_value(t, th.ctx_window_tokens, i64(200_000))
+	b, ok := ctx_breakdown_read(th.ctx_parts)
+	testing.expect(t, ok)
+	testing.expect_value(t, b.asked, i64(200_000))
+	testing.expect(t, !strings.contains(th.messages[1].text, "categories"), "it is not reply text")
+
+	// The next result's whole-model window doesn't undo it.
+	daemon_usage_on_line(&l.d, th, .Claude, `{"type":"result","modelUsage":{"claude-opus-5-5":{"contextWindow":1000000}}}`)
+	testing.expect_value(t, th.ctx_window_tokens, i64(200_000))
+
+	// Another model: its numbers are not known yet.
+	daemon_usage_on_line(&l.d, th, .Claude, `{"type":"assistant","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":50}},"parent_tool_use_id":null}`)
+	testing.expect_value(t, th.ctx_parts, "")
+	testing.expect_value(t, th.ctx_window_tokens, i64(0))
+
+	// A Claude Code without the request says so; the meter goes on as before.
+	feed(&l, `{"type":"control_response","response":{"subtype":"error","request_id":"diri-context-10","error":"Unsupported control request subtype: get_context_usage"}}`)
+	testing.expect_value(t, th.ctx_parts, "")
+	testing.expect_value(t, th.ctx_used_tokens, i64(50))
+	testing.expect_value(t, th.last_error, "")
+}
+
 @(test)
 test_live_handoff_roundtrip :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -266,6 +313,8 @@ test_live_handoff_roundtrip :: proc(t: ^testing.T) {
 	_ = daemon_submit(&l.d, 0, model_spec_by_id("claude-opus-5-5"), "two \"quoted\"", "", nil)
 	job = &l.d.jobs[0]
 	job.live.msgs[1].no_resend = true
+	job.live.msgs[1].by = strings.clone("t-other")
+	job.live.modes = {.Fast} // claude_modes.odin
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, `{"x":1`)
 	live_handoff_write(&sb, job)
@@ -278,7 +327,9 @@ test_live_handoff_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(back.live.msgs), 2)
 	testing.expect(t, back.live.msgs[0].taken && !back.live.msgs[1].taken && back.live.msgs[1].no_resend)
 	testing.expect_value(t, back.live.msgs[1].key, job.live.msgs[1].key)
+	testing.expect_value(t, back.live.msgs[1].by, "t-other")
 	testing.expect_value(t, back.live.msgs[1].idx, 3)
+	testing.expect_value(t, back.live.modes, Claude_Modes{.Fast})
 	testing.expect(t, back.live.ready && back.live.fresh && !back.live.idle && back.live.bg == 1 && back.live.way == .Claude_Stdin)
 	// A job written by an older build: it ends with its turn, and is never mistaken for an idle one.
 	old: Daemon_Job
@@ -922,6 +973,7 @@ test_relay_held_after_stop :: proc(t: ^testing.T) {
 	feed(&l, ..started[:])
 	feed(&l, says("On it."), TURN_OVER)
 	d.state.threads[0].relay_held = true // what Stop leaves (daemon_stop_thread)
+	_ = live_test_written(&l) // what fills the context is asked as a reply ends (context_usage.odin)
 
 	post_relay(d, "Done: 3 files.")
 	daemon_relay_pump(d)
@@ -1307,4 +1359,45 @@ test_family_stopped_until_the_next_turn :: proc(t: ^testing.T) {
 	testing.expect(t, fam_is_from_parent(&back.threads[0].messages[0]), "the brief still says who it is from")
 	fam_turn_started(&back.threads[0], "")
 	testing.expect(t, !back.threads[0].stopped)
+}
+
+// Warm multi-turn child (live_turns): turn 1 calls report_to_parent(done) (auto-relay suppressed);
+// parent sends follow-up turn 2 without report_to_parent -> turn 2 auto-relays normally on settle.
+@(test)
+test_live_warm_multi_turn_report_resets_on_next_turn :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	l: Live_Test
+	_ = family_begin(&l)
+	defer live_test_end(&l)
+	d := &l.d
+	spec := model_spec_by_id("claude-opus-5-5")
+
+	// Turn 1: keep process alive with a background task so live_settle runs, call report_to_parent(done), then settle.
+	feed(&l, replay("m-one"))
+	started := AGENT_STARTED
+	feed(&l, ..started[:])
+	daemon_handle_client_line(d, -1, `{"op":"report_to_parent","parent_session_id":"t-par","child_session_id":"t-live","status":"done","summary":"Turn 1 complete."}`)
+	feed(&l, says("Turn 1 closing note."), TURN_OVER)
+
+	pi := store_find_thread(&d.state, "t-par")
+	testing.expect_value(t, len(d.state.threads[pi].messages), 1)
+	if len(d.state.threads[pi].messages) == 1 {
+		testing.expect_value(t, d.state.threads[pi].messages[0].text, "Turn 1 complete.")
+		testing.expect(t, d.state.threads[pi].messages[0].mention.relay, "turn 1 report queued for parent")
+	}
+
+	// Parent takes turn 1's report and sends follow-up turn 2 into the same warm process.
+	group_relay_taken(&d.state, "t-par")
+	_ = live_test_written(&l)
+	testing.expect_value(t, daemon_submit(d, 0, spec, "Follow up question", "", nil, by = "t-par"), Send_Choice.Live)
+	k2 := strings.clone(d.state.threads[0].messages[2].jid, context.temp_allocator)
+
+	// Turn 2: does NOT call report_to_parent -> auto-relays normally on live_settle.
+	feed(&l, replay(k2), says("Turn 2 answer."), TURN_OVER)
+	pi = store_find_thread(&d.state, "t-par")
+	testing.expect_value(t, len(d.state.threads[pi].messages), 2)
+	if len(d.state.threads[pi].messages) == 2 {
+		testing.expect_value(t, d.state.threads[pi].messages[1].text, "Turn 2 answer.")
+		testing.expect(t, d.state.threads[pi].messages[1].mention.relay, "turn 2 auto-relayed on settle")
+	}
 }

@@ -4,9 +4,15 @@ package diri
 // thread with the history up to a message) and revert (rewind + restore the work tree from the
 // per-turn checkpoint, checkpoints.odin).
 //
-// Agent CLIs cannot resume a native session at an earlier message, so a rewound or forked thread
-// drops its native session ids: its next turn starts a fresh CLI session that receives the kept
-// history as a handoff transcript (build_effective_prompt, last 8 turns). Before an in-place
+// A Claude chat forked at its end branches natively: `fork_from_sid` keeps the parent's conversation
+// id, the fork's first turn runs `--resume <parent> --fork-session`, and once Claude answers under
+// the new id that becomes the fork's `claude_sid`. The parent's id is never the fork's `claude_sid`,
+// so nothing can write to the parent's conversation through the fork. If the parent takes another
+// turn first, the branch would carry that turn too: the fork uses the handoff instead.
+//
+// Other agents, and a cut before the end, cannot resume at that message. A rewound or forked thread
+// then has no native session: its next turn starts a fresh CLI session that receives the kept
+// history as a handoff transcript (build_effective_prompt). Before an in-place
 // rewind the full thread is pushed onto the closed-thread undo stack, so ⌘⇧T brings the old
 // branch back as its own thread.
 
@@ -55,13 +61,61 @@ store_thread_branch_clone :: proc(src: ^Store_Thread, keep: int, new_id, title: 
 		title      = strings.clone(title),
 		cwd        = strings.clone(src.cwd),
 		model_id   = strings.clone(src.model_id),
+		efforts    = strings.clone(src.efforts),
+		speed      = strings.clone(src.speed),
 		pinned     = false,
 		updated_at = diri_now_unix(),
 		perm_mode  = src.perm_mode, // a picked mode carries over; Unset keeps following the default (approvals.odin)
 		code_mode  = src.code_mode, // a branch keeps how Claude works (code_mode.odin)
+		claude_style   = strings.clone(src.claude_style),
+		claude_sandbox = src.claude_sandbox,
+		claude_modes = src.claude_modes,
 	}
 	for i in 0 ..< k do append(&t.messages, store_message_clone(&src.messages[i]))
+	if sid := fork_native_sid(src, k); len(sid) > 0 {
+		t.fork_from_sid = strings.clone(sid)
+		t.last_provider = .Claude
+	}
 	return t
+}
+
+// The Claude conversation a copy of messages[:keep] can branch off: only one that ends where the copy
+// does, with Claude as the last to answer. "" = none.
+fork_native_sid :: proc(src: ^Store_Thread, keep: int) -> string {
+	if keep == 0 || keep != len(src.messages) || len(src.host) > 0 do return "" // the copy runs here, not on the host
+	if src.running do return "" // its last turn is not finished
+	if src.messages[keep - 1].from_user do return ""
+	if p, ok := src.last_provider.?; !ok || p != .Claude do return ""
+	sid, _ := thread_resume_sid(src, .Claude)
+	return sid
+}
+
+// A line of the running turn names a conversation. A branch takes it as its own once Claude answers
+// under it: a branch that failed names one that was never written.
+fork_takes_sid :: proc(th: ^Store_Thread, provider: Agent_Provider, ev: ^Stream_Event) -> bool {
+	if provider != .Claude || len(th.fork_from_sid) == 0 do return true
+	if ev.session_id == th.fork_from_sid || len(ev.error_text) > 0 do return false
+	if !ev.new_block && !ev.is_done && len(ev.text_delta) == 0 && len(ev.fallback_full_text) == 0 && ev.tool_use_count == 0 do return false
+	fork_forget(th)
+	return true
+}
+
+fork_forget :: proc(th: ^Store_Thread) {
+	delete(th.fork_from_sid)
+	th.fork_from_sid = ""
+}
+
+// Conversation `sid` is about to get another turn: branches of it that have not run yet would get it
+// too, so they start from their own messages.
+fork_parent_moves_on :: proc(d: ^Daemon, sid: string) {
+	if len(sid) == 0 do return
+	for &t in d.state.threads do if t.fork_from_sid == sid do fork_forget(&t)
+	for &u in d.closed_undo do if u.thread.fork_from_sid == sid do fork_forget(&u.thread)
+}
+
+// Claude no longer has the parent's conversation: Retry starts from the messages.
+fork_parent_gone :: proc(th: ^Store_Thread, err: string) {
+	if len(th.fork_from_sid) > 0 && strings.contains(err, "No conversation found") do fork_forget(th)
 }
 
 // Drops messages[keep:] and every native session id (the CLI session still holds the dropped turns).
@@ -70,6 +124,7 @@ store_thread_rewind :: proc(t: ^Store_Thread, keep: int) {
 	for i in k ..< len(t.messages) do store_message_destroy(&t.messages[i])
 	resize(&t.messages, k)
 	delete(t.claude_sid); t.claude_sid = ""
+	fork_forget(t)
 	delete(t.codex_sid); t.codex_sid = ""
 	delete(t.gemini_sid); t.gemini_sid = ""
 	delete(t.grok_sid); t.grok_sid = ""
@@ -78,7 +133,26 @@ store_thread_rewind :: proc(t: ^Store_Thread, keep: int) {
 	delete(t.last_error); t.last_error = ""
 	t.auto = {}
 	t.parent_synced_msg_count = min(t.parent_synced_msg_count, k)
+	t.main_synced_msg_count = min(t.main_synced_msg_count, k)
+	pw := 0
+	for idx in t.parent_pending_idxs do if idx < k { t.parent_pending_idxs[pw] = idx; pw += 1 }
+	resize(&t.parent_pending_idxs, pw)
+	mw := 0
+	for idx in t.main_pending_idxs do if idx < k { t.main_pending_idxs[mw] = idx; mw += 1 }
+	resize(&t.main_pending_idxs, mw)
 	t.updated_at = diri_now_unix()
+}
+
+// Clamps every child's parent sync watermark when its parent thread is rewound to `keep`.
+@(private = "file")
+branch_clamp_children_sync :: proc(s: ^Store_State, parent_id: string, keep: int) {
+	for &ch in s.threads {
+		if ch.parent_id != parent_id do continue
+		ch.parent_synced_msg_count = min(ch.parent_synced_msg_count, keep)
+		w := 0
+		for idx in ch.parent_pending_idxs do if idx < keep { ch.parent_pending_idxs[w] = idx; w += 1 }
+		resize(&ch.parent_pending_idxs, w)
+	}
 }
 
 // Checkpoint turn whose end state matches a thread cut to messages[:keep]: turn N is the tree
@@ -114,7 +188,14 @@ daemon_handle_branch_thread :: proc(d: ^Daemon, obj: json.Object) {
 	tidx := store_find_thread(&d.state, tid)
 	if tidx < 0 do return
 	src := &d.state.threads[tidx]
-	if src.running || daemon_find_job(d, src.id) >= 0 do return // never rewrite a live turn
+	if src.running || t3_has_it(d, src) do return // never rewrite a live turn
+	if ji := daemon_find_job(d, src.id); ji >= 0 {
+		if d.jobs[ji].live.warm && d.jobs[ji].live.idle && !live_may_lose(src, &d.jobs[ji]) {
+			_ = daemon_supersede_active_job(d, src.id)
+		} else {
+			return
+		}
+	}
 	mode: Branch_Mode = json_obj_str(obj, "mode", "") == "fork" ? .Fork : .Rewind
 	keep := clamp(json_obj_int(obj, "keep", len(src.messages)), 0, len(src.messages))
 	prompt := strings.trim_space(json_obj_str(obj, "prompt", ""))
@@ -156,12 +237,33 @@ daemon_handle_branch_thread :: proc(d: ^Daemon, obj: json.Object) {
 		} else {
 			store_thread_rewind(src, keep)
 		}
+		branch_clamp_children_sync(&d.state, src.id, keep)
 	}
 
 	if len(prompt) > 0 {
 		th := &d.state.threads[target]
+		mentions := mention_extract_targets(user_bubble_body(prompt), context.temp_allocator)
+		if len(mentions) > 0 && len(th.parent_id) == 0 {
+			// Re-sending a @tagged prompt (Edit or Retry on a group chat turn) routes to tagged agents!
+			tag_obj := make(json.Object, 8, context.temp_allocator)
+			tag_obj["parent_session_id"] = json.String(strings.clone(th.id, context.temp_allocator))
+			tag_obj["group_idx"] = json.Integer(th.group_idx)
+			tag_obj["model_id"] = json.String(mentions[0].id)
+			tag_obj["sender_model_id"] = json.String("user")
+			tag_obj["prompt"] = json.String(prompt)
+			tag_obj["cwd"] = json.String(strings.clone(th.cwd, context.temp_allocator))
+			if len(mentions) > 1 {
+				arr := make(json.Array, len(mentions), context.temp_allocator)
+				for ms, i in mentions do arr[i] = json.String(ms.id)
+				tag_obj["agents"] = arr
+			}
+			if av, ok := obj["attachments"]; ok do tag_obj["attachments"] = av
+			daemon_tag_agent_op(d, -1, tag_obj)
+			return
+		}
 		mid := json_obj_str(obj, "model_id", "")
 		spec := model_spec_by_id(len(mid) > 0 ? mid : th.model_id)
+		spec.effort = chat_effort(th, spec) // chat_effort.odin
 		atts := daemon_extract_attachments(obj, context.temp_allocator)
 		daemon_launch_thread_turn(d, target, spec, prompt, "", atts, false)
 		return // launch saves + broadcasts

@@ -42,6 +42,7 @@ void diri_os_updater_menu_check(void) {}
 void diri_os_updater_menu_restart(void) {}
 void diri_os_updater_install_available(void) {}
 void diri_os_updater_install_now(void) {}
+void diri_os_updater_warm(void) {}
 int32_t diri_os_updater_staged(char *out, int32_t cap) { return put("", out, cap); }
 int32_t diri_os_updater_state(char *out, int32_t cap) { put("", out, cap); return 0; }
 bool diri_os_updater_take_about(void) { return false; }
@@ -69,6 +70,7 @@ void diri_os_browser_stop(int32_t s) { (void)s; }
 void diri_os_browser_go_back(int32_t s) { (void)s; }
 void diri_os_browser_go_forward(int32_t s) { (void)s; }
 void diri_os_browser_set_frame(int32_t s, float x, float y, float w, float h, bool v) { (void)s; (void)x; (void)y; (void)w; (void)h; (void)v; }
+void diri_os_browser_set_corners(int32_t s, float r, bool a, bool b) { (void)s; (void)r; (void)a; (void)b; }
 void diri_os_browser_hide_all(void) {}
 void diri_os_browser_hide_all_except(int32_t a, int32_t b, int32_t c, int32_t d) { (void)a; (void)b; (void)c; (void)d; }
 bool diri_os_browser_get_state(int32_t s, DiriBrowserState *out) { (void)s; (void)out; return false; }
@@ -79,9 +81,15 @@ int32_t diri_os_browser_obscure(int32_t s) { (void)s; return -1; }
 int32_t diri_os_default_browser_name(char *out, int32_t cap) { (void)out; (void)cap; return 0; }
 bool diri_os_browser_read_page(int32_t s) { (void)s; return false; } // no web view: title and address only
 int32_t diri_os_browser_page_poll(int32_t s, char *out, int32_t cap) { (void)s; (void)out; (void)cap; return -1; }
-bool diri_os_browser_picker_start(int32_t s, int32_t mode, const char *save_dir) { (void)s; (void)mode; (void)save_dir; return false; }
-void diri_os_browser_picker_stop(int32_t s) { (void)s; }
-int32_t diri_os_browser_picker_poll(int32_t s, char *out, int32_t cap) { (void)s; (void)out; (void)cap; return -1; }
+bool diri_os_browser_annot_begin(int32_t s) { (void)s; return false; }
+void diri_os_browser_annot_end(int32_t s) { (void)s; }
+bool diri_os_browser_annot_hit(int32_t s, float x, float y) { (void)s; (void)x; (void)y; return false; }
+int32_t diri_os_browser_annot_hit_poll(int32_t s, char *out, int32_t cap) { (void)s; (void)out; (void)cap; return -1; }
+bool diri_os_browser_annot_save(int32_t s, float w, float h, const float *crop, const void *marks, int32_t n, const float *pts, int32_t npts, const char *text, int32_t ntext, const char *dir) { (void)s; (void)w; (void)h; (void)crop; (void)marks; (void)n; (void)pts; (void)npts; (void)text; (void)ntext; (void)dir; return false; }
+int32_t diri_os_browser_annot_save_poll(char *out, int32_t cap) { (void)out; (void)cap; return -1; }
+bool diri_os_browser_annot_compose_file(const char *src, const char *dst, float w, float h, const float *crop, const void *marks, int32_t n, const float *pts, int32_t npts, const char *text, int32_t ntext) { (void)src; (void)dst; (void)w; (void)h; (void)crop; (void)marks; (void)n; (void)pts; (void)npts; (void)text; (void)ntext; return false; }
+void diri_os_browser_set_ephemeral(bool on) { (void)on; }
+bool diri_os_browser_cookie_set(const char *d, int32_t dn, const char *p, int32_t pn, const char *k, int32_t kn, const char *v, int32_t vn, int64_t expires, bool secure, bool http_only) { (void)d; (void)dn; (void)p; (void)pn; (void)k; (void)kn; (void)v; (void)vn; (void)expires; (void)secure; (void)http_only; return false; }
 int32_t diri_os_favicon_request(int32_t s, const char *key) { (void)s; (void)key; return -1; }
 int32_t diri_os_favicon_poll(int32_t r) { (void)r; return -1; }
 int32_t diri_os_favicon_key(const char *url, char *out, int32_t cap) { (void)url; return put("", out, cap); }
@@ -107,6 +115,9 @@ bool diri_os_audio_play(const float *s, int32_t n, double rate, float vol) { (vo
 void diri_os_audio_set_volume(float v) { (void)v; }
 void diri_os_audio_stop(void) {}
 bool diri_os_sfx_play(const float *s, int32_t n, double rate, float vol) { (void)s; (void)n; (void)rate; (void)vol; return false; }
+void diri_os_ribbon_fx_prepare(void) {}
+void diri_os_ribbon_fx(const void *f) { (void)f; }
+void diri_os_ribbon_fx_release(void) {}
 void diri_os_wave_prepare(void) {}
 void diri_os_wave_frame(const DiriWaveFrame *f) { (void)f; }
 void diri_os_wave_release(void) {}
@@ -166,6 +177,8 @@ float diri_os_window_corner(void) { return 0; }
 // Computer use recordings play on macOS only; their player stays closed here.
 bool diri_os_video_open(const char *path) { (void)path; return false; }
 void diri_os_video_close(void) {}
+uint32_t diri_os_video_frames(void) { return 0; }
+double diri_os_video_length_ms(const char *path) { (void)path; return 0; }
 void diri_os_video_set_playing(bool playing) { (void)playing; }
 void diri_os_video_seek_ms(double ms) { (void)ms; }
 void diri_os_video_set_rate(float rate) { (void)rate; }
@@ -190,6 +203,7 @@ void diri_os_reveal_in_finder(const char *path) {
 }
 
 // The attachment zoom view's full-size texture (attachment_zoom.odin): the atlas copy stands in.
+bool diri_os_clipboard_set_picture(const char *path) { (void)path; return false; }
 int32_t diri_os_zoom_image(const char *path, float *w, float *h) { (void)path; (void)w; (void)h; return -1; }
 
 // Animated images (whats_new.odin): Linux and Windows show the first frame.

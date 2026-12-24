@@ -78,7 +78,7 @@ Words_Block :: struct {
 	span_count:   int,
 	line_start:   int,  // Code_Fence: range inside Words_Doc.code_lines
 	line_count:   int,
-	at:           int,  // Code_Fence, Visual, Table, Details: where it starts in the text
+	at:           int,  // Code_Fence, Visual, Table, Details, Image: where it starts in the text
 	table_cols:   int,  // Table: column count
 	table_rows:   int,  // Table: total rows (row 0 = header)
 	cell_start:   int,  // Table: range inside Words_Doc.table_cells
@@ -106,18 +106,26 @@ Words_Copy_Hit :: struct {
 	y_doc: f32,
 }
 
+// Bounds of the table cell a text run belongs to (y1 > y0 when inside a table).
+Words_Cell_Box :: struct {
+	x0, x1: f32, // screen X bounds (-1e9 / +1e9 on the table's outer left/right edges)
+	y0, y1: f32, // doc Y bounds (screen y + scroll_off)
+}
+
 Words_Text_Run :: struct {
-	r:        Rect, // Screen rect at render time
-	y_doc:    f32,  // Content-space Y (screen y + scroll_offset) so selection survives scrolling!
-	text:     string,
-	size_pt:  f32,
-	style:    Font_Style,
-	rtl:      bool, // true when glyphs inside this run flow right-to-left
-	line_rtl: bool, // true when the containing line's base reading direction is RTL
-	vis_x0:   f32, // what shows of it: a wide table or code block hides the rest
-	vis_x1:   f32,
+	r:         Rect, // Screen rect at render time
+	y_doc:     f32,  // Content-space Y (screen y + scroll_offset) so selection survives scrolling!
+	size_pt:   f32,
+	text:      string,
+	style:     Font_Style,
+	vis_x0:    f32, // what shows of it: a wide table or code block hides the rest
+	vis_x1:    f32,
 	code_line: i32,  // a code block's line, from 1 (0: not code), so a copy keeps its blank lines
+	rtl:       bool, // true when glyphs inside this run flow right-to-left
+	line_rtl:  bool, // true when the containing line's base reading direction is RTL
 	cont:      bool, // the line of the run before it carries on here: wrapped, not broken
+	cell_rtl:  bool, // true when columns in the containing table read right-to-left
+	cell:      Words_Cell_Box,
 }
 
 Words_Selection :: struct {
@@ -184,6 +192,8 @@ Words_Interact :: struct {
 	over:       runtime.Arena, // text past `arena`, until the next frame
 	scroll_off: f32,
 	clip_vp:    Rect,
+	cur_cell:     Words_Cell_Box, // active table cell while recording runs
+	cur_cell_rtl: bool,
 }
 
 words_interact_reset :: proc(wi: ^Words_Interact, scroll_off: f32, clip_vp: Rect) {
@@ -197,6 +207,8 @@ words_interact_reset :: proc(wi: ^Words_Interact, scroll_off: f32, clip_vp: Rect
 	if wi.over.total_used > 0 do runtime.arena_free_all(&wi.over)
 	wi.scroll_off = scroll_off
 	wi.clip_vp = clip_vp
+	wi.cur_cell = {}
+	wi.cur_cell_rtl = false
 }
 
 words_arena_intern :: proc(wi: ^Words_Interact, s: string) -> string {
@@ -260,8 +272,84 @@ words_record_run :: proc(wi: ^Words_Interact, r: Rect, txt: string, size_pt: f32
 		vis_x1   = vp.w > 0 ? vp.x + vp.w : 1e9,
 		code_line = code_line,
 		cont     = cont,
+		cell_rtl = wi.cur_cell_rtl,
+		cell     = wi.cur_cell,
 	}
 	wi.run_count += 1
+}
+
+// Position of (screen_x, doc_y) relative to a table cell in row-major reading order:
+// -1 before the cell, 0 inside it, +1 after it.
+words_cell_point_order :: proc(cell: Words_Cell_Box, rtl: bool, px, py: f32) -> int {
+	if py < cell.y0 do return -1
+	if py >= cell.y1 do return 1
+	if rtl {
+		if px >= cell.x1 do return -1
+		if px < cell.x0 do return 1
+		return 0
+	}
+	if px < cell.x0 do return -1
+	if px >= cell.x1 do return 1
+	return 0
+}
+
+// Projects a document selection onto one table cell in row-major reading order, so
+// multi-line selection inside a cell stays in that cell instead of bleeding across the row.
+words_cell_selection :: proc(cell: Words_Cell_Box, rtl: bool, sel: ^Words_Selection) -> (out: Words_Selection, ok: bool) {
+	if sel == nil || !sel.active do return {}, false
+	dx := abs(sel.fx - sel.ax)
+	dy := abs(sel.fy - sel.ay)
+	if dx < 3.0 && dy < 4.0 do return {}, false
+	if cell.y1 <= cell.y0 do return sel^, true
+
+	ca := words_cell_point_order(cell, rtl, sel.ax, sel.ay)
+	cf := words_cell_point_order(cell, rtl, sel.fx, sel.fy)
+	if ca == cf {
+		if ca != 0 do return {}, false
+		return sel^, true
+	}
+	if ca != 0 && cf != 0 {
+		return Words_Selection{
+			active = true,
+			ax     = -1e6,
+			ay     = cell.y0 - 100.0,
+			fx     = 1e6,
+			fy     = cell.y1 + 100.0,
+		}, true
+	}
+	px, py, other := sel.ax, sel.ay, cf
+	if cf == 0 {
+		px, py, other = sel.fx, sel.fy, ca
+	}
+	if other > 0 {
+		return Words_Selection{
+			active = true,
+			ax     = px,
+			ay     = py,
+			fx     = 1e6,
+			fy     = cell.y1 + 100.0,
+		}, true
+	}
+	return Words_Selection{
+		active = true,
+		ax     = -1e6,
+		ay     = cell.y0 - 100.0,
+		fx     = px,
+		fy     = py,
+	}, true
+}
+
+// Table-cell-aware wrapper around words_run_selection_slice for recorded runs.
+words_run_sel_slice :: proc(run: ^Words_Text_Run, sel: ^Words_Selection) -> (b0, b1: int, hx0, hx1: f32, hit: bool) {
+	use_sel := sel
+	cell_sel: Words_Selection
+	if run.cell.y1 > run.cell.y0 {
+		cs, ok := words_cell_selection(run.cell, run.cell_rtl, sel)
+		if !ok do return 0, 0, 0, 0, false
+		cell_sel = cs
+		use_sel = &cell_sel
+	}
+	return words_run_selection_slice(run.r, run.y_doc, run.text, run.size_pt, run.style, use_sel, run.rtl, run.line_rtl)
 }
 
 // Normalizes selection endpoints into top-to-bottom reading order (x0, y0) -> (x1, y1)
@@ -444,14 +532,74 @@ words_select_word_at :: proc(wi: ^Words_Interact, sel: ^Words_Selection, mx, my:
 	return false
 }
 
-// Triple-click: selects the entire line containing (mx, my)!
+// Triple-click: selects the entire line containing (mx, my), or the clicked cell inside a table!
 words_select_line_at :: proc(wi: ^Words_Interact, sel: ^Words_Selection, mx, my: f32) -> bool {
 	if wi == nil || sel == nil do return false
+	my_doc := my + wi.scroll_off
+	for i in 0 ..< wi.run_count {
+		cell := wi.runs[i].cell
+		if cell.y1 <= cell.y0 do continue
+		if words_cell_point_order(cell, wi.runs[i].cell_rtl, mx, my_doc) != 0 do continue
+		first_y: f32 = 1e9
+		last_y: f32 = -1e9
+		last_h: f32 = 20.0
+		first_rtl := false
+		for j in 0 ..< wi.run_count {
+			r := wi.runs[j]
+			if r.cell != cell do continue
+			if r.y_doc < first_y {
+				first_y = r.y_doc
+				first_rtl = r.line_rtl
+			}
+			if r.y_doc > last_y {
+				last_y = r.y_doc
+				last_h = r.r.h
+			}
+		}
+		if last_y < first_y do return false
+		first_min_x, first_max_x: f32 = 1e9, -1e9
+		last_min_x, last_max_x: f32 = 1e9, -1e9
+		for j in 0 ..< wi.run_count {
+			r := wi.runs[j]
+			if r.cell != cell do continue
+			if abs(r.y_doc - first_y) <= 8.0 {
+				first_min_x = min(first_min_x, r.r.x)
+				first_max_x = max(first_max_x, r.r.x + r.r.w)
+			}
+			if abs(r.y_doc - last_y) <= 8.0 {
+				last_min_x = min(last_min_x, r.r.x)
+				last_max_x = max(last_max_x, r.r.x + r.r.w)
+			}
+		}
+		if first_max_x <= first_min_x || last_max_x <= last_min_x do return false
+		single_line := abs(last_y - first_y) <= 8.0
+		ax := (!single_line && first_rtl) ? first_max_x : first_min_x
+		fx := (!single_line && first_rtl) ? last_min_x : last_max_x
+		if cell.x0 > -1e8 {
+			ax = max(ax, cell.x0 + 0.01)
+			fx = max(fx, cell.x0 + 0.01)
+		}
+		if cell.x1 < 1e8 {
+			ax = min(ax, cell.x1 - 0.01)
+			fx = min(fx, cell.x1 - 0.01)
+		}
+		sel^ = Words_Selection{
+			active   = true,
+			dragging = false,
+			ax       = ax,
+			ay       = first_y + 2.0,
+			fx       = fx,
+			fy       = last_y + last_h - 2.0,
+		}
+		return true
+	}
+
 	hit_y_doc: f32 = 0
 	hit_h: f32 = 20.0
 	hit := -1
 	for i in 0 ..< wi.run_count {
 		run := wi.runs[i]
+		if run.cell.y1 > run.cell.y0 do continue
 		if my >= run.r.y - 2.0 && my <= run.r.y + run.r.h + 2.0 {
 			hit_y_doc = run.y_doc
 			hit_h = run.r.h
@@ -473,6 +621,7 @@ words_select_line_at :: proc(wi: ^Words_Interact, sel: ^Words_Selection, mx, my:
 	max_x: f32 = -1e9
 	for i in 0 ..< wi.run_count {
 		run := wi.runs[i]
+		if run.cell.y1 > run.cell.y0 do continue
 		if abs(run.y_doc - hit_y_doc) <= 8.0 {
 			min_x = min(min_x, run.r.x)
 			max_x = max(max_x, run.r.x + run.r.w)
@@ -502,19 +651,33 @@ words_extract_runs :: proc(runs: []Words_Text_Run, sel: ^Words_Selection, alloca
 	strings.builder_init(&sb, allocator)
 	last_y: f32 = -1e9
 	last_line: i32
+	last_cell: Words_Cell_Box
 	has_any := false
-	for run in runs {
-		b0, b1, _, _, hit := words_run_selection_slice(run.r, run.y_doc, run.text, run.size_pt, run.style, sel, run.rtl, run.line_rtl)
+	for &run in runs {
+		b0, b1, _, _, hit := words_run_sel_slice(&run, sel)
 		if !hit do continue
-		if has_any && abs(run.y_doc - last_y) > 8.0 && !run.cont {
-			// A code block's blank lines record no run: the line numbers bring them back.
-			n := 1
-			if d := run.code_line - last_line; last_line > 0 && d > 1 && abs(run.y_doc - last_y - f32(d) * run.r.h) < 1.0 do n = int(d)
-			for _ in 0 ..< n do strings.write_byte(&sb, '\n')
+		in_cell := run.cell.y1 > run.cell.y0
+		last_in_cell := last_cell.y1 > last_cell.y0
+		if has_any {
+			if in_cell != last_in_cell {
+				strings.write_byte(&sb, '\n')
+			} else if in_cell && run.cell != last_cell {
+				if abs(run.cell.y0 - last_cell.y0) < 1.0 && abs(run.cell.y1 - last_cell.y1) < 1.0 {
+					strings.write_byte(&sb, '\t')
+				} else {
+					strings.write_byte(&sb, '\n')
+				}
+			} else if abs(run.y_doc - last_y) > 8.0 && !run.cont {
+				// A code block's blank lines record no run: the line numbers bring them back.
+				n := 1
+				if d := run.code_line - last_line; last_line > 0 && d > 1 && abs(run.y_doc - last_y - f32(d) * run.r.h) < 1.0 do n = int(d)
+				for _ in 0 ..< n do strings.write_byte(&sb, '\n')
+			}
 		}
 		strings.write_string(&sb, run.text[b0:b1])
 		last_y = run.y_doc
 		last_line = run.code_line
+		last_cell = run.cell
 		has_any = true
 	}
 	return strings.to_string(sb)
@@ -1772,15 +1935,21 @@ words_parse :: proc(raw_src: string, streaming: bool = false, allocator := conte
 			continue
 		}
 
-		// 1c. Standalone Markdown Image `![alt](url)`
+		// 1c. A line of nothing but `![alt](url)`, one or several (media_paths.odin)
 		if strings.has_prefix(trimmed, "![") && strings.has_suffix(trimmed, ")") {
-			if rb := strings.index(trimmed, "]("); rb > 1 {
+			only := true
+			for rest := trimmed; len(rest) > 0; {
+				_, _, end := media_md_at(rest) or_break
+				rest = strings.trim_left_space(rest[end:])
+				only = len(rest) == 0
+			}
+			if _, _, _, ok := media_md_at(trimmed); ok && only {
 				flush_para(&doc, &para_first, &para_has, &para_multi, &para_sb, allocator)
-				alt := strings.trim_space(trimmed[2:rb])
-				url := strings.trim_space(trimmed[rb + 2:len(trimmed) - 1])
-				// Strip optional `"title"` after URL
-				if sp := strings.index_byte(url, ' '); sp > 0 do url = url[:sp]
-				append(&doc.blocks, Words_Block{kind = .Image, lang = alt, url = url})
+				for rest := trimmed; len(rest) > 0; {
+					alt, url, end := media_md_at(rest) or_break
+					append(&doc.blocks, Words_Block{kind = .Image, lang = alt, url = url, at = int(uintptr(raw_data(rest)) - uintptr(raw_data(src)))})
+					rest = strings.trim_left_space(rest[end:])
+				}
 				li += 1
 				continue
 			}
@@ -2674,27 +2843,33 @@ words_layout_or_draw_whole :: proc(
 				y += cua_rec_draw_inline_card(dl, blk.url, blk.lang, x, y, w, th, wi, mx, my, blocked)
 				continue
 			}
-			curl := strings.clone_to_cstring(blk.url, context.temp_allocator)
 			nat_w, nat_h, u0, v0, u1, v1: f32
-			st := diri_os_image_slot(curl, &nat_w, &nat_h, &u0, &v0, &u1, &v1)
+			st: i32 = -1
+			path, found := media_path(blk.url) // media_paths.odin
+			if found do st = diri_os_image_slot(strings.clone_to_cstring(path, context.temp_allocator), &nat_w, &nat_h, &u0, &v0, &u1, &v1)
 			if st != 1 do g_words_img_waits += 1
 			alt_lbl := len(blk.lang) > 0 ? blk.lang : blk.url
-			if st == 1 && nat_w > 0 && nat_h > 0 {
-				max_iw := min(w, 440.0)
-				max_ih: f32 = 260.0
-				sc := min(1.0, min(max_iw / nat_w, max_ih / nat_h))
-				dw := max(48.0, nat_w * sc)
-				dh := max(36.0, nat_h * sc)
+			video := media_is_video(blk.url)
+			if video && st == 0 do nat_w, nat_h = 1920, 1080 // its place, until the first frame is read
+			if nat_w > 0 && nat_h > 0 && (st == 1 || video) {
+				dw, dh := media_fit(nat_w, nat_h, w)
 				ir := Rect{x, y, dw, dh}
-				if dl != nil {
+				if dl != nil && video {
+					uv := [4]f32{u0, v0, u1, v1}
+					plays := ivid_draw(dl, ir, path, code_wrap_key(at + blk.at), st == 1 ? &uv : nil, th, blocked ? -1e6 : mx, blocked ? -1e6 : my) // inline_video.odin
+					words_record_link(wi, ir, path, image = !plays) // for the other clicks; where it can't play in place (Files), all of them
+				} else if dl != nil {
 					// Keep the link for middle-click. Lift only the clicked copy of the image.
-					lifted := wi == &g_app.words_wi && g_zoom.active && g_zoom.key == (ZOOM_KEY_MARKDOWN | u64(wi.link_count)) && g_zoom.path == blk.url
+					lifted := wi == &g_app.words_wi && g_zoom.active && g_zoom.key == (ZOOM_KEY_MARKDOWN | u64(wi.link_count)) && g_zoom.path == path
 					if lifted {
 						zoom_src_at(dl, ir)
 					} else {
 						draw_image_rect(dl, ir, u0, v0, u1, v1, 10.0, th.border, 1.0, 1.0)
+						if in_view := rect_intersect(ir, g_media.vp); in_view.w > 0 && in_view.h > 0 do media_gif_step(path)
 					}
-					words_record_link(wi, ir, blk.url, image = true)
+					words_record_link(wi, ir, path, image = true)
+				}
+				if dl != nil {
 					if len(blk.lang) > 0 {
 						draw_text_ellipsized(dl, blk.lang, x, Rect{x, y + dh + 4.0, w, 16.0}, w, 11.5, th.text_muted, .Regular)
 					}
@@ -2706,7 +2881,7 @@ words_layout_or_draw_whole :: proc(
 				if dl != nil {
 					draw_surface(dl, cr, 2, 10.0, th, 0)
 					lcol := theme_tok(th, .Link)
-					tag := (st == 0) ? "Loading image…" : "Image ↗"
+					tag := (st == 0) ? "Loading image…" : video ? "Video ↗" : "Image ↗"
 					draw_text_ellipsized(dl, tag, x + 12.0, cr, 104.0, 11.5, (st == 0) ? th.text_muted : lcol, .Medium)
 					draw_text_ellipsized(dl, alt_lbl, x + 114.0, cr, max(40.0, w - 126.0), 12.0, th.text_secondary, .Regular)
 					words_record_link(wi, cr, blk.url)
@@ -2932,15 +3107,20 @@ words_layout_or_draw_whole :: proc(
 				tr := Rect{tbl_x, y, vis_w, tbl_h}
 				run0 := wi != nil ? wi.run_count : 0
 				defer if wi != nil && wi.run_count > run0 do words_record_whole(wi, tr, run0, at + blk.at, false, cgo_begins(doc.table_cells[blk.cell_start:min(len(doc.table_cells), blk.cell_start + rows * cols)]))
-				draw_surface(dl, tr, 2, 10.0, th, 0)
-				old := clip_push(dl, tr)
+				draw_rect(dl, tr, surface_color(th, 2), 10.0)
+				inner_tr := rect_inset(tr, 1.0)
+				old := clip_push(dl, inner_tr)
 				// Links and selectable text scrolled out of the table can't be hit.
 				old_vp: Rect
 				if wi != nil {
 					old_vp = wi.clip_vp
-					if old_vp.w > 0 && old_vp.h > 0 do wi.clip_vp = rect_intersect(old_vp, tr)
+					if old_vp.w > 0 && old_vp.h > 0 do wi.clip_vp = rect_intersect(old_vp, inner_tr)
 				}
-				draw_rect(dl, Rect{tbl_x, y, vis_w, row_hs[0]}, th.hover_fill)
+				if hdr_h := max(0, row_hs[0] - 1.0); hdr_h > 0 {
+					hdr_old := clip_push(dl, Rect{inner_tr.x, inner_tr.y, inner_tr.w, hdr_h})
+					draw_rect(dl, Rect{inner_tr.x, inner_tr.y, inner_tr.w, hdr_h + 10.0}, th.hover_fill, 9.0)
+					dl.clip = hdr_old
+				}
 				// Vertical column dividers spanning full table height
 				if tbl_rtl {
 					for c_i in 0 ..< cols - 1 {
@@ -2951,6 +3131,7 @@ words_layout_or_draw_whole :: proc(
 						draw_rect(dl, Rect{col_xs[c_i], y, 1.0, tbl_h}, th.border)
 					}
 				}
+				scroll_off := wi != nil ? wi.scroll_off : 0
 				ry := y
 				for r_i in 0 ..< rows {
 					rh := row_hs[r_i]
@@ -2959,6 +3140,8 @@ words_layout_or_draw_whole :: proc(
 					}
 					st := (r_i == 0) ? Font_Style.Semibold : Font_Style.Regular
 					cl := (r_i == 0) ? th.text : th.text_secondary
+					row_y0 := ry + scroll_off
+					row_y1 := (r_i == rows - 1 ? y + tbl_h : ry + rh) + scroll_off
 					for c_i in 0 ..< cols {
 						if col_xs[c_i] >= tbl_x + vis_w || col_xs[c_i] + col_ws[c_i] <= tbl_x do continue // scrolled out
 						ci := blk.cell_start + r_i * cols + c_i
@@ -2969,18 +3152,44 @@ words_layout_or_draw_whole :: proc(
 							if sr.count > 0 {
 								csp := doc.spans[sr.start:sr.start + sr.count]
 								cell_rtl := words_spans_is_rtl(csp, tbl_rtl)
-								_ = words_layout_or_draw_cell(dl, csp, inner_x, ry + pad_y, inner_w, cell_pt, cell_lh, st, cl, th, wi, sel, cell_rtl, tbl_rtl || cell_rtl)
+								is_left_edge := tbl_rtl ? (c_i == cols - 1) : (c_i == 0)
+								is_right_edge := tbl_rtl ? (c_i == 0) : (c_i == cols - 1)
+								cell_box := Words_Cell_Box{
+									x0 = is_left_edge ? -1e9 : col_xs[c_i],
+									x1 = is_right_edge ? 1e9 : col_xs[c_i] + col_ws[c_i],
+									y0 = row_y0,
+									y1 = row_y1,
+								}
+								cell_sel: Words_Selection
+								cell_sel_ptr: ^Words_Selection = nil
+								if sel != nil {
+									if cs, ok := words_cell_selection(cell_box, tbl_rtl, sel); ok {
+										cell_sel = cs
+										cell_sel_ptr = &cell_sel
+									}
+								}
+								if wi != nil {
+									wi.cur_cell = cell_box
+									wi.cur_cell_rtl = tbl_rtl
+								}
+								_ = words_layout_or_draw_cell(dl, csp, inner_x, ry + pad_y, inner_w, cell_pt, cell_lh, st, cl, th, wi, cell_sel_ptr, cell_rtl, tbl_rtl || cell_rtl)
 							}
 						}
 					}
 					ry += rh
 				}
-				if wi != nil do wi.clip_vp = old_vp
+				if wi != nil {
+					wi.cur_cell = {}
+					wi.cur_cell_rtl = false
+					wi.clip_vp = old_vp
+				}
 				dl.clip = old
+				draw_rect(dl, tr, Color{0, 0, 0, 0}, 10.0, th.border, 1.0)
 				if over > 0.5 {
 					// Sideways wheel target, and where the table sits in its own width while the pointer is on it.
-					words_table_record_hit(dl, tr, tbl_key, over, sel != nil && !tbl_rtl)
-					if !blocked && rect_contains(tr, mx, my) {
+					hit_r := wi != nil && old_vp.w > 0 && old_vp.h > 0 ? rect_intersect(tr, old_vp) : tr
+					words_table_record_hit(dl, hit_r, tbl_key, over, sel != nil && !tbl_rtl)
+					if !blocked && rect_contains(hit_r, mx, my) {
 						words_table_thumb(dl, tr, tbl_rtl ? over - scroll_x : scroll_x, over, th)
 					}
 				}

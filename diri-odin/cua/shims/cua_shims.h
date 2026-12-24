@@ -183,7 +183,12 @@ enum {
 
 // Event-driven NSWorkspace focus-steal guard (0 ms idle overhead, instant snap-back).
 uint64_t cua_hal_focus_watch_begin(int32_t prior_pid, int32_t target_pid);
-void     cua_hal_focus_watch_end(uint64_t watch_id, bool *out_taken, bool *out_restored);
+// Names the app a watch begun with target 0 is about, and keeps the watch for keep_ms.
+void     cua_hal_focus_watch_target(uint64_t watch_id, int32_t target_pid, int32_t keep_ms);
+// Reports the watch, which stays armed for tail_ms more.
+void     cua_hal_focus_watch_end(uint64_t watch_id, int32_t tail_ms, bool *out_taken, bool *out_restored);
+// Blocks until no watch is armed, for at most max_ms: for a process about to exit.
+void     cua_hal_focus_watch_settle(int32_t max_ms);
 
 int32_t cua_hal_list_windows(CuaWindowInfo *out, int32_t cap);
 bool    cua_hal_get_window_info(uint32_t window_id, CuaWindowInfo *out);
@@ -633,6 +638,23 @@ CuaLlamaResult cua_llama_infer_constrained(
     const char *gbnf_grammar,
     int32_t max_tokens
 );
+
+// ── Embedded Persistent JS REPL (macOS JavaScriptCore.framework) ─────────────
+
+typedef char *(*cua_js_host_call_fn)(const char *op, const char *arg_json, void *userdata);
+
+typedef struct {
+    bool  ok;
+    char *value_json; // heap UTF-8; caller frees with cua_hal_free_bytes
+    char *logs;       // heap UTF-8; caller frees with cua_hal_free_bytes
+    char *error;      // heap UTF-8; caller frees with cua_hal_free_bytes
+} CuaJsEvalResult;
+
+char           *cua_js_strdup(const char *s, int32_t len);
+void           *cua_js_create(const char *prelude_js, cua_js_host_call_fn cb, void *userdata);
+void            cua_js_destroy(void *ctx);
+bool            cua_js_reset(void *ctx, const char *prelude_js);
+CuaJsEvalResult cua_js_eval(void *ctx, const char *code, int32_t timeout_ms);
 
 #ifdef __cplusplus
 }

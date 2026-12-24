@@ -21,13 +21,13 @@ Daemon_Rest :: struct {
 }
 
 daemon_rest_busy :: proc(d: ^Daemon) -> bool {
-	if len(d.jobs) > 0 || len(d.title_jobs) > 0 || len(d.reap_pids) > 0 || len(d.schedules.gates) > 0 do return true
+	if len(d.jobs) > 0 || len(d.title_jobs) > 0 || len(d.side_asks) > 0 || len(d.reap_pids) > 0 || len(d.schedules.gates) > 0 do return true
 	if len(d.events.pending_debounces) > 0 || events_outbound_busy() do return true
 	if save_kept_holds() do return true // only this process has it (save_keep.odin)
 	for &s in d.schedules.list do if !s.paused do return true
 	for &r in d.events.config.routes do if r.enabled do return true
 	for &a in d.state.pending_approvals do if a.status == .Pending do return true
-	for &th in d.state.threads do if th.running || th.background || th.limit.resume_at > 0 || th.auto.at > 0 do return true
+	for &th in d.state.threads do if th.running || th.background || th.limit.resume_at > 0 || th.auto.at > 0 || (th.elsewhere && len(th.queued) > 0) do return true
 	return dterm_running_count() > 0 || dterm_has_ended_tab() || phone_daemon_fd() >= 0 || d1_takeover_fd(d) >= 0
 }
 

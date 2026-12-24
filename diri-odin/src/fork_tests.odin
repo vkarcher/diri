@@ -1969,7 +1969,7 @@ test_fork_agent_cards :: proc(t: ^testing.T) {
 		g_card_form.focus = .Command
 		sc_text("ssh zima")
 		testing.expect_value(t, card_keep_picture(fmt.tprintf("%s/.bash_profile", home)), "")
-		kept := strings.clone(card_keep_picture(#directory + "/../assets/screensaver-mark.png"))
+		kept := strings.clone(card_keep_picture(#directory + "/../assets/icon.png"))
 		defer delete(kept)
 		testing.expect(t, strings.has_suffix(kept, ".png") && os.exists(fmt.tprintf("%s/%s", card_faces_dir(), kept)))
 		g_card_form.pic_n, g_card_form.pic_new = copy(g_card_form.pic[:], kept), true

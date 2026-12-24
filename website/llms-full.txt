@@ -160,7 +160,7 @@ You need Diri [installed](/docs/install/) and at least one agent on your Mac, su
 
 ## The first launch
 
-The first time you open Diri, it draws its logo, then opens straight onto a new session. While it does, it brings over your work: sessions from Diri 1.0, past conversations from Claude Code, Codex and Pi, and panes from herdr and Rex. Diri only reads them. Nothing changes in the other apps. If this Mac already has Diri 1.0 sessions, Diri skips the logo and opens with your 1.0 sessions and settings.
+The first time you open Diri, it draws its logo, then opens straight onto a new session. While it does, it brings over your work: sessions from Diri 1.0, past conversations from Claude Code, Codex and Pi, chats from T3 Code, and panes from herdr and Rex. Diri only reads them. Nothing changes in the other apps. If this Mac already has Diri 1.0 sessions, Diri skips the logo and opens with your 1.0 sessions and settings.
 
 A line at the bottom of that first page says what came over:
 
@@ -169,6 +169,16 @@ A line at the bottom of that first page says what came over:
 - Hover a color to preview it on the whole window, and click one to keep it.
 
 The line goes away once you open a session. After that, Diri shows one hint at a time above the bottom of the sidebar, when it becomes useful: after your first answer, how to ask another agent with **@**. Click a hint to try it, or **×** to never see it again. You can turn hints off in Settings › General. Settings has everything else, such as layout, language and [letting agents use your Mac](/docs/computer-use/). To see the logo again, choose **Help › Welcome to Diri**.
+
+## Coming from T3 Code
+
+Your T3 Code chats open in Diri as chats, each in its project and its worktree. The ones you were using are in the sidebar. The ones you had settled or archived, or hadn't touched for two weeks, are in **Session history** (<kbd>⌘</kbd><kbd>Y</kbd>).
+
+- **Go on where you were.** Write in a chat and its agent picks up the same session. If that session is no longer on your Mac, or its worktree is gone, the agent starts from the chat's recent messages instead.
+- **Keep both open.** While an agent is working on a chat in T3 Code, Diri says so. A message you send waits, and goes when that turn ends.
+- **After you write in Diri,** the chat stays in Diri. What you add to it in T3 Code no longer shows here.
+
+If you already use Diri, turn on **Chats from T3 Code** in Settings › General. Turning it off takes the chats back out, except the ones you wrote in. Keyboard shortcuts, themes and accounts don't come over.
 
 ## Start a session
 
@@ -191,7 +201,7 @@ The session appears in the sidebar under its project, and the agent's steps and 
 
 ## Decide how much it may do
 
-The word beside the model, such as **Auto**, sets what the agent does without asking. Click it to change it. New chats start in **Auto**, where Claude asks only before risky actions. Other agents run everything in **Auto**, so choose **Ask first** for Codex or Gemini if you want to approve edits and commands.
+The word beside the model, such as **Auto**, sets what the agent does without asking. Click it to change it. New chats start in **Auto**, where Claude and Codex ask only before risky actions. Other agents run everything in **Auto**, so choose **Ask first** for Gemini if you want to approve edits and commands.
 
 When an agent wants approval, a card appears above the box. Press <kbd>Return</kbd> to allow it once or <kbd>Esc</kbd> to deny it. See [Chats](/docs/chats/).
 
@@ -344,11 +354,13 @@ Source: https://diri.sh/docs/chats/
 
 Click the model's name in the message box. The agent's other models appear above it, and the logos beside it are your other agents. Point at a logo to see its models.
 
-Point at a model and a line appears beside its name. Click a spot on the line to take that model at that level of thinking, or click the name to keep the level shown. The levels depend on the model, Diri remembers the one you chose for each, and **Default** uses the agent's own setting.
+Point at a model and a line appears beside its name. Click a spot on the line to take that model at that level of thinking, or click the name to keep the level shown. The levels depend on the model, and **Default** uses the agent's own setting. The level holds for that chat only. New chats start at the one you last chose for the model on the home page.
 
 From the keyboard, type to search every agent's models. <kbd>↑</kbd> <kbd>↓</kbd> move between models, <kbd>←</kbd> <kbd>→</kbd> change the level, <kbd>Tab</kbd> goes to the next agent and <kbd>Return</kbd> takes the model.
 
 With Claude, **Code Mode** stands beside the model's name. Turn it on and Claude runs its tools from code, several at a time. It is set when a chat starts, so a chat that began without it doesn't show it.
+
+With Codex, **Persistent** and its speed stand after the level. With Persistent on, each message becomes the chat's goal and Codex keeps working, turn after turn, until it is done; Stop pauses it. The speed word turns on the faster speeds the model offers, such as **Fast**; point at it to see what that costs. Click it again for the next one, and once more for the standard speed. Both are set for each chat; the speed picked on the home page is what new chats start with.
 
 Only agents installed on your Mac are listed. If you are signed out of one, its list says so, and clicking that line starts the sign-in.
 
@@ -361,7 +373,7 @@ Click the word beside the model, such as **Auto**, to change what the agent does
 | Mode | What it does |
 | --- | --- |
 | **Full access** | Runs everything without asking |
-| **Auto** | Asks only before risky actions. Works with Claude. With other agents it is the same as **Full access** |
+| **Auto** | Asks only before risky actions. Works with Claude and Codex. With other agents it is the same as **Full access** |
 | **Ask first** | Asks before edits and commands. Works with Claude, Codex and Gemini |
 | **Plan** | Reads and plans, changes nothing |
 
@@ -410,6 +422,17 @@ You can tag several at once. The `@` menu also lists files in the project, so yo
 Drag files onto the chat, paste them with <kbd>⌘</kbd><kbd>V</kbd>, or use **Attach files**. A pasted screenshot works too. A message can carry up to eight.
 
 Click the microphone to dictate. Words appear as you speak. The tick keeps them, and the cross or <kbd>Esc</kbd> puts the box back as it was.
+
+## Open what the agent mentions
+
+Click a file, picture or link in a chat. What you work in opens on the right, and what you look at opens over the chat.
+
+- **Code and text** open in **All files**, at the line when the agent names one. Markdown shows formatted, and the `<>` button switches to its source.
+- **Pictures and videos** open over the chat. Pinch, or hold <kbd>⌘</kbd> and scroll, to zoom a picture. <kbd>←</kbd> and <kbd>→</kbd> go through the chat's pictures, and <kbd>Esc</kbd> closes it.
+- **A video shown in a reply** plays where it is, on a Mac. Drag along its timeline to move through it, or click the button in its lower right corner to open it over the chat.
+- **Pages, PDFs and `localhost` links** open in a browser beside the chat. Other links open in your usual browser.
+
+Hold <kbd>⌘</kbd> as you click to use the default app instead. Right-click a file for **Show in Finder** and **Copy path**.
 
 ## Edit, retry, fork and revert
 
@@ -970,7 +993,10 @@ The first time, SSH may ask whether you trust the machine. Answer that here. If 
 
 1. Press <kbd>⌘</kbd><kbd>K</kbd> and choose **Connect a host…**.
 2. Pick a machine from the list. Diri shows the names in your SSH config and your Tailscale devices.
+   Git servers such as github.com are left out.
 3. If it isn't listed, type its name or address, such as `devbox` or `you@server.example.com`, and choose **Connect to**.
+
+The new session page is quicker for a machine in your SSH config: open the menu that says **This Mac** and choose **Connect to** and its name. That adds the machine and picks it for the session.
 
 The first connection copies a small helper into `~/.diri-odin-host` on that machine. It needs no administrator rights and nothing else installed.
 
@@ -980,13 +1006,23 @@ Agents there use your sign-ins from this Mac: Diri copies the one a session need
 
 ## Start a session there
 
-On the new session page, open the checkout menu and pick the machine under **Run on**. Diri looks for a copy of the same repository in your home folder there and uses it. If you see **Not on devbox**, clone the project on that machine first. Otherwise the session starts in the home folder.
+On the new session page, open the menu that says **This Mac**, next to the project, and pick the machine. Diri looks for a copy of the same repository in your home folder there and uses it. If you see **Not on devbox**, clone the project on that machine first. Otherwise the session starts in the home folder.
 
 Chats there work with Claude, Codex and Gemini models. Every other agent can run there in its own terminal. For a plain terminal, find the machine in <kbd>⌘</kbd><kbd>K</kbd> and choose **New shell**.
 
 Remote sessions have a small server icon in the sidebar. The sidebar's filter menu can show one machine at a time.
 
 A few things stay on your Mac: files attached to a chat, computer use, and Diri's own tools for agents. In a remote chat, Codex and Gemini can't stop to ask you, so **Ask first** lets them read but not make changes.
+
+## Run Claude in the cloud
+
+With a Claude model and a git project, the same menu offers **Cloud**. Your message starts a session on Anthropic's machines, and it keeps going when your Mac sleeps. It opens in a terminal in Diri, with a link to the session on claude.ai.
+
+- You need Claude Code signed in with a claude.ai account.
+- Push your commits first, so Claude has them.
+- Attachments, schedules and messages to another agent with <kbd>@</kbd> don't go to the cloud.
+
+To pick one up on your Mac, press <kbd>⌘</kbd><kbd>K</kbd> on the new session page and choose **Continue a cloud session here…**. Commit your changes in that project first.
 
 ## Install agents
 
@@ -1195,12 +1231,14 @@ When you quit an agent, its tab stays open as a shell in the same folder.
 | --- | --- | --- | --- | --- |
 | Choose the model in Diri | Yes | Yes | Yes | No |
 | Full access | Yes | Yes | Yes | Yes |
-| Auto | Yes | Same as Full access | Same as Full access | Same as Full access |
+| Auto | Yes | Yes | Same as Full access | Same as Full access |
 | Ask first | Yes | Yes | Yes | Same as Plan |
 | Plan | Yes | Yes | Yes | Yes |
 | Chats on remote machines | Yes | Yes | Yes | No |
 | Diri’s tools in chats | Yes | Yes | Yes | Yes |
 | Diri’s tools in terminals | Yes | Yes | No | OpenCode only |
+
+In Auto, Codex can change files in the project. Anything more, such as another folder or the network, goes to Codex’s own reviewer first, and what the reviewer blocks comes to you. Allow it and Codex tries again.
 
 [Chats](/docs/chats/) explains the permission modes. In Plan, Diri refuses anything another agent asks permission for, but an agent that never asks isn’t stopped. On a remote machine, Codex and Gemini can’t stop to ask, so Ask first lets them read and change nothing.
 
@@ -1369,6 +1407,7 @@ Sends a message to another session.
 | --- | --- | --- |
 | `session_id` | string | **Required.** Target session ID. |
 | `prompt` | string | **Required.** Prompt text to send. |
+| `steer` | boolean | Deliver the message during the session's current turn instead of after it (default false). |
 | `model_id` | string | Optional model ID or a name such as `@Opus` override for this turn. |
 | `post_to_parent` | boolean | Relay the reply inline into the parent chat thread. |
 | `reply_to_preview` | string | Optional short preview quote shown above cross-agent replies. |
@@ -1810,15 +1849,17 @@ An agent runs as you, with your files and your network. You choose how much it d
 
 | Access | What happens |
 | --- | --- |
-| **Auto** | Asks only before risky actions. Works with Claude. With other agents it is the same as Full access. |
+| **Auto** | Asks only before risky actions. Works with Claude and Codex. With other agents it is the same as Full access. |
 | **Ask first** | Asks before edits and commands. Works with Claude, Codex and Gemini. |
 | **Full access** | Runs everything without asking. |
 | **Plan** | Reads and plans, changes nothing. |
 
 When an agent asks, you can refuse, allow it once, or always allow that kind of action in this project. A request nobody answers within an hour is refused. Settings, then **General**, lists what you have always allowed, so you can remove it.
 
+In **Auto**, Codex can change files in the project. Anything more, such as another folder or the network, goes to Codex's own reviewer first. What the reviewer blocks comes to you, and if you allow it, Codex tries again.
+
 > [!WARNING]
-> Auto is the default. If you use Codex or Gemini and want to be asked, choose **Ask first**.
+> Auto is the default. If you use Gemini and want to be asked, choose **Ask first**.
 
 An agent in its own terminal follows that agent's permission settings.
 
@@ -1871,7 +1912,7 @@ Source: https://diri.sh/docs/troubleshooting/
 
 ### An agent changes files without asking
 
-**Auto** only asks before risky actions with Claude. With other agents it doesn't ask. For Codex and Gemini, choose **Ask first** next to the message box. See [Privacy and security](/docs/security/).
+**Auto** only asks before risky actions with Claude and Codex. With other agents it doesn't ask. For Gemini, choose **Ask first** next to the message box. See [Privacy and security](/docs/security/).
 
 ## Terminals
 

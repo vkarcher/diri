@@ -45,7 +45,7 @@ settings_row_pitch_for :: proc(app: ^App_State, tab: Settings_Tab, k: Settings_S
 
 settings_kind_is_switch :: proc(k: Settings_Select_Kind) -> bool {
 	#partial switch k {
-	case .Surface_Tint, .Alerts, .Sounds, .Auto_Speak, .Share_Usage, .Open_At_Login, .Confirm_Close, .Auto_Resume_Turns, .Screensaver, .Feature_Tips, .Privacy_Mode:
+	case .Surface_Tint, .Alerts, .Sounds, .Auto_Speak, .Share_Usage, .Open_At_Login, .Confirm_Close, .Auto_Resume_Turns, .Screensaver, .Christmas, .Feature_Tips, .Privacy_Mode, .Keep_Awake, .T3_Chats:
 		return true
 	}
 	return false
@@ -107,12 +107,15 @@ settings_row_label :: proc(app: ^App_State, k: Settings_Select_Kind) -> (title: 
 	case .Open_At_Login: return login_row_title(loc), ""
 	case .Confirm_Close: return sbc_tr(loc, .Setting), ""
 	case .Auto_Resume_Turns: return TURN_RESUME_SETTING_TITLE[loc], ""
+	case .Christmas:    return XM_SETTING[loc][0], XM_SETTING[loc][1]
 	case .Screensaver:  return SS_SETTING[loc][0], SS_SETTING[loc][1]
 	case .Terminal_Font: return tfp_tr(loc, .Title), ""
 	case .Code_Font:    return tfp_tr(loc, .Code_Title), ""
 	case .Chat_Text_Size: return chat_text_size_row_title(loc), ""
 	case .Feature_Tips: return FT_SETTING[loc][0], FT_SETTING[loc][1]
 	case .Privacy_Mode: return privacy_tr_loc(loc, .Setting_Title), privacy_tr_loc(loc, .Setting_Tip)
+	case .T3_Chats:     return T3_SETTING[loc][0], T3_SETTING[loc][1]
+	case .Keep_Awake:   return KEEP_AWAKE_SETTING[loc][0], KEEP_AWAKE_SETTING[loc][1]
 	}
 	return "", ""
 }
@@ -270,12 +273,13 @@ test_general_rows_move_with_the_scroll :: proc(t: ^testing.T) {
 // one row each that opens its own view in the same pane (title gets a back arrow, Esc returns).
 // About was a page with one line, so the version and update button close out General instead.
 
-Settings_Sub :: enum u8 {None, Always_Allowed, Worktrees, Agents, Backup}
+Settings_Sub :: enum u8 {None, Always_Allowed, Worktrees, Agents, Browser, Backup}
 
 Settings_General_UI :: struct {
 	sub:       Settings_Sub,
 	back_r:    Rect,
 	agents_r:  Rect,
+	browser_r: Rect,
 	allowed_r: Rect,
 	wtc_r:     Rect,
 	backup_r:  Rect,
@@ -290,6 +294,7 @@ settings_sub_title :: proc(sub: Settings_Sub) -> string {
 	case .Always_Allowed: return "Always allowed"
 	case .Worktrees:      return "Worktree cleanup"
 	case .Agents:         return "Agents"
+	case .Browser:        return bw_tr(.Title)
 	case .Backup:         return "Transfer & backup"
 	}
 	return ""
@@ -300,12 +305,16 @@ settings_open_sub :: proc(app: ^App_State, sub: Settings_Sub) {
 	app.settings_scroll.offset = 0
 	if sub == .Agents do agent_defaults_ui_sync()
 	if sub == .Backup do backup_ui_sync()
+	if sub != .Browser do cookies_forget() // browser_cookies.odin
 }
 
 // A view only lives while its page is the open one.
 settings_sub_sync :: proc(app: ^App_State) {
 	open := behavior_is_open(&app.beh, ID_SETTINGS_DIALOG)
-	if app.settings_tab != .General || !open do g_set_gen.sub = .None
+	if app.settings_tab != .General || !open {
+		if g_set_gen.sub == .Browser do cookies_forget()
+		g_set_gen.sub = .None
+	}
 	if app.settings_tab != .Hosts || !open do g_rsetup.open = false // remote_setup.odin
 }
 
@@ -328,7 +337,7 @@ settings_title_draw :: proc(dl: ^Draw_List, title: string, px, y, w: f32, th: ^T
 // Under General's rows: a row for each view that has something in it, then the version.
 settings_general_extras_draw :: proc(dl: ^Draw_List, app: ^App_State, px, y, pw: f32, th: ^Theme, mx, my: f32, live: bool) -> (end: f32) {
 	u := &g_set_gen
-	u.agents_r, u.allowed_r, u.wtc_r, u.backup_r, u.whats_new_r = {}, {}, {}, {}, {}
+	u.agents_r, u.browser_r, u.allowed_r, u.wtc_r, u.backup_r, u.whats_new_r = {}, {}, {}, {}, {}, {}
 	pitch := SETTINGS_GENERAL_PITCH
 	cy := y
 	link :: proc(dl: ^Draw_List, label, value, tip_s: string, px, cy, pw: f32, th: ^Theme, mx, my: f32, live: bool, tip_id: int) -> Rect {
@@ -345,6 +354,10 @@ settings_general_extras_draw :: proc(dl: ^Draw_List, app: ^App_State, px, y, pw:
 	}
 	u.agents_r = link(dl, "Agents", "", "Default model, reasoning effort, and CLI arguments per agent", px, cy, pw, th, mx, my, live, 9504)
 	cy += pitch
+	when HAS_BROWSER {
+		u.browser_r = link(dl, bw_tr(.Title), "", "", px, cy, pw, th, mx, my, live, 9506)
+		cy += pitch
+	}
 	if n := len(app.client.state.approval_rules); n > 0 {
 		u.allowed_r = link(dl, "Always allowed", fmt.tprintf("%d", n), "", px, cy, pw, th, mx, my, live, 9501)
 		cy += pitch
@@ -379,6 +392,8 @@ settings_general_click :: proc(app: ^App_State, vp: Rect, x, y: f32) -> bool {
 	switch {
 	case u.agents_r.w > 0 && rect_contains(u.agents_r, x, y):
 		settings_open_sub(app, .Agents)
+	case u.browser_r.w > 0 && rect_contains(u.browser_r, x, y):
+		settings_open_sub(app, .Browser)
 	case u.allowed_r.w > 0 && rect_contains(u.allowed_r, x, y):
 		settings_open_sub(app, .Always_Allowed)
 	case u.wtc_r.w > 0 && rect_contains(u.wtc_r, x, y):

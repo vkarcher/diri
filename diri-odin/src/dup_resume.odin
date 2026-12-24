@@ -136,7 +136,9 @@ dup_agent_resumes :: proc(agent: Tui_Agent_Kind) -> bool {
 
 // argv names conversation `id` as the one to run: `--resume id`, `-r id`, `--session-id id`,
 // `resume id` (codex), or `--resume=id`.
+// A branch (`--fork-session`) and a side question (`--no-session-persistence`) only read `id`.
 dup_argv_names :: proc(argv: []string, id: string) -> bool {
+	for a in argv do if a == "--fork-session" || a == "--no-session-persistence" do return false
 	for a, i in argv {
 		if i == 0 do continue
 		if a == id {
@@ -148,7 +150,6 @@ dup_argv_names :: proc(argv: []string, id: string) -> bool {
 	return false
 }
 
-@(private = "file")
 dup_pid_info :: proc(pid: i32) -> (ppid: i32, start: i64, ok: bool) {
 	bi: darwin.proc_bsdinfo
 	if darwin.proc_pidinfo(posix.pid_t(pid), .BSDINFO, 0, &bi, size_of(bi)) != size_of(bi) do return

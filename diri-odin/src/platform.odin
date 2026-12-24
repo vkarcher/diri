@@ -213,6 +213,7 @@ HAS_PHONE        :: ODIN_OS == .Darwin // the pairing code
 HAS_UPDATES      :: ODIN_OS == .Darwin
 HAS_LOGIN_ITEMS  :: ODIN_OS == .Darwin
 HAS_WAKE         :: ODIN_OS == .Darwin // a schedule can wake the machine
+HAS_KEEP_AWAKE   :: ODIN_OS == .Darwin || ODIN_OS == .Windows // hold off sleep while agents work (keep_awake.odin)
 HAS_SOUNDS       :: ODIN_OS == .Darwin
 HAS_SLACK        :: ODIN_OS == .Darwin
 HAS_CRASHES      :: ODIN_OS == .Darwin // so nothing to share either
@@ -326,6 +327,9 @@ when NATIVE_PLATFORM {
 		diri_os_set_pump_fn      :: proc(fn: proc "c" () -> bool) ---
 		diri_os_set_term_pump_fn      :: proc(fn: proc "c" () -> bool) ---
 		// The welcome's closing wave (wave.odin, wave_bridge.m)
+		diri_os_ribbon_fx_prepare :: proc() ---
+		diri_os_ribbon_fx        :: proc(f: ^Ribbon_Fx) ---
+		diri_os_ribbon_fx_release :: proc() ---
 		diri_os_wave_prepare     :: proc() ---
 		diri_os_wave_frame       :: proc(f: ^Wave_Frame) ---
 		diri_os_wave_release     :: proc() ---
@@ -365,6 +369,7 @@ when NATIVE_PLATFORM {
 		diri_os_popup_edit_menu  :: proc(x, y: f32, flags: i32) ---
 		diri_key_equivalent_route :: proc(key: i32, mods: u32, ch: u32, web_focused: bool) -> i32 ---
 		diri_os_clipboard_set    :: proc(utf8: rawptr, len: i32) ---
+		diri_os_clipboard_set_picture :: proc(path: cstring) -> bool --- // file_open.odin; false on Linux and Windows
 		diri_os_clipboard_text_len :: proc() -> i32 ---
 		diri_os_clipboard_get    :: proc(out_buf: [^]u8, cap: i32) -> i32 ---
 		diri_os_clipboard_extract_files :: proc(save_dir: cstring, out_buf: [^]u8, cap: i32) -> i32 ---
@@ -400,6 +405,7 @@ when NATIVE_PLATFORM {
 		diri_os_local_day_start_unix :: proc() -> i64 ---
 		diri_os_agy_load_conversations :: proc(db_path: cstring, out_items: [^]Agy_Conv_Record, max_items: i32) -> i32 ---
 		diri_os_image_gen     :: proc() -> u32 --- // changes whenever an image finishes loading
+		diri_os_img_atlas_size :: proc() -> i32 --- // the image texture's side in pixels, 0 before the first image
 		diri_os_image_slot    :: proc(url: cstring, out_w, out_h, out_u0, out_v0, out_u1, out_v1: ^f32) -> i32 ---
 		diri_os_zoom_image    :: proc(path: cstring, out_w, out_h: ^f32) -> i32 --- // attachment_zoom.odin; nil releases
 		diri_os_image_frames      :: proc(path: cstring, out_delays_ms: [^]f32, cap: i32) -> i32 --- // whats_new.odin: 1 = still, 0 = not known yet
@@ -419,6 +425,8 @@ when NATIVE_PLATFORM {
 		// Native AVPlayer -> Metal video bridge (video_bridge.m)
 		diri_os_video_open        :: proc(path: cstring) -> bool ---
 		diri_os_video_close       :: proc() ---
+		diri_os_video_frames      :: proc() -> u32 --- // shown so far, for tests
+		diri_os_video_length_ms   :: proc(path: cstring) -> f64 --- // 0 until its poster has been read
 		diri_os_video_set_playing :: proc(playing: bool) ---
 		diri_os_video_seek_ms     :: proc(ms: f64) ---
 		diri_os_video_set_rate    :: proc(rate: f32) ---
@@ -463,6 +471,7 @@ when NATIVE_PLATFORM {
 		diri_os_browser_go_back         :: proc(slot: i32) ---
 		diri_os_browser_go_forward      :: proc(slot: i32) ---
 		diri_os_browser_set_frame       :: proc(slot: i32, x, y, w, h: f32, visible: bool) ---
+		diri_os_browser_set_corners     :: proc(slot: i32, radius: f32, left, right: bool) ---
 		diri_os_browser_hide_all        :: proc() ---
 		diri_os_browser_hide_all_except :: proc(a, b, c, d: i32) ---
 		diri_os_browser_obscure         :: proc(slot: i32) -> i32 ---
@@ -470,9 +479,17 @@ when NATIVE_PLATFORM {
 		diri_os_browser_get_state       :: proc(slot: i32, out_state: ^Browser_Native_State) -> bool ---
 		diri_os_browser_read_page       :: proc(slot: i32) -> bool --- // side_panes.odin: selection + visible text, async
 		diri_os_browser_page_poll       :: proc(slot: i32, out_buf: [^]u8, cap: i32) -> i32 --- // -1 while reading
-		diri_os_browser_picker_start    :: proc(slot, mode: i32, save_dir: cstring) -> bool --- // 1=element, 2=region
-		diri_os_browser_picker_stop     :: proc(slot: i32) ---
-		diri_os_browser_picker_poll     :: proc(slot: i32, out_buf: [^]u8, cap: i32) -> i32 --- // -1 while pending
+		// Marking up a page (browser_annotate.odin). x, y, w, h: points in the page.
+		diri_os_browser_annot_begin     :: proc(slot: i32) -> bool ---
+		diri_os_browser_annot_end       :: proc(slot: i32) ---
+		diri_os_browser_annot_hit       :: proc(slot: i32, x, y: f32) -> bool --- // the element there, async
+		diri_os_browser_annot_hit_poll  :: proc(slot: i32, out_buf: [^]u8, cap: i32) -> i32 --- // -1 while asking
+		diri_os_browser_annot_save      :: proc(slot: i32, w, h: f32, crop: ^[4]f32, marks: [^]Annot_Mark, n: i32, pts: [^][2]f32, npts: i32, text: [^]u8, ntext: i32, dir: cstring) -> bool ---
+		diri_os_browser_annot_save_poll :: proc(out_buf: [^]u8, cap: i32) -> i32 --- // -1 while saving
+		diri_os_browser_annot_compose_file :: proc(src, dst: cstring, w, h: f32, crop: ^[4]f32, marks: [^]Annot_Mark, n: i32, pts: [^][2]f32, npts: i32, text: [^]u8, ntext: i32) -> bool --- // tests
+		// browser_cookies.odin
+		diri_os_browser_set_ephemeral   :: proc(on: bool) ---
+		diri_os_browser_cookie_set      :: proc(domain: [^]u8, domain_n: i32, path: [^]u8, path_n: i32, name: [^]u8, name_n: i32, value: [^]u8, value_n: i32, expires: i64, secure, http_only: bool) -> bool ---
 
 		// Native macOS Voice Bridge (AVSpeechSynthesizer TTS + PCM neural TTS + SFSpeechRecognizer STT)
 		diri_os_tts_speak               :: proc(utf8: cstring, rate: f32) ---
@@ -524,6 +541,9 @@ when NATIVE_PLATFORM {
 		diri_proc_kill_group_hard  :: proc(pid: i32) ---
 		diri_awake_ms              :: proc() -> i64 --- // daemon_watchdog.odin
 		diri_net_route             :: proc() -> i32 --- // auto_resume.odin
+		diri_net_watch             :: proc() -> i32 --- // remote_look.odin
+		diri_net_addrs             :: proc(out: [^]u64, cap: i32) -> i32 ---
+		diri_person_awake          :: proc() -> i32 ---
 		diri_lock_file_wait        :: proc(path: cstring, wait_ms: i32) -> i32 --- // daemon_run
 		diri_unlink_file           :: proc(path: cstring) ---
 		diri_now_unix              :: proc() -> i64 ---
