@@ -236,7 +236,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Discard_Draft, Git_Act, Card_Act, Delete_Profile, // fork_hooks.odin: arg = the account, profile, Git_Act or Card_Act
+	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Restart_Session, Discard_Draft, Git_Act, Card_Act, Delete_Profile, // fork_hooks.odin: arg = the account, profile, Git_Act or Card_Act
 }
 
 CTX_MENU_MAX :: 24 // fork_hooks.odin: 16 upstream
@@ -298,6 +298,7 @@ Cmd_Item_Kind :: enum {
 	Restart_Update,   // update_ready.odin
 	Resume_Conversation, // ccp_account.odin
 	Git_History, // git_history_ui.odin
+	Restart_Session, // session_restart.odin
 	Agent_Card, // agent_cards_ui.odin: search_idx = the card, -1 = a new one
 	New_Sidebar_Folder, // project_sections.odin
 	Whats_New,        // whats_new.odin
@@ -3328,6 +3329,7 @@ build_command_entries :: proc(app: ^App_State, query: string, out: ^[48]Cmd_Entr
 	n = resume_cmd_append(app, query, out, n) // resume_by_id.odin
 	n = psec_cmd_append(app, query, out, n) // project_sections.odin
 	n = git_cmd_append(app, query, out, n) // git_history_ui.odin
+	n = restart_cmd_append(app, query, out, n) // session_restart.odin
 	n = card_cmd_append(app, query, out, n) // agent_cards_ui.odin
 	if lbl := tr(app.locale, .Update_Restart); update_staged() && contains_ci(lbl, query) && n < len(out) {
 		out[n] = Cmd_Entry{kind = .Restart_Update, agent_idx = -1, label = lbl}
@@ -3388,6 +3390,8 @@ execute_command :: proc(app: ^App_State, entry: Cmd_Entry, dlg_r, settings_r: Re
 		psec_new(app) // project_sections.odin
 	case .Git_History:
 		git_history_open(app, app.active_agent) // git_history_ui.odin
+	case .Restart_Session:
+		restart_session(app, app.active_agent, false) // session_restart.odin
 	case .Agent_Card:
 		card_cmd_run(app, entry.search_idx) // agent_cards_ui.odin
 	case .Rename_Session:
@@ -4355,6 +4359,7 @@ app_frame :: proc "c" (
 	if poll_all_terminals(&g_app) do diri_os_request_term_pump_after(TERM_POLL_MS) // term_pump.odin
 	open_handler_tick(&g_app) // open_handler.odin: ssh links, man pages and scripts macOS hands us
 	swap_tick(&g_app) // session_swap.odin
+	restart_tick(&g_app) // session_restart.odin
 	term_end_tick(&g_app) // term_end.odin: close, keep or restart tabs whose process ended
 	dup_resume_tick(&g_app) // dup_resume.odin: one row and one process per conversation
 	d1_row_tick(&g_app) // d1_row.odin: sessions that run in Diri 1.0
@@ -8138,6 +8143,8 @@ app_frame :: proc "c" (
 						draw_ui_icon(&dl, .Folder_Plus, icx, icy, 13.0, icol)
 					case .Git_History:
 						draw_ui_icon(&dl, .Git_Branch_02, icx, icy, 13.0, icol)
+					case .Restart_Session:
+						draw_ui_icon(&dl, .Refresh_Cw_01, icx, icy, 13.0, icol)
 					case .Agent_Card:
 						card_cmd_icon(&dl, e.search_idx, icx, icy, icol, &th) // agent_cards_ui.odin
 					case .Connect_Host:

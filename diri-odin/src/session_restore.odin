@@ -21,14 +21,15 @@ Shell_Resume :: struct {
 
 // Claude's options worth giving again. The others pick a conversation, or make sense only once.
 @(private = "file")
-RESTORE_FLAGS := []string{"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--chrome", "--no-chrome", "--ide", "--verbose", "--strict-mcp-config", "--disable-slash-commands", "--safe-mode", "--bare", "--restricted", "--brief"}
+RESTORE_FLAGS := []string{"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--chrome", "--no-chrome", "--ide", "--verbose", "--strict-mcp-config", "--disable-slash-commands", "--safe-mode", "--bare", "--restricted", "--brief", "--allow-account-switch", "--ax-screen-reader", "--exclude-dynamic-system-prompt-sections"}
 @(private = "file")
-RESTORE_VALUED := []string{"--model", "--fallback-model", "--effort", "--permission-mode", "--agent", "--agents", "--settings", "--setting-sources", "--system-prompt", "--append-system-prompt", "--autocompact", "--plugin-dir"}
+RESTORE_VALUED := []string{"--model", "--fallback-model", "--effort", "--permission-mode", "--agent", "--agents", "--settings", "--setting-sources", "--system-prompt", "--append-system-prompt", "--system-prompt-file", "--append-system-prompt-file", "--system-prompt-snapshot", "--autocompact", "--plugin-dir", "--plugin-url", "--name", "-n", "--debug-file"}
 @(private = "file")
-RESTORE_LISTS := []string{"--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--betas"}
+RESTORE_LISTS := []string{"--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--betas", "--channels", "--remote-control"}
 
 // The command that resumes Claude's conversation `id` with the options in `argv`, never its first prompt.
-restore_claude_command :: proc(argv: []string, id: string) -> string {
+// `whole`: false when they could not be given again.
+restore_claude_command :: proc(argv: []string, id: string) -> (cmd: string, whole: bool) #optional_ok {
 	has :: proc(list: []string, w: string) -> bool {
 		for o in list do if o == w do return true
 		return false
@@ -53,11 +54,11 @@ restore_claude_command :: proc(argv: []string, id: string) -> string {
 		}
 	}
 	append(&out, "--resume", id)
-	cmd := d1_sh_join(out[:])
 	// Too long to type into a shell that is still starting, or not plain text. No option then: some of them
 	// restrict what the others allow.
-	if ok, _ := resume_parse(cmd); len(ok) == 0 do return fmt.tprintf("claude --resume %s", id)
-	return cmd
+	ok, line := resume_parse(d1_sh_join(out[:]))
+	if len(ok) == 0 do return fmt.tprintf("claude --resume %s", id), false
+	return line, len(argv) > 0
 }
 
 // dterm_conversation_update and dt_fg_report: a turn ended, another program came to the front, or the

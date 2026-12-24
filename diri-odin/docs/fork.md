@@ -13,6 +13,7 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Settings › Accounts for ccp, and the card that says why a change failed | `src/ccp_settings.odin` |
 | Resume a conversation from its id, on the home screen (as a terminal or a chat) or in ⌘K | `src/resume_by_id.odin` |
 | Swap a session between a terminal and a chat, in its row's menu | `src/session_swap.odin` |
+| Restart a terminal's Claude on its conversation, with its options, under the active account | `src/session_restart.odin` |
 | Copy resume command in a terminal's menu | `src/term_resume.odin` |
 | After the Mac restarts, an agent typed into a shell resumes its conversation; one that was quit gets its command typed, without Enter. Tabs wait for the terminal service. macOS only | `src/session_restore.odin` |
 | Git history: the commit graph, branches, stashes and what can be done with them, in the Changes pane | `src/git_history.odin` (reading), `src/git_history_ops.odin` (changes), `src/git_history_ui.odin`, `src/git_repos.odin` (a folder that holds several repositories) |

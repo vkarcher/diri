@@ -877,6 +877,118 @@ say("busy"); sleep 1 while 1;
 	})
 }
 
+// A terminal's Claude quits and comes back on its conversation in the same shell, with its options.
+@(test)
+test_fork_session_restart :: proc(t: ^testing.T) {
+	fk_run(t, "fork-restart", proc(t: ^testing.T) {
+		ID :: "7c2e9a14-3d5b-4f60-8b1a-9e0d2c4f6a78"
+		// Perl, since a shell script would count as the shell.
+		FAKE :: `#!/usr/bin/perl
+open F, ">>", "HOME/started"; print F "@ARGV\n"; close F;
+sub say { open S, ">", "HOME/.claude-profiles/front/sessions/$$.json"; print S qq({"pid":$$,"sessionId":"ID","startedAt":@{[time*1000]},"status":"$_[0]"}); close S }
+$SIG{TERM} = sub { exit 0 }; $SIG{USR1} = sub { say("busy") };
+say("idle"); sleep 1 while 1;
+`
+		home := os.get_env("HOME", context.allocator)
+		shell := os.get_env("SHELL", context.allocator)
+		os.set_env("SHELL", "/bin/bash")
+		defer {os.set_env("SHELL", shell); delete(shell); delete(home)}
+		g_dup_claude_home = fmt.aprintf("%s/.claude", home)
+		defer {delete(g_dup_claude_home); g_dup_claude_home = ""}
+		folder := fmt.tprintf("%s/parser", home)
+		filed := fmt.tprintf("%s/projects/%s", g_dup_claude_home, dup_claude_project_dir(folder))
+		for d in ([]string{folder, filed, fmt.tprintf("%s/.claude-profiles/front/sessions", home), fmt.tprintf("%s/bin", home)}) do _ = os.make_directory_all(d)
+		_ = os.write_entire_file(fmt.tprintf("%s/%s.jsonl", filed, ID), transmute([]u8)fmt.tprintf("{{\"type\":\"user\",\"cwd\":\"%s\",\"sessionId\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"why is it slow\"}}}}\n", folder, ID))
+		fake := fmt.tprintf("%s/bin/claude", home)
+		script, _ := strings.replace_all(FAKE, "HOME", home, context.temp_allocator)
+		script, _ = strings.replace_all(script, "ID", ID, context.temp_allocator)
+		_ = os.write_entire_file(fake, transmute([]u8)script)
+		_ = posix.chmod(strings.clone_to_cstring(fake, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+		_ = os.write_entire_file(fmt.tprintf("%s/.bash_profile", home), transmute([]u8)fmt.tprintf("PATH='%s/bin':$PATH\n", home))
+
+		// Waits for a Claude other than `old`, at rest, in the active terminal.
+		running :: proc(old: i32) -> (c: Swap_Conv) {
+			for _ in 0 ..< 300 {
+				sc_frame()
+				if c = swap_conversation(&g_app, g_app.active_agent); c.pid > 0 && c.pid != old && c.id == ID && !c.busy do return
+				time.sleep(20 * time.Millisecond)
+			}
+			return {}
+		}
+		item :: proc() -> (it: Ctx_Menu_Item) {
+			items: [CTX_MENU_MAX]Ctx_Menu_Item
+			g_app.ctx_menu = {target_kind = .Agent, target_idx = g_app.active_agent}
+			n := build_ctx_menu_items(&g_app, &items)
+			for i in items[:n] do if i.action == .Restart_Session do it = i
+			return
+		}
+
+		start_new_chat_home(&g_app)
+		sc_settle(12)
+		_, _ = composer_paste_text(&g_app, "claude --dangerously-skip-permissions --model opus --resume " + ID, false)
+		sc_key(.Enter)
+		first := running(0)
+		if !testing.expect(t, first.pid > 0, "started") do return
+		defer close_session_at(&g_app, g_app.active_agent, false)
+		row, rows := strings.clone(agent_id(&g_app.agents[g_app.active_agent])), g_app.agent_count
+		defer delete(row)
+
+		testing.expect_value(t, item().label, "Restart conversation")
+		sc_shot("restart-menu")
+		execute_ctx_action(&g_app, .Restart_Session)
+		testing.expect_value(t, item().label, "") // under way
+		second := running(first.pid)
+		if !testing.expect(t, second.pid > 0, "back") do return
+		testing.expect(t, posix.kill(posix.pid_t(first.pid), posix.Signal(0)) != .OK, "the first one has quit")
+		testing.expect(t, g_app.agent_count == rows && agent_id(&g_app.agents[g_app.active_agent]) == row, "in the same session")
+
+		// At work: only the item that says so stops it.
+		_ = posix.kill(posix.pid_t(second.pid), .SIGUSR1)
+		for _ in 0 ..< 200 {
+			if swap_conversation(&g_app, g_app.active_agent).busy do break
+			time.sleep(10 * time.Millisecond)
+		}
+		restart_session(&g_app, g_app.active_agent, false)
+		testing.expect(t, strings.has_prefix(g_keys.notice, "Still working"), g_keys.notice)
+		testing.expect(t, posix.kill(posix.pid_t(second.pid), posix.Signal(0)) == .OK, "still runs")
+		it := item()
+		testing.expect(t, it.label == "Stop and restart" && it.destructive, it.label)
+		execute_ctx_action(&g_app, .Restart_Session, it.arg)
+		testing.expect(t, running(second.pid).pid > 0, "back again")
+
+		// Run by a script that goes on: it does not get the command.
+		third := swap_conversation(&g_app, g_app.active_agent)
+		_ = posix.kill(posix.pid_t(third.pid), .SIGTERM)
+		ts := row_term(&g_app, &g_app.agents[g_app.active_agent])
+		for _ in 0 ..< 200 {
+			sc_frame()
+			if ts.tn.prog.at_shell do break
+			time.sleep(20 * time.Millisecond)
+		}
+		_ = os.write_entire_file(fmt.tprintf("%s/deploy.sh", home), transmute([]u8)string("claude --verbose\nread answer\necho \"$answer\" > answered\nsleep 60\n"))
+		term_write_str(ts, fmt.tprintf("cd %s && bash deploy.sh\r", home))
+		fourth := running(third.pid)
+		if !testing.expect(t, fourth.pid > 0, "under a script") do return
+		restart_session(&g_app, g_app.active_agent, false)
+		for _ in 0 ..< 60 {
+			sc_frame()
+			time.sleep(20 * time.Millisecond)
+		}
+		testing.expect(t, posix.kill(posix.pid_t(fourth.pid), posix.Signal(0)) != .OK, "it has quit")
+		testing.expect(t, !os.exists(fmt.tprintf("%s/answered", home)), "nothing typed into the script")
+		held := make([]u8, 256 * 1024, context.temp_allocator)
+		n := diri_os_clipboard_get(raw_data(held), i32(len(held)))
+		g_app.elapsed_sec += 20
+		restart_tick(&g_app)
+		diri_os_clipboard_set(raw_data(held), n)
+		testing.expect(t, strings.has_prefix(g_keys.notice, "The terminal is not at its prompt"), g_keys.notice)
+
+		b, _ := os.read_entire_file_from_path(fmt.tprintf("%s/started", home), context.temp_allocator)
+		LINE :: "--dangerously-skip-permissions --model opus --resume " + ID + "\n"
+		testing.expect_value(t, string(b), LINE + LINE + LINE + "--verbose\n")
+	})
+}
+
 // The service does not go on with a conversation that is open in a terminal, and ⌘Z skips a swapped chat.
 @(test)
 test_fork_chat_yields_to_terminal :: proc(t: ^testing.T) {
