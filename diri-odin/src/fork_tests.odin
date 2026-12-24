@@ -1496,7 +1496,14 @@ test_fork_git_history :: proc(t: ^testing.T) {
 			c() { n=$((${n:-0}+1)); export GIT_AUTHOR_DATE="@$((1798000000 + n * 1800)) +0000"; export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"; echo "$1" >> "$2"; git add -A; git commit -q -m "$1"; }
 			git init -q -b main; git config user.name "Ada Martin"; git config user.email a@a; git config commit.gpgsign false
 			c "Start the parser" parser.txt; c "Read numbers" parser.txt; c "Read strings with escapes" parser.txt; git tag v0.1
-			git switch -q -c login; c "Keep one refresh in flight" login.txt; c "Wait for its answer" login.txt
+			git switch -q -c login; c "Keep one refresh in flight" login.txt; git commit -q --amend -m "Keep one refresh in flight" -m "Two calls that found the token expired each asked for a new one, and the
+second answer made the first one useless. The later call now waits for the
+first.
+
+- The wait ends after ten seconds.
+- A refusal signs out once, not twice.
+
+Co-Authored-By: Someone <a@a>"; c "Wait for its answer" login.txt
 			git switch -q main; c "Report the line of an error" parser.txt
 			git switch -q -c cache; c "Cache the font atlas" cache.txt
 			git switch -q main; git merge -q --no-ff -m "Merge branch 'login'" login; c "Drop the old tokenizer, which nothing has called since the parser reads its own input" parser.txt
@@ -1521,6 +1528,39 @@ test_fork_git_history :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(h.nodes), 10)
 		testing.expect_value(t, git_name_of_head(h), "main")
 		sc_shot("git_graph")
+
+		// By itself, the graph has the whole pane, and the branches a column. A press opens a commit's code beside it.
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, DIFF_AGENT_ID))
+		testing.expect(t, split_active_index(&g_app) < 0 && git_side().w > 0 && !git_code_open())
+		testing.expect(t, g_dv.body_r.w == 0, "no code until a commit is pressed")
+		wide := g_dc.list_r.w
+		row_of :: proc(subject: string) -> int {
+			for c, i in g_dc.log.commits do if c.subject == subject do return i
+			return -1
+		}
+		login := row_of("Keep one refresh in flight")
+		testing.expect_value(t, git_history_of().bodies[login], "Two calls that found the token expired each asked for a new one, and the second answer made the first one useless. The later call now waits for the first.\n\n- The wait ends after ten seconds.\n- A refusal signs out once, not twice.\n\nCo-Authored-By: Someone <a@a>")
+		sc_key(.Down)
+		testing.expect(t, diff_commits_selected_hash() == git_history_of().head && !git_code_open(), "the keys start from the commit checked out")
+		fk_press(g_dc.list_r.x + g_dc.list_r.w * 0.7, g_dc.list_r.y + 4 + (f32(login) + 1.5) * GIT_ROW_H)
+		testing.expect(t, git_code_open() && diff_commits_selected_hash() == g_dc.log.commits[login].hash)
+		diff_commits_select_now(login)
+		sc_settle(20)
+		testing.expect(t, g_dv.body_r.w > 0 && g_dc.list_r.w > 0 && g_dc.list_r.w < wide)
+		sc_shot("git_open")
+		sc_frame(Event{kind = .Mouse_Down, x = g_dv.body_r.x + 60, y = g_dv.body_r.y + 10, key = Key_Code(2)})
+		sc_frame(Event{kind = .Mouse_Up, x = g_dv.body_r.x + 60, y = g_dv.body_r.y + 10})
+		testing.expect(t, git_code_open() && !g_dv.sel.active, "the rest of a double-click is not for the code that opened")
+		more := git_more_at()
+		fk_press(more.x + 4, more.y + 4)
+		sc_shot("git_message")
+		sc_key(.Escape)
+		sc_settle(20)
+		testing.expect(t, !git_code_open() && g_dc.list_r.w == wide, "the graph takes the room back")
+		testing.expect(t, !diff_view_has_active_text_field(), "nothing hidden keeps the keys")
+		sc_key(.Enter)
+		testing.expect(t, git_code_open(), "Return opens the commit picked")
+		sc_settle(20)
 
 		// A row shows its commit; the first one shows what is not committed.
 		at :: proc(row: int) -> (x, y: f32) {
@@ -1611,8 +1651,8 @@ test_fork_git_history :: proc(t: ^testing.T) {
 		testing.expect(t, !still, "deleted once confirmed")
 
 		// While a session works in the folder, a change of files asks too.
-		sc_key(.Escape)
-		sc_key(.Escape)
+		sc_key(.Escape) // back to the graph, then the branches again, all of them
+		testing.expect(t, git_code_open(), "one thing closed at a time")
 		x, y = bar()
 		fk_press(x, y)
 		a = find_agent_idx_by_id(&g_app, "s-a") // the pane's row moved it
@@ -1648,16 +1688,22 @@ test_fork_git_history :: proc(t: ^testing.T) {
 			g_app.dark_mode = true
 		}
 
-		// Wide enough, the list stands beside the diff.
-		if di := diff_agent_idx(&g_app); di >= 0 {
-			select_agent(&g_app, di)
-			if si := split_active_index(&g_app); si >= 0 do for p, pi in g_app.splits[si].panes[:g_app.splits[si].pane_count] do if p != di {
-				split_remove_pane(&g_app, si, pi)
-				break
-			}
-			sc_settle(30)
-			sc_shot("git_wide")
-		}
+		// Beside its session the pane is too narrow for both: the code covers the graph, and leads back to it.
+		testing.expect(t, split_put(&g_app, diff_agent_idx(&g_app), find_agent_idx_by_id(&g_app, "s-a"), .Right))
+		sc_settle(30)
+		testing.expect(t, git_code_open() && g_dc.list_r.w == 0 && g_dv.body_r.w > 0)
+		sc_shot("git_narrow_code")
+		fk_press(g_dv.pane_r.x + 18, g_dv.pane_r.y + DIFF_TOOLBAR_H + 20)
+		sc_settle(20)
+		testing.expect(t, !git_code_open() && g_dc.list_r.w > 0 && git_side().w == 0)
+		sc_shot("git_narrow")
+
+		// Opened again from the session, the pane leaves the split.
+		x, y = sc_at("s-a")
+		fk_press(x, y, right = true)
+		fk_pick(t, .Git_Act, int(Git_Act.Open))
+		sc_settle(20)
+		testing.expect(t, split_active_index(&g_app) < 0 && git_side().w > 0)
 	})
 }
 
@@ -1711,7 +1757,8 @@ test_fork_git_repositories :: proc(t: ^testing.T) {
 		sc_settle(20)
 		testing.expect(t, !git_repos_listing() && git_name_of_head(git_history_of()) == "main")
 		sc_shot("git-repos-one")
-		fk_press(g_dv.pane_r.x + 20, git_bar_y())
+		bx, by := git_bar_at()
+		fk_press(bx + 20, by)
 		testing.expect(t, diff_view_cwd() == dir, "back to the list")
 		sc_settle(20)
 		testing.expect(t, git_repos_listing())
@@ -1724,7 +1771,7 @@ test_fork_git_repositories :: proc(t: ^testing.T) {
 		delete(ts.cwd)
 		ts.cwd = fmt.aprintf("%s/notes", dir)
 		open(t)
-		testing.expect(t, git_repos_listing() && len(git_repos_words(400)) == 0)
+		testing.expect(t, git_repos_listing() && g_dc.list_r.w == 0)
 		sc_shot("git-repos-none")
 	})
 }

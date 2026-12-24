@@ -401,6 +401,8 @@ diff_view_open_changes_file :: proc(app: ^App_State, cwd, file_path: string, sco
 	diff_view_open(app, cwd, prefer_branch)
 	if sc, has := scope_opt.?; has && g_dv.scope != sc {
 		diff_view_set_scope(sc)
+	} else if !has && g_dv.scope == .Commits {
+		diff_view_set_scope(.Uncommitted) // History shows no file until a commit is opened (git_history_ui.odin)
 	}
 	if len(file_path) == 0 do return
 	rel := td_rel_path(file_path, strings.trim_right(strings.trim_space(cwd), "/"))
@@ -1431,7 +1433,8 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 
 	// Pick up a result that landed for the current key.
 	if v.scope == .Commits {
-		if v.res == nil && g_dc.res != nil && g_dc.res.cwd == diff_view_cwd() {
+		if v.res != nil && v.res.tid != diff_commits_selected_hash() do v.res = nil // another commit's: its code is on the way
+		if v.res == nil && g_dc.res != nil && g_dc.res.cwd == diff_view_cwd() && g_dc.res.tid == diff_commits_selected_hash() {
 			v.res = g_dc.res
 			v.dirty = true
 		}
@@ -1450,6 +1453,7 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 		g_dga.bar_r = {}
 		return dv_draw_files(dl, th, app, pane, mx, my, focused, blocked, dt, out_ime_rect)
 	}
+	if v.scope == .Commits && git_history_alone(app) do return git_history_draw_alone(dl, th, app, pane, mx, my, focused, blocked, dt, out_ime_rect) // git_history_ui.odin
 	v.filter_r = {}
 	fv_clear_geometry()
 	loading := v.cwd_len > 0 && (v.scope == .Commits ? diff_commits_loading() : diff_is_loading(diff_view_cwd(), diff_view_tid(), v.scope, v.filter))
@@ -1556,22 +1560,17 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 		dstr := fmt.bprintf(db[:], "-%d", v.total_del)
 		tx += draw_text_ellipsized(dl, astr, tx, tb, 80, 12.0, th.status_active, .Mono) + 6
 		tx += draw_text_ellipsized(dl, dstr, tx, tb, 80, 12.0, rgba_hex(0xEF4444), .Mono) + 10
-		if len(v.res.label) > 0 && !filter_on do tx += draw_text_ellipsized(dl, v.res.label, tx, tb, max(0, left_limit - tx), 12.0, th.text_muted, .Regular) + 10
+		if len(v.res.label) > 0 && !filter_on && v.scope != .Commits do tx += draw_text_ellipsized(dl, v.res.label, tx, tb, max(0, left_limit - tx), 12.0, th.text_muted, .Regular) + 10
 	}
 	dl.clip = lold_tb
 
 	git_h := diff_git_bar_height(diff_view_tid())
 	git_r := Rect{right.x, right.y + right.h - git_h, right.w, git_h}
 	content_y := right.y + DIFF_TOOLBAR_H
-	if v.scope == .Commits && !list_fits { // git_history_ui.odin
-		hr := Rect{right.x, content_y, right.w, git_history_top_h(right.y + right.h - git_h - content_y)}
-		anim |= git_history_draw(dl, th, app, hr, mx, my, focused, blocked, dt, out_ime_rect)
-		draw_rect(dl, Rect{hr.x, hr.y + hr.h, hr.w, 1}, th.border)
-		content_y += hr.h + 1
-	} else if v.scope == .Commits && list_w == 0 && g_dc.log != nil && len(g_dc.log.commits) > 0 {
-		cb_r := Rect{right.x, content_y, right.w, DIFF_COMMIT_BAR_H}
-		diff_commits_draw_narrow_bar(dl, th, cb_r, mx, my, blocked)
-		content_y += DIFF_COMMIT_BAR_H
+	if v.scope == .Commits { // git_history_ui.odin
+		head_h, moving := git_history_draw_head(dl, th, Rect{right.x, content_y, right.w, right.y + right.h - git_h - content_y}, mx, my, blocked, list_w == 0, dt)
+		content_y += head_h
+		anim |= moving
 	}
 	if filter_row {
 		fr := Rect{right.x, content_y, right.w, DIFF_TOOLBAR_H}
@@ -1585,7 +1584,6 @@ diff_view_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, 
 		if v.scope == .Commits && g_dc.log != nil && !diff_commits_loading() {
 			msg = len(g_dc.log.err) > 0 ? g_dc.log.err : (len(g_dc.log.commits) == 0 ? "No commits yet" : "Select a commit")
 		}
-		if git_repos_listing() do msg = git_repos_words(content.h) // git_repos.odin
 		draw_text_center(dl, msg, content, 12.5, th.text_muted)
 		if git_h > 0 do anim |= diff_git_draw_bar(dl, th, app, git_r, diff_view_tid(), mx, my, focused, blocked, out_ime_rect)
 		else do g_dga.bar_r = {}
@@ -2186,6 +2184,7 @@ diff_view_event :: proc(app: ^App_State, ev: Event) -> bool {
 	// A result that landed since the last frame: never read the old rows against it.
 	if v.dirty && v.res != nil && v.built_w > 0 do diff_view_build_rows(v, v.built_w)
 
+	if git_history_pointer(ev) do return true // git_history_ui.odin
 	#partial switch ev.kind {
 	case .Scroll:
 		if !in_pane do return false
@@ -2212,7 +2211,7 @@ diff_view_event :: proc(app: ^App_State, ev: Event) -> bool {
 		if !focused {
 			diff_view_focus(app, di)
 		}
-		if git_history_press(app, ev.x, ev.y) do return true // git_history_ui.odin
+		if git_history_press(app, ev.x, ev.y, int(ev.key)) do return true // git_history_ui.odin
 		if diff_git_mouse_down(diff_view_cwd(), diff_view_tid(), ev.x, ev.y) {
 			g_df.focused = false
 			return true

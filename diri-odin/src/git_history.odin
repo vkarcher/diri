@@ -74,6 +74,8 @@ Git_History :: struct {
 	nodes:     [dynamic]Git_Node, // one per commit of the history
 	segs:      [dynamic]Git_Seg,
 	ts:        [dynamic]i64,
+	dates:     [dynamic]string, // when each was written, to read
+	bodies:    [dynamic]string, // the message after its first line, unfolded
 	lanes:     int,
 	head:      string, // the commit checked out
 	head_row:  int, // -1 = not in the list
@@ -112,6 +114,8 @@ git_history_free :: proc(h: ^Git_History, a: runtime.Allocator) {
 	delete(h.nodes)
 	delete(h.segs)
 	delete(h.ts)
+	delete(h.dates)
+	delete(h.bodies)
 	free(h, a)
 }
 
@@ -150,6 +154,7 @@ git_history_load :: proc(cwd: string, a: runtime.Allocator) -> ^Diff_Commits_Log
 	h.head_row, h.cur = -1, -1
 	h.raw, h.refs, h.stashes = make([dynamic]string, a), make([dynamic]Git_Ref, a), make([dynamic]Git_Stash, a)
 	h.nodes, h.segs, h.ts = make([dynamic]Git_Node, a), make([dynamic]Git_Seg, a), make([dynamic]i64, a)
+	h.dates, h.bodies = make([dynamic]string, a), make([dynamic]string, a)
 	keep :: proc(h: ^Git_History, s: string, a: runtime.Allocator) -> string {
 		append(&h.raw, strings.clone(s, a))
 		return h.raw[len(h.raw) - 1]
@@ -177,7 +182,7 @@ git_history_load :: proc(cwd: string, a: runtime.Allocator) -> ^Diff_Commits_Log
 	limit, extra := git_history_wanted()
 	extra_hash := ""
 	args := make([dynamic]string, context.temp_allocator)
-	append(&args, "log", "--date-order", "-n", fmt.tprint(limit), "--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%P%x1f%ct", "HEAD")
+	append(&args, "log", "--date-order", "-n", fmt.tprint(limit), "--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%P%x1f%ct%x1f%ad%x1f%b", "--date=format-local:%Y-%m-%d %H:%M", "HEAD")
 	for r in h.refs {
 		if r.full == extra do extra_hash = r.hash
 		if r.kind == .Local || r.followed || r.full == extra do append(&args, r.full)
@@ -186,7 +191,7 @@ git_history_load :: proc(cwd: string, a: runtime.Allocator) -> ^Diff_Commits_Log
 	out, ok := cp_git(top, args[:])
 	// Too old to be among the last commits of all of them: the history of that branch alone.
 	if ok && len(extra_hash) > 0 && !strings.contains(out, fmt.tprintf("\x1e%s", extra_hash)) {
-		out, ok = cp_git(top, {"log", "--date-order", "-n", fmt.tprint(limit), args[4], extra, "--"})
+		out, ok = cp_git(top, {"log", "--date-order", "-n", fmt.tprint(limit), args[4], args[5], extra, "--"})
 	}
 	if !ok {
 		l.err = strings.clone("Could not read commits", a)
@@ -201,6 +206,8 @@ git_history_load :: proc(cwd: string, a: runtime.Allocator) -> ^Diff_Commits_Log
 		append(&parents, p.f[5])
 		ts, _ := strconv.parse_i64(p.f[6])
 		append(&h.ts, ts)
+		append(&h.dates, p.f[7])
+		append(&h.bodies, len(p.f[8]) > 0 ? keep(h, git_unfold(p.f[8]), a) : "")
 		if p.f[0] == h.head do h.head_row = len(l.commits) - 1
 	}
 	h.more = len(l.commits) >= limit && limit < GIT_HISTORY_MAX
@@ -217,6 +224,29 @@ git_history_load :: proc(cwd: string, a: runtime.Allocator) -> ^Diff_Commits_Log
 		}
 	}
 	return l
+}
+
+// A message is folded at 72 columns or so: its paragraphs are put back on one line each, so that they wrap
+// to the width there is. Lists, indented lines and trailers keep their own line.
+git_unfold :: proc(body: string) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	rest := strings.trim_space(body)
+	joins := false // the line before can go on
+	for l in strings.split_lines_iterator(&rest) {
+		line := strings.trim_right(l, " \t")
+		own := len(line) == 0 || strings.index_byte(" \t-*#>|", line[0]) >= 0 || (line[0] >= '0' && line[0] <= '9') || git_trailer(line)
+		if strings.builder_len(sb) > 0 do strings.write_byte(&sb, joins && !own ? ' ' : '\n')
+		strings.write_string(&sb, line)
+		joins = len(line) > 0 && !git_trailer(line)
+	}
+	return strings.to_string(sb)
+}
+
+// "Co-Authored-By: …"
+git_trailer :: proc(line: string) -> bool {
+	at := strings.index(line, ": ")
+	if at <= 0 || strings.index_byte(line[:at], '-') < 0 do return false
+	return strings.index_byte(line[:at], ' ') < 0
 }
 
 git_parse_refs :: proc(text: string, refs: ^[dynamic]Git_Ref) {

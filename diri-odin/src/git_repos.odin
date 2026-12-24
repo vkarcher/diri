@@ -49,7 +49,6 @@ git_repos_reset :: proc() {
 }
 
 // Follows the pane from one folder to another.
-@(private = "file")
 git_repos_sync :: proc(app: ^App_State) {
 	cwd, tid := diff_view_cwd(), diff_view_tid()
 	if len(g_gr.cwd) > 0 && g_gr.cwd == cwd && g_gr.tid == tid do return
@@ -116,16 +115,10 @@ git_repo_read :: proc(path: string, a := context.allocator) -> (r: Git_Repo) {
 
 git_repos_listing :: proc() -> bool {return git_history_shown() && g_gr.listing && g_gr.cwd == diff_view_cwd()}
 
-// What the rest of the pane says beside the list, when it has any height left.
-git_repos_words :: proc(h: f32) -> string {
-	return len(g_gr.list) > 0 && h > 40 ? "Select a repository" : ""
-}
-
 git_repos_hide :: proc() {g_gr.back_r = {}}
 
 // The tab's content when the folder holds repositories. False = the folder is one, draw its history.
 git_repos_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, area: Rect, mx, my: f32, blocked: bool, dt: f32) -> (shown, anim: bool) {
-	git_repos_sync(app)
 	if !g_gr.listing do return false, false
 	old := clip_push(dl, area)
 	defer dl.clip = old

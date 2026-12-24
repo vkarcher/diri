@@ -1,17 +1,21 @@
 package diri
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strings"
 
-// The History tab of the Changes pane (vkarcher fork, see git_history.odin): a bar with the branch
-// checked out, Fetch and Pull; under it the graph, or the branches and stashes when the branch is clicked.
-// Beside the diff in a wide pane, above it in a narrow one. Everything else is in the right-click menus.
+// The History tab of the Changes pane (vkarcher fork, see git_history.odin). The graph is the page: a bar with
+// the branch checked out, Fetch and Pull, then every commit. The branches and stashes stand in a column beside
+// it when there is room, and otherwise take its place when the branch is clicked. Pressing a commit opens its
+// code: beside the graph in a wide pane, over it in a narrow one. The rest is in the right-click menus.
 
 GIT_ROW_H :: f32(28)
 GIT_BAR_H :: f32(38)
 GIT_LANE_W :: f32(12)
 GIT_FIELD_PAD :: f32(8)
+GIT_SIDE_W :: f32(220) // the column of branches
+GIT_SIDE_FROM :: f32(760) // the width from which there is one
 
 Git_Act :: enum { // Ctx_Action.Git_Act's arg
 	Open, // the tab, for a session
@@ -68,7 +72,13 @@ Git_Text :: struct {
 @(private = "file")
 Git_History_UI :: struct {
 	cwd:        Git_Text, // the folder all this is about
+	open:       bool, // a commit's code is on screen
+	marked:     bool, // the list shows which commit is selected
+	whole:      bool, // the open commit's message is shown in full
 	branches:   bool, // the list of branches instead of the graph
+	side:       Scroll_Area, // the branches, when they have their column
+	text:       Scroll_Area, // the open commit's message, shown in full
+	turned:     bool, // the last press opened or closed the code: the rest of a double-click is not for what came under it
 	away:       f32, // scroll offset of the one not shown
 	find:       Text_Field,
 	find_store: [128]u8,
@@ -92,6 +102,11 @@ Git_History_UI :: struct {
 	stamp_at:   f64,
 	// The last frame's geometry
 	area:       Rect,
+	bar_r:      Rect,
+	side_r:     Rect, // the column's rows; no width = no column
+	close_r:    Rect,
+	more_r:     Rect,
+	text_r:     Rect,
 	branch_r:   Rect,
 	fetch_r:    Rect,
 	pull_r:     Rect,
@@ -162,9 +177,15 @@ git_history_open :: proc(app: ^App_State, idx: int) {
 		else do select_agent(app, idx)
 	}
 	git_repos_reset() // the list is read again
+	g_gh.open = false
 	diff_view_open(app, dir, false)
 	diff_view_set_mode(app, .Changes)
 	diff_view_set_scope(.Commits)
+	// By itself, as it is a page to read across; the session is one press away in the sidebar.
+	di := diff_agent_idx(app)
+	if di < 0 do return
+	if si, pi := find_split_for_agent(app, di); si >= 0 do split_remove_pane(app, si, pi)
+	select_agent(app, diff_agent_idx(app))
 }
 
 // Shows `full` in the graph too, though it is neither local nor followed by a local branch.
@@ -201,12 +222,12 @@ git_mtime :: proc(dir, f: string) -> i64 {
 // ── Drawing ──────────────────────────────────────────────────────────────────
 
 git_history_side_w :: proc(w: f32) -> f32 {return clamp(w * 0.42, 300, 560)}
-git_history_top_h :: proc(h: f32) -> f32 {return git_repos_listing() ? h : max(min(h, 170), h * 0.5)}
 
 // diff_view_draw: nothing of the tab is on screen until it is drawn.
 git_history_hide :: proc() {
 	g := &g_gh
 	g.area, g.branch_r, g.fetch_r, g.pull_r, g.find_r, g.new_r = {}, {}, {}, {}, {}, {}
+	g.bar_r, g.side_r, g.close_r, g.more_r, g.text_r = {}, {}, {}, {}, {}
 	g.name_ok_r, g.name_no_r, g.yes_r, g.no_r, g.hover_r = {}, {}, {}, {}, {}
 	git_repos_hide()
 }
@@ -226,12 +247,102 @@ git_button :: proc(dl: ^Draw_List, th: ^Theme, right, cy: f32, label: string, mx
 	return r
 }
 
-git_history_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, area: Rect, mx, my: f32, focused, blocked: bool, dt: f32, out_ime: ^[4]f32) -> (anim: bool) {
+git_history_alone :: proc(app: ^App_State) -> bool {
 	g := &g_gh
 	if cwd := diff_view_cwd(); git_text(&g.cwd) != cwd[:min(len(cwd), len(g.cwd.b))] {
 		g^ = {} // a question or a name typed for another repository must not act on this one
 		git_text_set(&g.cwd, cwd)
 	}
+	git_repos_sync(app)
+	return !g.open || g_dc.selected < 0 || git_repos_listing()
+}
+
+git_history_draw_alone :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, pane: Rect, mx, my: f32, focused, blocked: bool, dt: f32, out_ime: ^[4]f32) -> (anim: bool) {
+	v := &g_dv
+	v.list_r, v.body_r, v.find_btn_r, v.send_r, v.plus_r = {}, {}, {}, {}, {}
+	v.layout_r, v.filter_r = {}, {}
+	tb := Rect{pane.x, pane.y, pane.w, DIFF_TOOLBAR_H}
+	_ = dv_draw_mode_tabs(dl, th, v, tb, mx, my, blocked, 0, false)
+	v.refresh_r = Rect{pane.x + pane.w - 38, tb.y + (tb.h - 26) * 0.5, 26, 26}
+	if diff_commits_loading() {
+		draw_matrix_loader(dl, v.refresh_r.x + 13, v.refresh_r.y + 13, app.elapsed_sec, th.text_muted)
+		anim = true
+	} else {
+		hov := !blocked && rect_contains(v.refresh_r, mx, my)
+		if hov do draw_rect(dl, v.refresh_r, th.hover_fill, 7)
+		draw_ui_icon(dl, .Refresh_Cw_01, v.refresh_r.x + 13, v.refresh_r.y + 13, 13, hov ? th.text : th.text_muted)
+		tip_hov(hov, v.refresh_r, tip_tr(.Tip_Refresh))
+	}
+	draw_rect(dl, Rect{tb.x, tb.y + tb.h - 1, tb.w, 1}, th.border)
+	foot := diff_git_bar_height(diff_view_tid())
+	anim |= git_history_draw(dl, th, app, Rect{pane.x, pane.y + tb.h, pane.w, max(0, pane.h - tb.h - foot)}, mx, my, focused, blocked, dt, out_ime)
+	if foot > 0 do anim |= diff_git_draw_bar(dl, th, app, Rect{pane.x, pane.y + pane.h - foot, pane.w, foot}, diff_view_tid(), mx, my, focused, blocked, out_ime)
+	else do g_dga.bar_r = {}
+	return
+}
+
+git_history_draw_head :: proc(dl: ^Draw_List, th: ^Theme, area: Rect, mx, my: f32, blocked, over: bool /* the graph is not beside the code */, dt: f32) -> (height: f32, moving: bool) {
+	g := &g_gh
+	if g_dc.log == nil || g_dc.log.hist == nil || g_dc.selected < 0 || g_dc.selected >= len(g_dc.log.commits) || area.h < 60 do return
+	h, i := g_dc.log.hist, g_dc.selected
+	c := &g_dc.log.commits[i]
+	x := area.x + 14
+	g.close_r = over ? Rect{area.x + 6, area.y + 7, 26, 26} : Rect{area.x + area.w - 38, area.y + 7, 26, 26}
+	if over do x += 22
+	w := (over ? area.x + area.w - 14 : g.close_r.x - 8) - x
+	hov := !blocked && rect_contains(g.close_r, mx, my)
+	if hov do draw_rect(dl, g.close_r, th.hover_fill, 7)
+	draw_ui_icon(dl, over ? .Chevron_Left : .X_Close, g.close_r.x + 13, g.close_r.y + 13, 13, hov ? th.text : th.text_muted)
+	tip_hov(hov, g.close_r, "Back to the graph", "esc")
+
+	y := area.y + 10
+	lines: [200]Wrapped_Line
+	n := wrap_text_lines(c.subject, w, 13.5, .Medium, lines[:3])
+	for l, k in lines[:n] {
+		draw_text_ellipsized(dl, k == 2 ? c.subject[l.start:] : c.subject[l.start:l.end], x, Rect{x, y, w, 20}, w, 13.5, th.text, .Medium)
+		y += 20
+	}
+	when_ := i < len(h.dates) ? h.dates[i] : c.rel_date
+	draw_text_ellipsized(dl, fmt.tprintf("%s · %s · %s", c.author, when_, c.short_hash), x, Rect{x, y, w, 18}, w, 12.0, th.text_muted, .Regular)
+	y += 18
+	if i < len(h.bodies) && len(h.bodies[i]) > 0 && area.h > 240 {
+		LINE :: f32(18)
+		body := h.bodies[i]
+		n = wrap_text_lines(body, w, 12.5, .Regular, lines[:])
+		y += 6
+		r := Rect{x, y, w, f32(min(n, 3)) * LINE}
+		if g.whole {
+			r.h = min(f32(n) * LINE, math.floor(area.h * 0.45))
+			g.text_r = r
+			g.text.content_h = f32(n) * LINE
+			scroll_area_clamp(&g.text, r.h)
+			moving |= scroll_area_step(&g.text, r.h, dt)
+		}
+		from := g.whole ? scroll_shown(&g.text) : 0
+		old := clip_push(dl, r)
+		for l, k in lines[:g.whole ? n : min(n, 3)] {
+			ly := y + f32(k) * LINE - from
+			if ly > r.y - LINE && ly < r.y + r.h do draw_text_ellipsized(dl, body[l.start:l.end], x, Rect{x, ly, w, LINE}, w, 12.5, th.text_secondary, .Regular)
+		}
+		dl.clip = old
+		if g.whole do moving |= draw_overlay_scrollbar(dl, r, &g.text, mx, my, th, dt)
+		y += r.h
+		if n > 3 {
+			lbl := g.whole ? "Show less" : "Show more"
+			g.more_r = Rect{x - 6, y + 1, measure_text(lbl, 12.0, .Regular) + 12, 20}
+			mhov := !blocked && rect_contains(g.more_r, mx, my)
+			if mhov do draw_rect(dl, g.more_r, th.hover_fill, 6)
+			draw_text_center(dl, lbl, g.more_r, 12.0, mhov ? th.text : th.text_muted, .Regular)
+			y += 21
+		}
+	}
+	y += 9
+	draw_rect(dl, Rect{area.x, y, area.w, 1}, th.border)
+	return y + 1 - area.y, moving
+}
+
+git_history_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, area: Rect, mx, my: f32, focused, blocked: bool, dt: f32, out_ime: ^[4]f32) -> (anim: bool) {
+	g := &g_gh
 	g.area = area
 	g_dc.list_r = {}
 	if shown, moving := git_repos_draw(dl, th, app, area, mx, my, blocked, dt); shown do return moving
@@ -246,40 +357,48 @@ git_history_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, area: Rect
 	if h == nil do return true
 	old := clip_push(dl, area)
 	defer dl.clip = old
-	y := area.y
-	if g.naming != .None do git_draw_naming(dl, th, Rect{area.x, y, area.w, GIT_BAR_H}, mx, my, focused, blocked, out_ime)
-	else do git_draw_bar(dl, th, h, Rect{area.x, y, area.w, GIT_BAR_H}, mx, my, blocked)
-	y += GIT_BAR_H
-	y += git_draw_strip(dl, th, h, Rect{area.x, y, area.w, GIT_BAR_H}, mx, my, blocked)
+	r := area
+	if area.w >= GIT_SIDE_FROM {
+		if g.branches do git_show_branches(false)
+		g.find.ext = g.find_store[:]
+		git_draw_find(dl, th, Rect{r.x, r.y, GIT_SIDE_W, GIT_BAR_H}, "New", mx, my, focused, blocked, out_ime)
+		draw_rect(dl, Rect{r.x, r.y + GIT_BAR_H - 1, GIT_SIDE_W, 1}, th.border)
+		g.side_r = Rect{r.x, r.y + GIT_BAR_H, GIT_SIDE_W, r.h - GIT_BAR_H}
+		anim |= git_draw_branches(dl, th, app, h, &g.side, g.side_r, mx, my, blocked, dt)
+		draw_rect(dl, Rect{r.x + GIT_SIDE_W, r.y, 1, r.h}, th.border)
+		r.x += GIT_SIDE_W + 1
+		r.w -= GIT_SIDE_W + 1
+	}
+	g.bar_r = Rect{r.x, r.y, r.w, GIT_BAR_H}
+	if g.naming != .None do git_draw_naming(dl, th, g.bar_r, mx, my, focused, blocked, out_ime)
+	else do git_draw_bar(dl, th, h, g.bar_r, mx, my, blocked)
+	y := r.y + GIT_BAR_H
+	y += git_draw_strip(dl, th, h, Rect{r.x, y, r.w, GIT_BAR_H}, mx, my, blocked)
 	if g.branches {
-		git_draw_find(dl, th, Rect{area.x, y, area.w, GIT_BAR_H - 4}, mx, my, focused, blocked, out_ime)
+		git_draw_find(dl, th, Rect{r.x, y, r.w, GIT_BAR_H - 4}, "New branch", mx, my, focused, blocked, out_ime)
 		y += GIT_BAR_H - 4
 	}
-	lr := Rect{area.x, y, area.w, max(0, area.y + area.h - y)}
+	lr := Rect{r.x, y, r.w, max(0, r.y + r.h - y)}
 	g_dc.list_r = lr
-	rows := g.branches ? git_rows(h) : nil
+	if g.branches do return git_draw_branches(dl, th, app, h, &g_dc.scroll, lr, mx, my, blocked, dt) || anim
+
 	first_row := git_changes_shown() ? 1 : 0
-	count := g.branches ? len(rows) : len(h.nodes) + first_row
-	if !g.branches && len(h.nodes) == 0 do draw_text_center(dl, "No commits yet", Rect{lr.x, lr.y, lr.w, 60}, 12.0, th.text_muted)
+	count := len(h.nodes) + first_row
+	if len(h.nodes) == 0 do draw_text_center(dl, len(g_dc.log.err) > 0 ? g_dc.log.err : "No commits yet", Rect{lr.x, lr.y, lr.w, 60}, 12.0, th.text_muted)
 	sa := &g_dc.scroll
-	sa.content_h = f32(count) * GIT_ROW_H + 8
-	scroll_area_clamp(sa, lr.h)
-	anim |= scroll_area_step(sa, lr.h, dt)
-	lold := clip_push(dl, lr)
-	hov_list := !blocked && rect_contains(lr, mx, my)
-	first := max(0, int(scroll_shown(sa) / GIT_ROW_H) - 1)
-	last := min(count, first + int(lr.h / GIT_ROW_H) + 3)
 	graph_w := git_graph_width(h, lr.w)
+	first, last, moving := git_rows_shown(sa, lr, count, dt)
+	lold := clip_push(dl, lr)
 	for i in first ..< last {
-		r := Rect{lr.x, lr.y + 4 + f32(i) * GIT_ROW_H - scroll_shown(sa), lr.w, GIT_ROW_H}
-		hov := hov_list && rect_contains(r, mx, my)
-		if g.branches do git_draw_branch_row(dl, th, app, h, rows[i], r, mx, my, hov)
-		else if i < first_row do git_draw_changes_row(dl, th, h, r, graph_w, hov)
-		else do git_draw_commit_row(dl, th, app, h, i - first_row, r, graph_w, hov)
+		rr := git_row_rect(sa, lr, i)
+		hov := !blocked && rect_contains(lr, mx, my) && rect_contains(rr, mx, my)
+		if i < first_row do git_draw_changes_row(dl, th, h, rr, graph_w, hov)
+		else do git_draw_commit_row(dl, th, app, h, i - first_row, rr, graph_w, hov)
 	}
 	dl.clip = lold
+	anim |= moving
 	anim |= draw_overlay_scrollbar(dl, lr, sa, mx, my, th, dt)
-	if !g.branches && h.more && last == count && !diff_commits_loading() {
+	if h.more && last == count && !diff_commits_loading() {
 		limit, ref := git_history_wanted()
 		if limit <= len(h.nodes) { // the end is in sight: read further back
 			git_history_want(limit + GIT_HISTORY_STEP, ref)
@@ -287,6 +406,34 @@ git_history_draw :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, area: Rect
 		}
 	}
 	return
+}
+
+@(private = "file")
+git_rows_shown :: proc(sa: ^Scroll_Area, lr: Rect, count: int, dt: f32) -> (first, last: int, moving: bool) {
+	sa.content_h = f32(count) * GIT_ROW_H + 8
+	scroll_area_clamp(sa, lr.h)
+	moving = scroll_area_step(sa, lr.h, dt)
+	first = max(0, int(scroll_shown(sa) / GIT_ROW_H) - 1)
+	last = min(count, first + int(lr.h / GIT_ROW_H) + 3)
+	return
+}
+
+@(private = "file")
+git_row_rect :: proc(sa: ^Scroll_Area, lr: Rect, i: int) -> Rect {
+	return Rect{lr.x, lr.y + 4 + f32(i) * GIT_ROW_H - scroll_shown(sa), lr.w, GIT_ROW_H}
+}
+
+@(private = "file")
+git_draw_branches :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, h: ^Git_History, sa: ^Scroll_Area, lr: Rect, mx, my: f32, blocked: bool, dt: f32) -> bool {
+	rows := git_rows(h)
+	first, last, moving := git_rows_shown(sa, lr, len(rows), dt)
+	old := clip_push(dl, lr)
+	for i in first ..< last {
+		r := git_row_rect(sa, lr, i)
+		git_draw_branch_row(dl, th, app, h, rows[i], r, mx, my, !blocked && rect_contains(lr, mx, my) && rect_contains(r, mx, my))
+	}
+	dl.clip = old
+	return draw_overlay_scrollbar(dl, lr, sa, mx, my, th, dt) || moving
 }
 
 @(private = "file")
@@ -312,12 +459,14 @@ git_draw_bar :: proc(dl: ^Draw_List, th: ^Theme, h: ^Git_History, r: Rect, mx, m
 	left := r.x + git_repos_draw_back(dl, th, r, mx, my, blocked)
 	w := min(measure_text(name, 12.5, .Medium) + 46, right - left - 14)
 	g.branch_r = Rect{left + 6, cy - 13, w, 26}
+	column := g.side_r.w > 0
+	if column do g.branch_r.w -= 18
 	hov := !blocked && rect_contains(g.branch_r, mx, my)
 	if hov || g.branches do draw_rect(dl, g.branch_r, g.branches ? th.active_fill : th.hover_fill, 7)
 	draw_ui_icon(dl, .Git_Branch_02, g.branch_r.x + 14, cy, 13, th.text_secondary)
 	draw_text_ellipsized(dl, name, g.branch_r.x + 26, g.branch_r, w - 44, 12.5, th.text, .Medium)
-	draw_ui_icon(dl, g.branches ? .Chevron_Up : .Chevron_Down, g.branch_r.x + w - 11, cy, 11, th.text_muted)
-	tip_hov(hov, g.branch_r, g.branches ? "Back to the graph" : "Branches and stashes")
+	if !column do draw_ui_icon(dl, g.branches ? .Chevron_Up : .Chevron_Down, g.branch_r.x + w - 11, cy, 11, th.text_muted)
+	tip_hov(hov, g.branch_r, column ? "Show its last commit" : g.branches ? "Back to the graph" : "Branches and stashes")
 	draw_rect(dl, Rect{r.x, r.y + r.h - 1, r.w, 1}, th.border)
 }
 
@@ -336,10 +485,11 @@ git_draw_naming :: proc(dl: ^Draw_List, th: ^Theme, r: Rect, mx, my: f32, focuse
 }
 
 @(private = "file")
-git_draw_find :: proc(dl: ^Draw_List, th: ^Theme, r: Rect, mx, my: f32, focused, blocked: bool, out_ime: ^[4]f32) {
+git_draw_find :: proc(dl: ^Draw_List, th: ^Theme, r: Rect, new: string, mx, my: f32, focused, blocked: bool, out_ime: ^[4]f32) {
 	g := &g_gh
-	cy := r.y + r.h * 0.5 + 2
-	g.new_r = g.naming == .None && g_dga.busy_op == .None ? git_button(dl, th, r.x + r.w - 10, cy, "New branch", mx, my, blocked) : Rect{}
+	cy := r.y + r.h * 0.5
+	g.new_r = g.naming == .None && g_dga.busy_op == .None ? git_button(dl, th, r.x + r.w - 10, cy, new, mx, my, blocked) : Rect{}
+	if g.new_r.w > 0 do tip_hov(!blocked && rect_contains(g.new_r, mx, my), g.new_r, "New branch")
 	right := g.new_r.w > 0 ? g.new_r.x - 8 : r.x + r.w - 10
 	g.find_r = Rect{r.x + 8, cy - 13, max(40, right - r.x - 8), 26}
 	on := g.find_on && focused
@@ -454,7 +604,7 @@ git_draw_commit_row :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, h: ^Git
 	node := h.nodes[i]
 	cy := r.y + r.h * 0.5
 	bg := Rect{r.x + 4, r.y + 1, r.w - 8, r.h - 2}
-	sel := i == g_dc.selected
+	sel := i == g_dc.selected && (g_gh.open || g_gh.marked)
 	if sel do draw_rect(dl, bg, th.active_fill, 6)
 	else if hov do draw_rect(dl, bg, th.hover_fill, 6)
 
@@ -483,7 +633,11 @@ git_draw_commit_row :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, h: ^Git
 		right -= 114
 	}
 	tx = git_draw_chips(dl, th, h, c.hash, node.color, tx, tx + (right - tx) * 0.55, r)
-	draw_text_ellipsized(dl, c.subject, tx, r, max(0, right - tx), 12.5, sel || i == h.head_row ? th.text : th.text_secondary, .Regular)
+	tx += draw_text_ellipsized(dl, c.subject, tx, r, max(0, right - tx), 12.5, sel || i == h.head_row ? th.text : th.text_secondary, .Regular) + 10
+	if body := h.bodies[i]; r.w > 480 && right - tx > 60 && len(body) > 0 {
+		if nl := strings.index_byte(body, '\n'); nl >= 0 do body = body[:nl]
+		if !git_trailer(body) do draw_text_ellipsized(dl, body, tx, r, right - tx, 12.5, Color{th.text_muted[0], th.text_muted[1], th.text_muted[2], th.text_muted[3] * 0.7}, .Regular)
+	}
 	if hov && r.w <= 480 do tip_hov(true, bg, fmt.tprintf("%s, %s", c.author, c.rel_date), "", i)
 }
 
@@ -564,7 +718,7 @@ git_draw_branch_row :: proc(dl: ^Draw_List, th: ^Theme, app: ^App_State, h: ^Git
 			right -= 34
 		}
 		draw_ui_icon(dl, .Archive, r.x + 20, cy, 12, th.text_muted)
-		draw_text_ellipsized(dl, s.subject, r.x + 32, r, right - r.x - 32, 12.5, s.row == g_dc.selected ? th.text : th.text_secondary, .Regular)
+		draw_text_ellipsized(dl, s.subject, r.x + 32, r, right - r.x - 32, 12.5, s.row == g_dc.selected && (g.open || g.marked) ? th.text : th.text_secondary, .Regular)
 		return
 	}
 	b := &h.refs[row.at]
@@ -604,37 +758,102 @@ git_show_branches :: proc(on: bool) {
 	if on do g_dc.scroll.offset = 0
 }
 
+// The row under the pointer, and whether it is one of the branches. -1 = none.
 @(private = "file")
-git_row_at :: proc(y: f32) -> int {
-	return int((y - g_dc.list_r.y - 4 + scroll_shown(&g_dc.scroll)) / GIT_ROW_H)
+git_row_at :: proc(x, y: f32) -> (i: int, branch: bool) {
+	g := &g_gh
+	branch = rect_contains(g.side_r, x, y)
+	if !branch && !rect_contains(g_dc.list_r, x, y) do return -1, false
+	at := y - 4 + (branch ? scroll_shown(&g.side) - g.side_r.y : scroll_shown(&g_dc.scroll) - g_dc.list_r.y)
+	return at < 0 ? -1 : int(at / GIT_ROW_H), branch || g.branches
+}
+
+@(private = "file")
+git_open_commit :: proc(row: int) {
+	g := &g_gh
+	if g.open && row == g_dc.selected { // pressed again: the graph takes the room back
+		git_close_code()
+		return
+	}
+	diff_commits_select(row)
+	g.open, g.marked, g.whole, g.turned = true, true, false, true
+	g.text.offset = 0
+}
+
+// Nothing of the code keeps the keys once it is off the screen.
+@(private = "file")
+git_close_code :: proc() {
+	g_gh.open, g_gh.turned = false, true
+	diff_find_close(&g_df)
+	g_dv.sel, g_dv.editing, g_dv.confirm_kind = {}, false, .None
+	g_dv.dirty = true
+}
+
+// diff_view_event: the wheel and the scrollbars of the column of branches and of the message.
+git_history_pointer :: proc(ev: Event) -> bool {
+	g := &g_gh
+	if !git_history_shown() do return false
+	areas := [2]^Scroll_Area{&g.side, &g.text}
+	for r, i in ([2]Rect{g.side_r, g.text_r}) {
+		sa := areas[i]
+		#partial switch ev.kind {
+		case .Scroll:
+			if r.w == 0 || !rect_contains(r, ev.x, ev.y) do continue
+			scroll_area_wheel(sa, ev.dy, r.h, ev.phase)
+			return true
+		case .Mouse_Move:
+			if !sa.dragging do continue
+			_ = scroll_area_pointer_move(sa, r, ev.y)
+			return true
+		case .Mouse_Up:
+			if !sa.dragging do continue
+			scroll_area_pointer_up(sa)
+			return true
+		}
+	}
+	// The code is not on screen: the wheel beside the graph must not move it.
+	return ev.kind == .Scroll && !g.open && rect_contains(g_dv.pane_r, ev.x, ev.y) && !rect_contains(g_dc.list_r, ev.x, ev.y)
 }
 
 // Brings commit `row` of the history into view, and shows its diff.
 @(private = "file")
 git_reveal :: proc(row: int) {
 	diff_commits_select(row)
+	g_gh.marked = true
 	at := f32(row + (git_changes_shown() ? 1 : 0)) * GIT_ROW_H
 	sa := &g_dc.scroll
 	if at < sa.offset || at + GIT_ROW_H > sa.offset + g_dc.list_r.h do sa.offset = max(0, at - g_dc.list_r.h * 0.4)
 }
 
 // diff_view_event, a press in the pane. True when the tab took it.
-git_history_press :: proc(app: ^App_State, x, y: f32) -> bool {
+git_history_press :: proc(app: ^App_State, x, y: f32, count: int) -> bool {
 	g := &g_gh
+	if count > 1 && g.turned do return true
+	g.turned = false
+	hit :: proc(r: Rect, x, y: f32) -> bool {return r.w > 0 && rect_contains(r, x, y)}
+	if git_history_shown() && hit(g.close_r, x, y) {
+		git_close_code()
+		return true
+	}
+	if git_history_shown() && g.text_r.w > 0 && scroll_area_pointer_down(&g.text, g.text_r, x, y) do return true
+	if git_history_shown() && hit(g.more_r, x, y) {
+		g.whole = !g.whole
+		return true
+	}
 	if !git_history_shown() || !rect_contains(g.area, x, y) {
 		g.find_on, g.naming = false, .None
 		return false
 	}
 	if g_dc.list_r.w > 0 && scroll_area_pointer_down(&g_dc.scroll, g_dc.list_r, x, y) do return true
+	if g.side_r.w > 0 && scroll_area_pointer_down(&g.side, g.side_r, x, y) do return true
 	if g.naming == .None && git_repos_press(x, y) do return true
 	h := git_history_of()
 	if h == nil do return true
-	hit :: proc(r: Rect, x, y: f32) -> bool {return r.w > 0 && rect_contains(r, x, y)}
 	g_df.focused = false
 	if g_dga.mode != .None do diff_git_cancel_input()
 	if g.naming != .None {
 		if hit(g.name_ok_r, x, y) do git_name_done(app)
-		else if hit(g.name_no_r, x, y) || !rect_contains(Rect{g.area.x, g.area.y, g.area.w, GIT_BAR_H}, x, y) do g.naming = .None
+		else if hit(g.name_no_r, x, y) || !rect_contains(g.bar_r, x, y) do g.naming = .None
 		return true
 	}
 	g.find_on = hit(g.find_r, x, y)
@@ -652,26 +871,26 @@ git_history_press :: proc(app: ^App_State, x, y: f32) -> bool {
 		if g.ask != .None do g.ask = .None
 		else do git_ask(.Abort, "", fmt.tprint(h.pending), git_here(h))
 	case hit(g.branch_r, x, y):
-		git_show_branches(!g.branches)
+		if g.side_r.w == 0 do git_show_branches(!g.branches)
+		else if h.head_row >= 0 do git_reveal(h.head_row)
 	case hit(g.fetch_r, x, y):
 		git_start(app, .Fetch)
 	case hit(g.pull_r, x, y):
 		git_start(app, .Pull)
 	case hit(g.new_r, x, y):
 		git_name_start(.New_Branch, "", git_here(h))
-	case rect_contains(g_dc.list_r, x, y):
-		git_press_row(app, h, git_row_at(y), hit(g.hover_r, x, y))
+	case:
+		if i, branch := git_row_at(x, y); i >= 0 do git_press_row(app, h, i, branch, hit(g.hover_r, x, y))
 	}
 	return true
 }
 
 @(private = "file")
-git_press_row :: proc(app: ^App_State, h: ^Git_History, i: int, button: bool) {
-	if i < 0 do return
-	if !g_gh.branches {
+git_press_row :: proc(app: ^App_State, h: ^Git_History, i: int, branch, button: bool) {
+	if !branch {
 		first := git_changes_shown() ? 1 : 0
 		if i < first do diff_view_set_scope(.Uncommitted)
-		else if i - first < len(h.nodes) do diff_commits_select(i - first)
+		else if i - first < len(h.nodes) do git_open_commit(i - first)
 		return
 	}
 	rows := git_rows(h)
@@ -680,7 +899,7 @@ git_press_row :: proc(app: ^App_State, h: ^Git_History, i: int, button: bool) {
 	case .Stash:
 		s := h.stashes[rows[i].at]
 		if button do git_start(app, .Stash_Apply, s.ref, s.hash)
-		else do diff_commits_select(s.row)
+		else do git_open_commit(s.row)
 	case .Branch:
 		r := h.refs[rows[i].at]
 		if button {
@@ -695,6 +914,7 @@ git_press_row :: proc(app: ^App_State, h: ^Git_History, i: int, button: bool) {
 		// Not in the list yet: read it again with this branch, and stay on its last commit.
 		git_show_ref(r.full)
 		ws_set(g_dc.sel_hash[:], &g_dc.sel_hash_len, r.hash)
+		g_gh.marked = true
 		diff_commits_request(diff_view_cwd())
 	}
 }
@@ -703,18 +923,18 @@ git_press_row :: proc(app: ^App_State, h: ^Git_History, i: int, button: bool) {
 git_history_field :: proc() -> ^Text_Field {
 	if !git_history_shown() || g_gh.area.w == 0 || g_df.focused do return nil
 	if g_gh.naming != .None do return &g_gh.name
-	return g_gh.branches && g_gh.find_on ? &g_gh.find : nil
+	return g_gh.find_on && (g_gh.branches || g_gh.side_r.w > 0) ? &g_gh.find : nil
 }
 
 git_history_key :: proc(app: ^App_State, ev: Event) -> bool {
 	g := &g_gh
 	f := git_history_field()
 	if f == nil {
-		if git_history_shown() && g.branches && ev.kind == .Key_Down && ev.key == .Escape {
+		if git_history_shown() && g.branches && g.area.w > 0 && !g_df.open && !g_dv.editing && ev.kind == .Key_Down && ev.key == .Escape {
 			git_show_branches(false)
 			return true
 		}
-		return false
+		return git_graph_key(app, ev)
 	}
 	if ev.kind == .Key_Down {
 		if (ev.mods & MOD_CMD) != 0 do return false // ⌘C, ⌘V… go through edit_commands.odin
@@ -722,7 +942,10 @@ git_history_key :: proc(app: ^App_State, ev: Event) -> bool {
 		case .Escape:
 			if g.naming != .None do g.naming = .None
 			else if f.len > 0 do field_clear(f)
-			else do git_show_branches(false)
+			else {
+				git_show_branches(false)
+				g.find_on = false
+			}
 			return true
 		case .Enter:
 			if g.naming != .None do git_name_done(app)
@@ -730,7 +953,37 @@ git_history_key :: proc(app: ^App_State, ev: Event) -> bool {
 		}
 	}
 	_ = field_handle_event(f, ev)
-	if f == &g.find do g_dc.scroll.offset = 0
+	if f == &g.find do (g.branches ? &g_dc.scroll : &g.side).offset = 0
+	return true
+}
+
+@(private = "file")
+git_graph_key :: proc(app: ^App_State, ev: Event) -> bool {
+	g := &g_gh
+	if !git_history_shown() || g_dga.mode != .None do return false
+	down := ev.kind == .Key_Down
+	cmd := (ev.mods & MOD_CMD) != 0
+	if g.open && !git_repos_listing() {
+		// What the diff has open closes first.
+		if !down || ev.key != .Escape || g_df.open || g_dv.editing || g_dv.sel.active || g_dv.confirm_kind != .None do return false
+		git_close_code()
+		return true
+	}
+	if down && cmd && ev.key == .F && g.side_r.w > 0 { // there is no code to look into
+		g.find_on = true
+		return true
+	}
+	if cmd do return down && (ev.key == .F || ev.key == .G || ev.key == .A || ev.key == .C || ev.key == .X)
+	h := git_history_of()
+	if !down || h == nil || len(h.nodes) == 0 || g.branches do return true
+	#partial switch ev.key {
+	case .Up, .Down:
+		row := max(0, h.head_row)
+		if g.marked && g_dc.selected < len(h.nodes) do row = clamp(g_dc.selected + (ev.key == .Down ? 1 : -1), 0, len(h.nodes) - 1)
+		git_reveal(row)
+	case .Enter:
+		if g.marked do git_open_commit(g_dc.selected)
+	}
 	return true
 }
 
@@ -803,13 +1056,14 @@ git_here :: proc(h: ^Git_History) -> string {return h.cur >= 0 ? h.refs[h.cur].f
 git_ctx_target :: proc(app: ^App_State, x, y: f32) -> bool {
 	g := &g_gh
 	h := git_history_of()
-	if h == nil || app.beh.overlay_count > 0 || !git_history_shown() || !g_dv.drawn || !rect_contains(g_dc.list_r, x, y) do return false
+	if h == nil || app.beh.overlay_count > 0 || !git_history_shown() || !g_dv.drawn do return false
 	if di := diff_agent_idx(app); di < 0 || !is_agent_visible(app, di) do return false
 	on: Git_Menu_On
-	i := git_row_at(y)
-	if g.branches {
+	i, branch := git_row_at(x, y)
+	if i < 0 do return false
+	if branch {
 		rows := git_rows(h)
-		if i < 0 || i >= len(rows) do return false
+		if i >= len(rows) do return false
 		#partial switch rows[i].kind {
 		case .Branch:
 			on = .Branch
@@ -824,13 +1078,14 @@ git_ctx_target :: proc(app: ^App_State, x, y: f32) -> bool {
 		}
 	} else {
 		first := git_changes_shown() ? 1 : 0
-		if i < 0 || i - first >= len(h.nodes) do return false
+		if i - first >= len(h.nodes) do return false
 		if i < first {
 			on = .Changes
 		} else {
 			on = .Commit
 			git_text_set(&g.menu_hash, g_dc.log.commits[i - first].hash)
 			diff_commits_select(i - first)
+			g.marked = true
 		}
 	}
 	git_text_set(&g.menu_at, git_here(h))
@@ -926,7 +1181,10 @@ git_ctx_act :: proc(app: ^App_State, act: Git_Act) {
 // ── For the tests ────────────────────────────────────────────────────────────
 
 git_name_of_head :: proc(h: ^Git_History) -> string {return h != nil && h.cur >= 0 ? h.refs[h.cur].name : ""}
-git_bar_y :: proc() -> f32 {return g_gh.area.y + GIT_BAR_H * 0.5}
+git_bar_at :: proc() -> (x, y: f32) {return g_gh.bar_r.x, g_gh.bar_r.y + GIT_BAR_H * 0.5}
+git_more_at :: proc() -> Rect {return g_gh.more_r}
+git_side :: proc() -> Rect {return g_gh.side_r}
+git_code_open :: proc() -> bool {return g_gh.open}
 git_yes_at :: proc() -> (x, y: f32) {return g_gh.yes_r.x + 8, g_gh.yes_r.y + 8}
 git_row_name :: proc(h: ^Git_History, i: int) -> (name: string, ok: bool) {
 	rows := git_rows(h)
