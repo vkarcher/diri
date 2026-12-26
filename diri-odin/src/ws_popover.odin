@@ -229,7 +229,7 @@ ws_pop_draw_button :: proc(dl: ^Draw_List, app: ^App_State, r: Rect, hov, open: 
 	icon := UI_Icon.Folder
 	tip := WS_POP_TIP_FOLDER[app.locale]
 	if p.plan.git {
-		icon = .Git_Branch_02
+		if !git_tool_on(app) do icon = .Git_Branch_02 // else the button before it has it
 		tip = tr(app.locale, .Tip_Workspace)
 	} else if p.plan.host {
 		icon = .Server

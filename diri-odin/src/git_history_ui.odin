@@ -1,6 +1,7 @@
 package diri
 
 import "core:fmt"
+import "core:hash"
 import "core:math"
 import "core:os"
 import "core:strings"
@@ -144,11 +145,16 @@ GIT_OPEN_LABEL := [Locale]string {
 	.ZH = "Git 历史与分支",
 }
 
+@(private = "file")
+git_session_local :: proc(app: ^App_State, idx: int) -> bool {
+	if idx < 0 || idx >= app.agent_count do return false
+	a := &app.agents[idx]
+	return (row_kind(a) == .Chat || row_kind(a) == .Terminal) && len(remote_agent_host(a)) == 0
+}
+
 // The local folder session `idx` is in: under git, or perhaps holding repositories (git_repos.odin).
 git_session_dir :: proc(app: ^App_State, idx: int) -> string {
-	if idx < 0 || idx >= app.agent_count do return ""
-	a := &app.agents[idx]
-	if (row_kind(a) != .Chat && row_kind(a) != .Terminal) || len(remote_agent_host(a)) > 0 do return ""
+	if !git_session_local(app, idx) do return ""
 	was := app.active_agent
 	app.active_agent = idx
 	dir, _ := prt_thread_location(app)
@@ -186,6 +192,47 @@ git_history_open :: proc(app: ^App_State, idx: int) {
 	if di < 0 do return
 	if si, pi := find_split_for_agent(app, di); si >= 0 do split_remove_pane(app, si, pi)
 	select_agent(app, diff_agent_idx(app))
+}
+
+@(private = "file") g_term_dir: u64
+
+// True once when the terminal on screen is in another folder than at the last call: its branch is read again.
+git_term_moved :: proc(app: ^App_State) -> bool {
+	if row_kind(&app.agents[app.active_agent]) != .Terminal do return false
+	was := g_term_dir
+	g_term_dir = hash.fnv64a(transmute([]u8)active_session_cwd(app))
+	return g_term_dir != was
+}
+
+// ── The toolbar's button ─────────────────────────────────────────────────────
+
+// Asked each frame, so nothing is read from the disk (git_session_dir does).
+git_tool_on :: proc(app: ^App_State) -> bool {
+	return git_session_local(app, app.active_agent) && len(strings.trim_right(active_session_cwd(app), "/")) > 0
+}
+
+// Before the workspace control `ws`, whose branch name then reads as its label.
+git_tool_rect :: proc(app: ^App_State, ws: Rect) -> Rect {
+	if ws.w <= 0 || !git_tool_on(app) do return {}
+	return Rect{ws.x - TOOLBAR_BTN, ws.y + (ws.h - TOOLBAR_BTN) * 0.5, TOOLBAR_BTN, TOOLBAR_BTN}
+}
+
+// Returns where the session's title must stop.
+git_tool_draw :: proc(dl: ^Draw_List, app: ^App_State, ws: Rect, th: ^Theme, mx, my: f32, blocked: bool) -> f32 {
+	r := git_tool_rect(app, ws)
+	if r.w <= 0 do return ws.x - 10
+	hov := !blocked && rect_contains(r, mx, my)
+	if hov do draw_rect(dl, r, th.hover_fill, 7)
+	draw_ui_icon(dl, .Git_Branch_02, r.x + r.w * 0.5, r.y + r.h * 0.5, 14, hov ? th.text : th.text_muted)
+	tip_hov(hov, r, GIT_OPEN_LABEL[app.locale])
+	return r.x - 6
+}
+
+git_tool_press :: proc(app: ^App_State, ws: Rect, x, y: f32) -> bool {
+	r := git_tool_rect(app, ws)
+	if r.w <= 0 || !rect_contains(r, x, y) do return false
+	git_history_open(app, app.active_agent)
+	return true
 }
 
 // Shows `full` in the graph too, though it is neither local nor followed by a local branch.

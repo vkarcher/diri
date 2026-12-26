@@ -6510,6 +6510,7 @@ app_frame :: proc "c" (
 
 			// 4. Workspace clicks
 			if privacy_toolbar_click(ev.x, ev.y) do continue // privacy_mode.odin: quiet toolbar pill turns Privacy Mode off
+			if ws_btn_on && git_tool_press(&g_app, ws_btn_r, ev.x, ev.y) do continue // git_history_ui.odin
 			if hp := split_header_at(&g_app, active_si, ev.x, ev.y, hdr_h); (hp < 0 || !g_app.split_vis.pane_folded[hp]) && bc_handle_click(&g_app, active_si, is_home, ev.x, ev.y) do continue // pane breadcrumbs (breadcrumb.odin)
 			titlebar_bottom := max(44.0, sheet.y + hdr_h)
 			if active_si >= 0 {
@@ -7306,7 +7307,7 @@ app_frame :: proc "c" (
 					if is_foc && ws_btn_on {
 						ws_open := behavior_is_open(&g_app.beh, ID_WORKSPACE_POPOVER)
 						toolbar_draw_branch(&dl, &g_app, ws_btn_r, !blocked && rect_contains(ws_btn_r, mx, my), ws_open, ws_art_count, &th)
-						bc_right = ws_btn_r.x - 10.0
+						bc_right = git_tool_draw(&dl, &g_app, ws_btn_r, &th, mx, my, blocked) // git_history_ui.odin
 					}
 					if pr.y <= sheet.y + 0.5 && pr.x + pr.w >= sheet.x + sheet.w - 0.5 do bc_right = update_note_toolbar_room(&g_app, bc_x, bc_right, hdr_cy, row_kind(pa) == .Diff ? 400 : 160) // update_ready.odin
 					if row_kind(pa) == .Diff do bc_right = diff_view_draw_header(&dl, &th, bc_right, pr.y, hdr_h, mx, my, blocked) - 8.0
@@ -7482,7 +7483,7 @@ app_frame :: proc "c" (
 				if is_foc && ws_btn_on {
 					ws_open := behavior_is_open(&g_app.beh, ID_WORKSPACE_POPOVER)
 					toolbar_draw_branch(&dl, &g_app, ws_btn_r, !blocked && rect_contains(ws_btn_r, mx, my), ws_open, ws_art_count, &th)
-					bc_right = ws_btn_r.x - 10.0
+					bc_right = git_tool_draw(&dl, &g_app, ws_btn_r, &th, mx, my, blocked) // git_history_ui.odin
 				}
 				if pr.y <= sheet.y + 0.5 && pr.x + pr.w >= sheet.x + sheet.w - 0.5 do bc_right = update_note_toolbar_room(&g_app, bc_x, bc_right, hdr_cy, 160) // update_ready.odin
 				anim |= toolbar_pane_header(&dl, &g_app, pi, ai, bc_x, bc_right, pr.y, hdr_h, is_foc, false, &th, mx, my, blocked, dt)
@@ -7876,7 +7877,7 @@ app_frame :: proc "c" (
 			if !is_home {
 				a := &g_app.agents[g_app.active_agent]
 				bc_x := toolbar_text_x(sheet.x, sb_toggle_r) // toolbar.odin
-				bc_right := ws_btn_r.w > 0 ? ws_btn_r.x - 10.0 : toolbar_right(chat_sheet, width, sb_toggle_r)
+				bc_right := ws_btn_r.w > 0 ? git_tool_draw(&dl, &g_app, ws_btn_r, &th, mx, my, blocked) : toolbar_right(chat_sheet, width, sb_toggle_r) // git_history_ui.odin
 				bc_right = privacy_toolbar_draw(&dl, &g_app, bc_right, sheet.y, hdr_h, &th, mx, my, blocked) // privacy_mode.odin
 				if !active_no_composer && active_si < 0 {
 					bc_right = cua_computer_draw_header_btn(&dl, &th, active_tid, bc_right, sheet.y, hdr_h, mx, my, blocked, comp_pane_vis)
@@ -8094,7 +8095,7 @@ app_frame :: proc "c" (
 		cursor = .Pointer
 	} else if !blocked && sched_on && rect_contains(sheet, mx, my) && !rect_contains(sb_toggle_r, mx, my) {
 		cursor = sched_page_cursor(&g_app, mx, my)
-	} else if !blocked && (privacy_toolbar_hover(mx, my) || composer_secrets_hover_pointer(mx, my) || (!active_no_composer && composer_quotes_button_hovered(mx, my))) {
+	} else if !blocked && (privacy_toolbar_hover(mx, my) || (ws_btn_on && rect_contains(git_tool_rect(&g_app, ws_btn_r), mx, my)) || composer_secrets_hover_pointer(mx, my) || (!active_no_composer && composer_quotes_button_hovered(mx, my))) {
 		cursor = .Pointer
 	} else if !blocked && bc_pointer_at(&g_app, active_si, is_home, mx, my) {
 		cursor = .Pointer
@@ -9068,6 +9069,7 @@ active_session_cwd :: proc(app: ^App_State) -> string {
 	if row_kind(a) == .Terminal {
 		if ts := app_term_for_agent(app, app.active_agent); ts != nil {
 			if oc := term_osc_cwd(ts); len(oc) > 0 do return oc
+			if ts.tn.cwd_len > 0 do return string(ts.tn.cwd_buf[:ts.tn.cwd_len]) // a shell that announces nothing
 		}
 		if len(row_cwd(a)) > 0 do return row_cwd(a)
 	} else if st := app_store_thread_for_agent(app, app.active_agent); st != nil {
@@ -9134,6 +9136,7 @@ ws_prefetch_tick :: proc(is_home: bool) {
 	if st := app_store_thread_for_agent(&g_app, g_app.active_agent); st != nil {
 		msgs, running = len(st.messages), st.running
 	}
+	if git_term_moved(&g_app) do g_ws_pf_agent_len = 0 // git_history_ui.odin
 	same_agent := id == string(g_ws_pf_agent[:g_ws_pf_agent_len])
 	if same_agent && msgs == g_ws_pf_msgs && running == g_ws_pf_running do return
 	if g_bg_ws_in_flight {

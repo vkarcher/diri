@@ -1819,6 +1819,107 @@ Co-Authored-By: Someone <a@a>"; c "Wait for its answer" login.txt
 	})
 }
 
+// A terminal opened outside any project, then `cd` into a repository: the shell announces nothing, and the
+// menu, the toolbar's button and a new terminal still go to the folder it is in.
+@(test)
+test_fork_git_from_terminal :: proc(t: ^testing.T) {
+	fk_run(t, "git-term", proc(t: ^testing.T) {
+		home := os.get_env("HOME", context.allocator)
+		shell := os.get_env("SHELL", context.allocator)
+		os.set_env("SHELL", "/bin/bash")
+		defer {os.set_env("SHELL", shell); delete(shell); delete(home)}
+		tmp, terr := os.make_directory_temp("", "diri-git-term-*", context.allocator)
+		testing.expect(t, terr == nil)
+		defer {
+			_ = os.remove_all(tmp)
+			delete(tmp)
+		}
+		dir := strings.clone(wtc_realpath(tmp))
+		defer delete(dir)
+		st, _, err, _ := proc_exec({command = {"/bin/sh", "-ec", "git init -q -b main; git -c user.name=Ada -c user.email=a@a -c commit.gpgsign=false commit -q --allow-empty -m Start"}, working_dir = dir}, context.temp_allocator)
+		testing.expectf(t, st.exit_code == 0, "%s", string(err))
+
+		idx := create_terminal_session(&g_app, -1, .Shell, "")
+		if !testing.expect(t, idx >= 0, "a terminal") do return
+		select_agent(&g_app, idx)
+		row := strings.clone(agent_id(&g_app.agents[g_app.active_agent]))
+		defer delete(row)
+		defer close_session_at(&g_app, find_agent_idx_by_id(&g_app, row), false)
+		ts := app_term_for_agent(&g_app, g_app.active_agent)
+		if !testing.expect(t, ts != nil) do return
+		at :: proc(dir: string) -> bool {
+			for _ in 0 ..< 300 {
+				sc_frame()
+				if active_session_cwd(&g_app) == dir do return true
+				time.sleep(20 * time.Millisecond)
+			}
+			return false
+		}
+		// Nothing delivers the end of a background read here: the test does, once `folder` was read.
+		read :: proc(folder: string) -> bool {
+			for _ in 0 ..< 300 {
+				sc_frame()
+				if g_bg_ws_in_flight && string(g_bg_ws_cwd_buf[:g_bg_ws_cwd_len]) == folder && string(g_bg_ws_result.cwd_buf[:g_bg_ws_result.cwd_len]) == folder {
+					bg_ws_inspect_done(nil)
+					return true
+				}
+				time.sleep(20 * time.Millisecond)
+			}
+			return false
+		}
+		g_bg_ws_in_flight = false
+		g_bg_ws_result = {}
+		defer {
+			g_app.ws_inspect, g_ws_cache, g_bg_ws_in_flight = {}, {}, false
+			g_ws_inspect_key_len, g_ws_pf_agent_len = 0, 0
+		}
+		if !testing.expect(t, read(strings.clone(active_session_cwd(&g_app), context.temp_allocator)), "where it started") do return
+		term_write_str(ts, fmt.tprintf("cd '%s'\r", dir))
+		term_fg_note_input(ts)
+		testing.expectf(t, at(dir), "in %s, not %s", dir, active_session_cwd(&g_app))
+		testing.expect_value(t, term_osc_cwd(ts), "")
+		testing.expect(t, read(dir), "its branch is read again")
+		testing.expect(t, toolbar_git(&g_app).bare && toolbar_git(&g_app).branch == "main", "one branch icon, then the name")
+		sc_settle(12)
+		sc_shot("git-term")
+
+		items: [CTX_MENU_MAX]Ctx_Menu_Item
+		g_app.ctx_menu = {target_kind = .Agent, target_idx = g_app.active_agent}
+		found := false
+		for it in items[:build_ctx_menu_items(&g_app, &items)] do found |= it.action == .Git_Act
+		g_app.ctx_menu = {}
+		testing.expect(t, found, "in the session's menu")
+
+		r := fk_git_tool()
+		if !testing.expect(t, r.w > 0, "the toolbar has its button") do return
+		sc_frame(Event{kind = .Mouse_Move, x = r.x + r.w * 0.5, y = r.y + r.h * 0.5})
+		sc_settle(60)
+		sc_shot("git-term-hover")
+		fk_press(r.x + r.w * 0.5, r.y + r.h * 0.5)
+		testing.expect(t, git_history_shown() && diff_view_cwd() == dir, "the History tab, on that folder")
+		testing.expect(t, !git_tool_on(&g_app), "not on the Git page itself")
+		sc_shot("git-term-page")
+
+		// ⌘J: the new terminal starts there too, and in a split the button follows the pane in use.
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, row))
+		side := terminal_open_here(&g_app, true)
+		if !testing.expect(t, side >= 0) do return
+		testing.expect_value(t, row_cwd(&g_app.agents[side]), dir)
+		sc_settle(60)
+		sc_shot("git-term-split")
+		close_session_at(&g_app, side, false)
+	})
+}
+
+// Where the toolbar's git button is, in a window without a split.
+@(private = "file")
+fk_git_tool :: proc() -> Rect {
+	lay := compute_shell_layout(1100, 760, g_app.sidebar_side, g_app.sidebar_width, 1.0, 0.0)
+	cy := toolbar_row_center_y()
+	ws, _ := toolbar_layout(&g_app, lay.sheet_r, 1100, Rect{lay.sheet_r.x + lay.sheet_hdr_x, cy - 14, 28, 28}, cy, -1)
+	return git_tool_rect(&g_app, ws)
+}
+
 // Agent cards: made, started, shown again, changed, moved and removed, with their faces on the sessions.
 @(test)
 test_fork_git_repositories :: proc(t: ^testing.T) {

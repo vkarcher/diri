@@ -60,6 +60,7 @@ Toolbar_Git :: struct {
 	del:    int,
 	pr:     int,
 	failed: bool,
+	bare:   bool, // the git button before it has the icon (git_history_ui.odin)
 }
 
 toolbar_git :: proc(app: ^App_State) -> Toolbar_Git {
@@ -72,6 +73,7 @@ toolbar_git :: proc(app: ^App_State) -> Toolbar_Git {
 		add = wi.additions,
 		del = wi.deletions,
 		pr = wi.has_pr ? wi.pr_number : 0,
+		bare = git_tool_on(app),
 		failed = wi.pr_checks_failed > 0 && (wi.pr_state == .Open || wi.pr_state == .Draft), // history once merged
 	}
 }
@@ -89,12 +91,13 @@ toolbar_git_runs :: proc(dl: ^Draw_List, g: Toolbar_Git, x, cy, max_w: f32, th: 
 	dw := len(d) > 0 ? measure_text(d, TOOLBAR_NUM_PT, .Mono) : 0
 	pw := len(p) > 0 ? measure_text(p, TOOLBAR_NUM_PT, .Mono) : 0
 	nums := (len(a) > 0 ? 8 + aw + 4 + dw : 0) + (len(p) > 0 ? 8 + pw : 0)
-	bw := min(measure_text(g.branch, TOOLBAR_GIT_PT, .Regular), max(24, max_w - 17 - nums))
+	lead: f32 = g.bare ? 0 : 17
+	bw := min(measure_text(g.branch, TOOLBAR_GIT_PT, .Regular), max(24, max_w - lead - nums))
 	if draw {
-		draw_ui_icon(dl, .Git_Branch_02, x + 6, cy, 13.0, th.text_muted)
-		draw_text_ellipsized(dl, g.branch, x + 17, box, bw + 1, TOOLBAR_GIT_PT, th.text_secondary, .Regular)
+		if !g.bare do draw_ui_icon(dl, .Git_Branch_02, x + 6, cy, 13.0, th.text_muted)
+		draw_text_ellipsized(dl, g.branch, x + lead, box, bw + 1, TOOLBAR_GIT_PT, th.text_secondary, .Regular)
 	}
-	cx := x + 17 + bw
+	cx := x + lead + bw
 	if len(a) > 0 {
 		cx += 8
 		if draw do draw_text_ellipsized(dl, a, cx, box, aw + 2, TOOLBAR_NUM_PT, th.status_active, .Mono)
@@ -115,8 +118,9 @@ toolbar_git_runs :: proc(dl: ^Draw_List, g: Toolbar_Git, x, cy, max_w: f32, th: 
 toolbar_branch_rect :: proc(app: ^App_State, right, cy, max_w: f32) -> Rect {
 	if !ws_pop_button_shown(app) do return {}
 	if g := toolbar_git(app); g.ok {
-		w := min(toolbar_git_runs(nil, g, 0, cy, 400, nil, false) + 20, max_w)
-		if w >= 80 do return Rect{right - w, cy - 13, w, 26}
+		whole := toolbar_git_runs(nil, g, 0, cy, 400, nil, false) + 20
+		w := min(whole, max_w)
+		if w >= 80 || (g.bare && w == whole) do return Rect{right - w, cy - 13, w, 26}
 	}
 	return Rect{right - TOOLBAR_BTN, cy - TOOLBAR_BTN * 0.5, TOOLBAR_BTN, TOOLBAR_BTN}
 }
