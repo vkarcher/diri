@@ -34,6 +34,7 @@ fk_clear :: proc() {
 	git_history_reset()
 	card_clear(&g_cards)
 	g_card_form = {}
+	g_proj_fold_all = false
 }
 
 // Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
@@ -1369,6 +1370,78 @@ test_fork_last_project :: proc(t: ^testing.T) {
 		remove(t, 0)
 		sc_shot("no-project")
 		testing.expect(t, g_app.group_count == 0 && g_app.agent_count == 0, "nothing left")
+	})
+}
+
+// A project's rows: under its name, the Changes page last, all put away when it is folded.
+@(test)
+test_fork_project_rows :: proc(t: ^testing.T) {
+	fk_run(t, "fork-project-rows", proc(t: ^testing.T) {
+		g_proj_fold_all = true
+		row_of :: proc(id: string) -> (Rect, bool) {
+			sg := sc_geom()
+			return sidebar_find_agent_rect(&sg, find_agent_idx_by_id(&g_app, id))
+		}
+		sg := sc_geom()
+		h := sg.group_hdr_r[0]
+		r, ok := row_of("s-a")
+		testing.expect(t, ok && r.x == h.x + PROJ_ROW_INSET && r.x + r.w == h.x + h.w, "set in under the name, to the same right edge")
+
+		di := diff_agent_alloc(&g_app, 1)
+		if !testing.expect(t, di >= 0) do return
+		sc_settle(12)
+		d, d_ok := row_of(DIFF_AGENT_ID)
+		last, _ := row_of("s-h")
+		testing.expect(t, d_ok && d.y > last.y, "the page just opened is below the sessions")
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-g"))
+		sc_settle(12)
+		sc_shot("project-rows")
+
+		// A press on the name puts away the open session too; another brings everything back.
+		h = sc_geom().group_hdr_r[1]
+		fk_press(h.x + 60, h.y + h.h * 0.5)
+		testing.expect(t, g_app.groups[1].collapsed)
+		for id in ([]string{"s-g", "s-h", DIFF_AGENT_ID}) {
+			_, shown := row_of(id)
+			testing.expectf(t, !shown, "%s is put away", id)
+		}
+		testing.expect_value(t, sc_geom().sbg.folder_hidden[1], i32(3))
+		sc_frame(Event{kind = .Mouse_Move, x = 700, y = 500})
+		sc_settle(4)
+		sc_shot("project-folded")
+
+		// One that asks something while it is out of sight comes out.
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-h")].needs_attention = true
+		sc_settle(12)
+		_, asks := row_of("s-h")
+		_, open := row_of("s-g")
+		testing.expect(t, asks && !open)
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-h")].needs_attention = false
+		sc_settle(12)
+		h = sc_geom().group_hdr_r[1]
+		fk_press(h.x + 60, h.y + h.h * 0.5)
+		_, back := row_of("s-g")
+		testing.expect(t, back)
+
+		// Going to a session of a folded project unfolds it.
+		fk_press(h.x + 60, h.y + h.h * 0.5)
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-a"))
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-h"))
+		sc_settle(12)
+		_, back = row_of("s-h")
+		testing.expect(t, back && !g_app.groups[1].collapsed)
+
+		// The repository's name alone, unless two projects share it. The stored name keeps its owner.
+		call :: proc(g: int, name: string) {g_app.groups[g].name_len = copy(g_app.groups[g].name_buf[:], name)}
+		call(0, "ada/parser")
+		call(1, "ada/website")
+		proj_names_mark(&g_app)
+		testing.expect_value(t, group_label(&g_app.groups[0], .EN), "parser")
+		testing.expect_value(t, group_full_name(&g_app.groups[0], .EN), "ada/parser")
+		call(1, "bob/parser")
+		proj_names_mark(&g_app)
+		testing.expect_value(t, group_label(&g_app.groups[0], .EN), "ada/parser")
+		testing.expect_value(t, group_label(&g_app.groups[1], .EN), "bob/parser")
 	})
 }
 

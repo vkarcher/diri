@@ -368,7 +368,7 @@ mention_add_thread_candidates :: proc(app: ^App_State, query: string, out: []Men
 			if len(title) == 0 do continue
 			sub := ""
 			if a.group >= 0 && a.group < app.group_count {
-				sub = string(app.groups[a.group].name_buf[:app.groups[a.group].name_len])
+				sub = group_label(&app.groups[a.group], app.locale)
 			}
 			sc := 100
 			if len(q) > 0 {

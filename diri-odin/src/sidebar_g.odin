@@ -73,6 +73,7 @@ Sidebar_G_State :: struct {
 	sort_key:      [MAX_AGENTS]i64, // latest user message (send) time, newest first
 	top_key:       [MAX_AGENTS]i64, // where it lists: that, or when it was opened again
 	play:          [MAX_AGENTS]bool, // at work or with news: a folded project still lists it
+	news:          [MAX_AGENTS]bool, // project_rows.odin: with news only
 	kids_n:        [MAX_AGENTS]i16, // helpers a folded row puts away
 	woke:          [MAX_AGENTS]bool,
 	snoozed_until: [MAX_AGENTS]i64,
@@ -398,6 +399,7 @@ sbg_rebuild :: proc(app: ^App_State, now: i64) {
 		c.logo[i] = .None
 		id := agent_id(a)
 		c.play[i] = row_working(a) || resolve_agent_status(a) != .Idle
+		c.news[i] = proj_has_news(resolve_agent_status(a)) // project_rows.odin
 		if row_kind(a) == .Chat && st != nil && len(id) > 0 {
 			// Chat rows keep the daemon's thread order, so a moving cursor finds each in O(1).
 			found := -1
@@ -504,6 +506,7 @@ sbg_rebuild :: proc(app: ^App_State, now: i64) {
 				k.b = sec == .Pinned ? i64(i) : -c.top_key[i]
 				ord := sbo_ord(app, agent_id(&app.agents[i]))
 				if ord > 0 do k.a, k.b = 1, ord
+				else if row_kind(&app.agents[i]) == .Diff do k.a, k.b = 1, max(i64) // project_rows.odin: below the sessions
 				if sec == .Active do k.a += i64(app.agents[i].group) * 2
 			case .Archived:
 				k.b = i64(i)
@@ -1086,7 +1089,8 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		sg.group_plus_r[grp] = sbg_new_word_rect(app, sg.group_hdr_r[grp])
 		y += SBG_FOLDER_H + SBG_FOLDER_GAP_IN
 		collapsed := app.groups[grp].collapsed
-		y = home_draft_emit_row(app, sg, grp, collapsed, inner_x, inner_w, y, row_h, row_step) // draft first
+		row_x, row_w := inner_x + PROJ_ROW_INSET, inner_w - PROJ_ROW_INSET // project_rows.odin
+		y = home_draft_emit_row(app, sg, grp, collapsed, row_x, row_w, y, row_h, row_step) // draft first
 		g0 := int(c.grp_start[grp])
 		rows0, splits0 := sg.row_count, g.split_n
 		if collapsed {
@@ -1096,7 +1100,7 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 				// A parent stays with a helper that does.
 				for j := k + 1; !show && j < g0 + gl && c.items[j].depth > it.depth; j += 1 do show = sbg_keeps_row(app, int(c.items[j].idx), prev)
 				if show {
-					emit(app, sg, &emitted_split, it, true, inner_x, inner_w, &y, row_h, row_step, top_y, scroll)
+					emit(app, sg, &emitted_split, it, true, row_x, row_w, &y, row_h, row_step, top_y, scroll)
 				} else if it.depth == 0 {
 					g.folder_hidden[grp] += 1
 				}
@@ -1124,11 +1128,11 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 					}
 				}
 				if parent_shown {
-					emit(app, sg, &emitted_split, it, true, inner_x, inner_w, &y, row_h, row_step, top_y, scroll)
+					emit(app, sg, &emitted_split, it, true, row_x, row_w, &y, row_h, row_step, top_y, scroll)
 				}
 			}
 			if hidden > 0 {
-				g.more_r[grp] = Rect{inner_x, y, inner_w, SBG_MORE_H}
+				g.more_r[grp] = Rect{row_x, y, row_w, SBG_MORE_H}
 				g.more_n[grp] = show_all ? -1 : i32(hidden)
 				y += SBG_MORE_H + 2
 			}
@@ -1368,7 +1372,10 @@ split_draw_map :: proc(dl: ^Draw_List, app: ^App_State, si: int, r: Rect, th: ^T
 // appear under the pointer (sbg_ensure).
 @(private = "file")
 sbg_keeps_row :: proc(app: ^App_State, idx, prev: int) -> bool {
-	keeps :: proc(app: ^App_State, idx, prev: int) -> bool {return app.sbg.play[idx] || idx == prev || is_agent_visible(app, idx)}
+	keeps :: proc(app: ^App_State, idx, prev: int) -> bool {
+		if g_proj_fold_all do return app.sbg.news[idx] && !is_agent_visible(app, idx) // project_rows.odin
+		return app.sbg.play[idx] || idx == prev || is_agent_visible(app, idx)
+	}
 	if keeps(app, idx, prev) do return true
 	// The rows of a split stay together.
 	if si := split_row_of(app, idx); si >= 0 do for p in app.splits[si].panes[:app.splits[si].pane_count] do if p >= 0 && p < app.agent_count && keeps(app, p, prev) do return true
@@ -1753,7 +1760,9 @@ sbg_draw_folder_header :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_Stat
 	}
 	name_col := th.text
 	name_col[3] *= 0.92
-	draw_text_ellipsized(dl, group_label(&app.groups[grp], app.locale), hr.x + 32, hr, max(0, hr.w - 32 - right_w), sm.body_pt - 0.5, name_col, .Medium)
+	name, name_w := group_label(&app.groups[grp], app.locale), max(0, hr.w - 32 - 18 - right_w)
+	draw_text_ellipsized(dl, name, hr.x + 32, hr, name_w, sm.body_pt - 0.5, name_col, .Medium)
+	proj_draw_chevron(dl, app.groups[grp].collapsed, hov, hr.x + 32 + min(name_w, measure_text(name, sm.body_pt - 0.5, .Medium)) + 11, mid, th) // project_rows.odin
 	return false
 }
 

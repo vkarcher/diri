@@ -162,7 +162,7 @@ swap_to_chat :: proc(app: ^App_State, idx: int, c: ^Swap_Conv) {
 	}
 	if g := a.group; g >= 0 && g < app.group_count { // it stays in its project, wherever it was started
 		g_swap.gpath = strings.clone(string(app.groups[g].path_buf[:app.groups[g].path_len]))
-		g_swap.gname = strings.clone(group_label(&app.groups[g], app.locale))
+		g_swap.gname = strings.clone(group_full_name(&app.groups[g], app.locale))
 	}
 	diri_os_dispatch_async_bg(swap_work, swap_done, nil)
 }

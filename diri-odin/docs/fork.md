@@ -20,6 +20,7 @@ What this fork (vkarcher) adds to Diri, where it lives, and how to take upstream
 | Agent cards: name, face, role, command and folder; the faces in the sidebar and on the sessions | `src/agent_cards.odin` (data, sessions), `src/agent_cards_ui.odin` |
 | Import skips scripted `codex exec` runs | one line in `src/discovery.odin` |
 | The last project can be removed too; a project is not listed in a profile that has none of its sessions | one line in `src/main.odin`, `src/profiles.odin` |
+| A project in the sidebar: its repository's name without the owner, its rows set in, Changes below the sessions, and folded it puts away the open session too | `src/project_rows.odin` |
 | A terminal's folder is the one its program is in, even when the shell does not announce it: its branch, its git history and a new terminal beside it follow a `cd` | `active_session_cwd` in `src/main.odin`, `git_term_moved` in `src/git_history_ui.odin` |
 | A terminal without a project opens in the home folder, not `/` | one line in `src/main.odin` |
 

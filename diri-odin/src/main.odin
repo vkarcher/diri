@@ -103,9 +103,15 @@ Sidebar_Group :: struct {
 	has_key:   bool,
 	collapsed: bool,   // Click project header to collapse / expand its sessions!
 	y_off_sp:  Spring, // Smooth Dia-style displacement spring when projects reorder!
+	with_owner: bool,  // project_rows.odin: another project has the same repository name
 }
 
 group_label :: proc(g: ^Sidebar_Group, loc: Locale) -> string {
+	return g.with_owner ? group_full_name(g, loc) : proj_short_name(group_full_name(g, loc)) // project_rows.odin
+}
+
+// The name as stored, owner included.
+group_full_name :: proc(g: ^Sidebar_Group, loc: Locale) -> string {
 	if g.name_len > 0 do return string(g.name_buf[:g.name_len])
 	if g.has_key do return tr(loc, g.i18n_key)
 	return ""
@@ -760,7 +766,7 @@ persist_onboarding_to_daemon :: proc(app: ^App_State) {
 	for i in 0 ..< app.group_count {
 		g := &app.groups[i]
 		append(&groups, Store_Group{
-			name = group_label(g, app.locale),
+			name = group_full_name(g, app.locale),
 			path = g.path_len > 0 ? string(g.path_buf[:g.path_len]) : "",
 		})
 	}
@@ -883,7 +889,7 @@ sync_app_from_daemon :: proc(app: ^App_State) {
 	old_g_by_name := make(map[string]int, old_g_cnt, context.temp_allocator) // first group with it
 	old_g_by_path := make(map[string]int, old_g_cnt, context.temp_allocator)
 	for gi in 0 ..< old_g_cnt {
-		old_g_names[gi] = strings.clone(group_label(&app.groups[gi], app.locale), context.temp_allocator)
+		old_g_names[gi] = strings.clone(group_full_name(&app.groups[gi], app.locale), context.temp_allocator)
 		gp := (app.groups[gi].path_len > 0) ? strings.trim_right(string(app.groups[gi].path_buf[:app.groups[gi].path_len]), "/") : ""
 		old_g_paths[gi] = strings.clone(gp, context.temp_allocator)
 		index_first(&old_g_by_name, old_g_names[gi], gi)
@@ -979,6 +985,7 @@ sync_app_from_daemon :: proc(app: ^App_State) {
 				app.group_count += 1
 			}
 		}
+		proj_names_mark(app) // project_rows.odin
 	}
 
 	// Sync sidebar thread roster from daemon (preserving live & lazy local Terminal, Browser & Note sessions
@@ -1255,6 +1262,7 @@ add_or_select_project_folder :: proc(app: ^App_State, path: string, opt_name: st
 	if pn > 0 do copy(g.path_buf[:pn], clean[:pn])
 	g.path_len = pn
 	app.group_count += 1
+	proj_names_mark(app) // project_rows.odin
 	app.new_chat_group = idx
 
 	if daemon_client_connected(&app.client) {

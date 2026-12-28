@@ -143,7 +143,7 @@ mru_folder_basename :: proc(path: string) -> string {
 mru_session_subtitle :: proc(app: ^App_State, a: ^Agent_Thread, live: ^Store_Thread) -> string {
 	if a.group >= 0 && a.group < app.group_count {
 		g := &app.groups[a.group]
-		if g.name_len > 0 do return string(g.name_buf[:g.name_len])
+		if g.name_len > 0 do return group_label(g, app.locale)
 		if g.path_len > 0 do return mru_folder_basename(string(g.path_buf[:g.path_len]))
 	}
 	if live != nil && len(live.cwd) > 0 do return mru_folder_basename(live.cwd)

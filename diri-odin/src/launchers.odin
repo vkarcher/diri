@@ -498,7 +498,7 @@ build_project_target_entries :: proc(app: ^App_State, out: ^[MAX_PROJECT_TARGETS
 			dup := false
 			for gi in 0 ..< app.group_count {
 				gp := (app.groups[gi].path_len > 0) ? string(app.groups[gi].path_buf[:app.groups[gi].path_len]) : ""
-				if (len(gp) > 0 && gp == dpath) || group_label(&app.groups[gi], app.locale) == dname {
+				if (len(gp) > 0 && gp == dpath) || group_full_name(&app.groups[gi], app.locale) == dname {
 					dup = true
 					break
 				}
