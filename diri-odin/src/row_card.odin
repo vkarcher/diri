@@ -519,7 +519,7 @@ rc_facts_for_agent :: proc(app: ^App_State, idx: int, section: Sbg_Section, cwd_
 		f.kind = .Note
 	case .Diff:
 		f.kind = .Diff
-		if g_dv.mode == .Files do f.url = g_fv.doc != nil ? g_fv.doc.rel : tr(app.locale, .Launch_Files) // the folder too
+		if p := diff_page_of(app, idx); p.mode == .Files do f.url = len(p.file) > 0 ? p.file : tr(app.locale, .Launch_Files) // the folder too
 	}
 	return
 }

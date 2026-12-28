@@ -227,6 +227,8 @@ row_release :: proc(app: ^App_State, a: ^Agent_Thread) {
 	case Note_Data:
 		if row_note(app, a) != nil do app_note_slot_release(app, d.slot.?)
 		d.slot = nil
-	case Chat_Data, Diff_Data:
+	case Diff_Data:
+		diff_page_forget(agent_id(a)) // git_pages.odin
+	case Chat_Data:
 	}
 }

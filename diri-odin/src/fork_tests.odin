@@ -34,7 +34,8 @@ fk_clear :: proc() {
 	git_history_reset()
 	card_clear(&g_cards)
 	g_card_form = {}
-	g_proj_fold_all = false
+	g_proj_rows = false
+	diff_pages_reset()
 }
 
 // Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
@@ -1377,7 +1378,7 @@ test_fork_last_project :: proc(t: ^testing.T) {
 @(test)
 test_fork_project_rows :: proc(t: ^testing.T) {
 	fk_run(t, "fork-project-rows", proc(t: ^testing.T) {
-		g_proj_fold_all = true
+		g_proj_rows = true
 		row_of :: proc(id: string) -> (Rect, bool) {
 			sg := sc_geom()
 			return sidebar_find_agent_rect(&sg, find_agent_idx_by_id(&g_app, id))
@@ -1442,6 +1443,194 @@ test_fork_project_rows :: proc(t: ^testing.T) {
 		proj_names_mark(&g_app)
 		testing.expect_value(t, group_label(&g_app.groups[0], .EN), "ada/parser")
 		testing.expect_value(t, group_label(&g_app.groups[1], .EN), "bob/parser")
+	})
+}
+
+// A project with one session is that session's line, and each project has a Git page of its own.
+@(test)
+test_fork_project_line :: proc(t: ^testing.T) {
+	fk_run(t, "fork-project-line", proc(t: ^testing.T) {
+		g_proj_rows = true
+		row_of :: proc(id: string) -> (r: Rect, m: Sbg_Row_Meta, ok: bool) {
+			sg := sc_geom()
+			idx := find_agent_idx_by_id(&g_app, id)
+			for ri in 0 ..< sg.row_count do if sg.rows[ri].kind == .Agent && sg.rows[ri].agent_idx == idx && idx >= 0 do return sg.rows[ri].r, sg.sbg.meta[ri], true
+			return
+		}
+		press :: proc(id: string) {
+			r, _, _ := row_of(id)
+			fk_press(r.x + 60, r.y + r.h * 0.5)
+		}
+		page :: proc(session: string) -> string { // the Git page of its project
+			g := g_app.agents[find_agent_idx_by_id(&g_app, session)].group
+			for i in 0 ..< g_app.agent_count do if row_kind(&g_app.agents[i]) == .Diff && g_app.agents[i].group == g do return strings.clone(agent_id(&g_app.agents[i]), context.temp_allocator)
+			return ""
+		}
+		for id in ([]string{"s-b", "s-c", "s-d", "s-e", "s-f", "s-h"}) do close_session_at(&g_app, find_agent_idx_by_id(&g_app, id), false)
+		sc_settle(12)
+		a, am, _ := row_of("s-a")
+		_, gm, _ := row_of("s-g")
+		sg := sc_geom()
+		testing.expect(t, am.solo && gm.solo && !am.git, "each session is its project's line")
+		testing.expect(t, sg.group_hdr_r[0].w == 0 && sg.group_hdr_r[1].w == 0, "with no header over it")
+
+		// Two folders under git, and a page on each: opening one leaves the other.
+		home := os.get_env("HOME", context.temp_allocator)
+		dirs := [2]string{fmt.aprintf("%s/parser", home), fmt.aprintf("%s/website", home)} // a frame empties the temp allocator
+		defer for d in dirs do delete(d)
+		for d in dirs do _ = os.make_directory_all(fmt.tprintf("%s/.git", d))
+		open :: proc(id, dir: string) {
+			select_agent(&g_app, find_agent_idx_by_id(&g_app, id))
+			diff_view_open(&g_app, dir, false)
+			di := diff_agent_idx(&g_app)
+			if si, pi := find_split_for_agent(&g_app, di); si >= 0 do split_remove_pane(&g_app, si, pi)
+			select_agent(&g_app, diff_agent_idx(&g_app))
+			sc_settle(12)
+		}
+		open("s-a", dirs[0])
+		diff_view_set_scope(.Commits)
+		pa :: DIFF_AGENT_ID
+		open("s-g", dirs[1])
+		pg :: DIFF_AGENT_ID + "-2"
+		testing.expect(t, page("s-a") == pa && page("s-g") == pg, "a page each")
+		testing.expect(t, strings.has_suffix(diff_view_cwd(), "/website") && g_dv.scope == .Uncommitted)
+		r, _, _ := row_of(pg)
+		top, m, _ := row_of("s-g")
+		testing.expect(t, m.git && r.y > top.y && r.x == top.x + PROJ_ROW_INSET, "under its project's line")
+		sc_shot("line-pages")
+		press(pa)
+		testing.expect(t, strings.has_suffix(diff_view_cwd(), "/parser") && g_dv.scope == .Commits, "back as it was left")
+		testing.expect(t, diff_page_parked(&g_app, find_agent_idx_by_id(&g_app, pg)))
+		diff_git_open_input(.Commit)
+		sc_text("Half a message")
+		press(pg)
+		testing.expect(t, strings.has_suffix(diff_view_cwd(), "/website") && g_dv.scope == .Uncommitted && g_dga.mode == .None)
+		press(pa)
+		testing.expect(t, g_dga.mode == .Commit && field_str(&g_dga.input) == "Half a message", "a commit message waits with its page")
+		press(pg)
+		diff_pages_action_done(diff_page_of(&g_app, find_agent_idx_by_id(&g_app, pa)).cwd)
+		press(pa)
+		testing.expect(t, g_dga.mode == .None, "a message committed while its page waited does not come back")
+
+		// A page's own side and file: another page neither takes them nor loses them.
+		_ = os.write_entire_file(fmt.tprintf("%s/notes.txt", dirs[0]), "one\n")
+		diff_view_set_mode(&g_app, .Files)
+		fv_open("notes.txt", sync = true)
+		press(pg)
+		testing.expect(t, g_dv.mode == .Changes && g_fv.doc == nil && g_dga.mode == .None)
+		testing.expect_value(t, diff_page_name(&g_app, find_agent_idx_by_id(&g_app, pa)), "notes.txt")
+		press(pa)
+		testing.expect(t, g_dv.mode == .Files && g_fv.doc != nil && g_fv.doc.rel == "notes.txt")
+		diff_view_set_mode(&g_app, .Changes)
+		press(pg)
+		press(pa)
+		testing.expect(t, g_dv.mode == .Changes && g_fv.doc != nil, "the file is still behind the Files tab")
+		diff_view_set_mode(&g_app, .Files)
+		close_session_at(&g_app, find_agent_idx_by_id(&g_app, pg), false)
+		g_prof.sessions[pg] = 1 - g_prof.active // where a page of that name once was
+		open("s-g", dirs[1])
+		testing.expect(t, page("s-g") == pg && g_dv.mode == .Changes, "a new page opens on Git")
+		testing.expect_value(t, prof_of_agent(&g_app, find_agent_idx_by_id(&g_app, pg)), g_prof.active)
+		press(pa)
+		diff_view_set_mode(&g_app, .Changes)
+		press(pg)
+
+		// The session at work, then done, says so on the line; the chevron folds Git and the line opens the session.
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-a")].turn = .Working
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-g")].needs_attention = true
+		sbg_mark_dirty(&g_app, false)
+		sc_settle(6)
+		sc_shot("line-marks")
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-a")].turn = {}
+		g_app.agents[find_agent_idx_by_id(&g_app, "s-g")].needs_attention = false
+		for x := top.x + 34; x < top.x + top.w - 60 && !g_app.groups[1].collapsed; x += 8 {
+			sg = sc_geom()
+			if proj_fold_click(&g_app, &sg, x, top.y + 10) do break
+		}
+		sc_settle(12)
+		_, _, shown := row_of(pg)
+		testing.expect(t, g_app.groups[1].collapsed && !shown, "folded")
+		press("s-g")
+		testing.expect(t, g_app.active_agent == find_agent_idx_by_id(&g_app, "s-g") && g_app.groups[1].collapsed, "opening the session leaves it folded")
+		sc_frame(Event{kind = .Mouse_Move, x = 700, y = 500})
+		sc_settle(4)
+		sc_shot("line-folded")
+
+		// The icon has the project's menu, the rest of the line the session's.
+		fk_press(a.x + 14, a.y + a.h * 0.5, right = true)
+		testing.expect_value(t, g_app.ctx_menu.target_kind, Ctx_Target_Kind.Group)
+		sc_shot("line-project-menu")
+		fk_pick(t, .Project_Icon)
+		testing.expect(t, behavior_is_open(&g_app.beh, ID_PROJECT_STYLE), "Change icon opens the icons")
+		sc_shot("line-icon")
+		for g_app.beh.overlay_count > 0 do behavior_dismiss_top(&g_app.beh)
+		fk_press(a.x + 60, a.y + a.h * 0.5, right = true)
+		testing.expect_value(t, g_app.ctx_menu.target_kind, Ctx_Target_Kind.Agent)
+		for g_app.beh.overlay_count > 0 do behavior_dismiss_top(&g_app.beh)
+
+		// Closed then back with undo, a page is as it was left, whether it was on screen or not.
+		for id in ([]string{pa, pg}) {
+			select_agent(&g_app, find_agent_idx_by_id(&g_app, pg))
+			sc_settle(3)
+			close_session_at(&g_app, find_agent_idx_by_id(&g_app, id))
+			sc_settle(3)
+			testing.expect(t, find_agent_idx_by_id(&g_app, id) < 0 && undo_close_session(&g_app))
+			sc_settle(3)
+			testing.expect_value(t, agent_id(&g_app.agents[g_app.active_agent]), id)
+			testing.expect_value(t, strings.has_suffix(diff_view_cwd(), "/parser"), id == pa)
+			testing.expect_value(t, g_dv.scope, id == pa ? Diff_Scope.Commits : .Uncommitted)
+		}
+		// Unless its project opened another one since: there is one for each project.
+		close_session_at(&g_app, find_agent_idx_by_id(&g_app, pg))
+		open("s-g", dirs[1])
+		_ = undo_close_session(&g_app)
+		pages := 0
+		for i in 0 ..< g_app.agent_count do if row_kind(&g_app.agents[i]) == .Diff do pages += 1
+		testing.expect_value(t, pages, 2)
+		close_session_at(&g_app, find_agent_idx_by_id(&g_app, page("s-g")), false)
+		open("s-g", dirs[1])
+		testing.expect(t, page("s-g") == pg, "its row's name is free again")
+
+		// Both pages come back after a restart, each on its row.
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		layout_serialize(&g_app, &sb)
+		for id in ([]string{pa, pg}) do close_session_at(&g_app, find_agent_idx_by_id(&g_app, id), false)
+		testing.expect(t, page("s-a") == "" && len(g_diff_pages) == 0, "closed pages leave nothing behind")
+		layout_restore_from_bytes(&g_app, sb.buf[:])
+		sc_settle(12)
+		testing.expect(t, page("s-a") == pa && page("s-g") == pg)
+		press(pa)
+		testing.expect(t, strings.has_suffix(diff_view_cwd(), "/parser") && g_dv.scope == .Commits)
+
+		// Side by side, the one in use is shown and the other waits for a press.
+		testing.expect(t, split_put(&g_app, find_agent_idx_by_id(&g_app, page("s-g")), find_agent_idx_by_id(&g_app, pa), .Right))
+		sc_settle(40)
+		sc_shot("line-side-by-side")
+		vis := g_app.split_vis.pane_rects
+		for k in 0 ..< 2 {
+			fk_press(vis[k].x + vis[k].w * 0.5, vis[k].y + vis[k].h * 0.6)
+			on := agent_id(&g_app.agents[g_app.active_agent])
+			testing.expect_value(t, strings.has_suffix(diff_view_cwd(), "/website"), on == page("s-g"))
+		}
+
+		// A session beside its Git page is under a header, which opens for it.
+		for id in ([]string{pa, page("s-g")}) do close_session_at(&g_app, find_agent_idx_by_id(&g_app, id), false)
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-a"))
+		diff_view_open(&g_app, dirs[0], false)
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-g"))
+		sc_settle(6)
+		g_app.groups[0].collapsed = true
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-a"))
+		sc_settle(12)
+		testing.expect(t, !g_app.groups[0].collapsed && sc_geom().group_hdr_r[0].w > 0)
+		sc_shot("line-session-and-git")
+
+		// A second session gives the project its header back.
+		_ = create_terminal_session(&g_app, 0)
+		sc_settle(12)
+		testing.expect(t, sc_geom().group_hdr_r[0].w > 0)
+		sc_shot("line-two-sessions")
 	})
 }
 

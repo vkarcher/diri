@@ -246,7 +246,7 @@ Ctx_Action :: enum {
 	Split_Apart,        // a whole split: every session on its own
 	Open_In_Diff,       // chat file link present in the session's diff
 	Move_To_Section, New_Section, Remove_Section, Set_Section_Tint, Rename_Section, Section_To_Profile, // fork_hooks.odin: arg = the folder, tint or profile
-	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Restart_Session, Discard_Draft, Git_Act, Card_Act, Delete_Profile, // fork_hooks.odin: arg = the account, profile, Git_Act or Card_Act
+	Copy_Resume_Command, Use_Account, Manage_Accounts, Session_To_Profile, Show_Profile, New_Profile, Rename_Profile, Swap_Session, Restart_Session, Discard_Draft, Git_Act, Card_Act, Delete_Profile, Project_Icon, // fork_hooks.odin: arg = the account, profile, Git_Act or Card_Act
 	File_Default_App,   // file_open.odin: these three
 	File_Reveal,
 	File_Copy_Path,
@@ -1439,7 +1439,7 @@ select_agent :: proc(app: ^App_State, idx: int) {
 		mark_agent_seen(app, idx)
 	}
 	session_opened(app, idx, changed)
-	expand_project_if_valid(app, app.agents[idx].group)
+	if !proj_is_solo(app, idx) do expand_project_if_valid(app, app.agents[idx].group) // project_rows.odin
 
 	// Restore exact per-session scroll position (zero jump / zero layout shift!)
 	if new_si >= 0 {
@@ -2698,6 +2698,7 @@ close_session_at :: proc(app: ^App_State, idx: int, record_undo: bool = true) {
 	if !record_undo {
 		sandbox_on_session_archived(agent_id(&app.agents[idx]))
 	}
+	diff_page_closing(app, idx, record_undo) // git_pages.odin
 	if daemon_client_connected(&app.client) && row_kind(&app.agents[idx]) == .Chat {
 		tid := agent_id(&app.agents[idx])
 		if len(tid) == 0 && app.client.has_state && idx < len(app.client.state.threads) {
@@ -2727,7 +2728,8 @@ undo_close_session :: proc(app: ^App_State) -> bool {
 		redo_closed_push(app, entry)
 		return true
 	}
-	if app.group_count > 0 {
+	if diff_page_replaced(app, &entry.agent) do return true // git_pages.odin
+	if app.group_count > 0 && (entry.agent.group >= 0 || row_kind(&entry.agent) != .Diff) {
 		entry.agent.group = clamp(entry.agent.group, 0, app.group_count - 1)
 	}
 
@@ -2834,6 +2836,7 @@ redo_close_session :: proc(app: ^App_State) -> bool {
 	if daemon_client_connected(&app.client) && row_kind(&app.agents[target]) == .Chat {
 		daemon_client_redo_close(&app.client)
 	}
+	diff_page_closing(app, target, true) // git_pages.odin
 	agent_row_remove(app, target)
 	return true
 }
@@ -3190,6 +3193,8 @@ build_ctx_menu_items :: proc(app: ^App_State, out: ^[CTX_MENU_MAX]Ctx_Menu_Item)
 			out[n] = Ctx_Menu_Item{.Sort_By_Latest, SBO_RESET_LABEL[app.locale], false, 0}
 			n += 1
 		}
+		out[n] = Ctx_Menu_Item{.Project_Icon, ps_str(app.locale, .Change_Icon), false, 0} // project_rows.odin
+		n += 1
 		psec_group_ctx_items(app, out, &n) // project_sections.odin: folders
 		if app.group_count > 0 { // the last one too (docs/fork.md)
 			out[n] = Ctx_Menu_Item{.Remove_Project, tr(app.locale, .Ctx_Remove_Project), true, 0}
@@ -3308,7 +3313,7 @@ execute_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg := 0) {
 			if !sbc_group_asks(app, g, remove = true) do remove_project_group(app, g)
 		}
 	case .Settle_Done, .Collapse_Island, .Split_Turn, .Split_Apart: // islands and whole splits only, above
-	case .Move_To_Section ..= .Delete_Profile: // fork_hooks.odin, above
+	case .Move_To_Section ..= .Delete_Profile, .Project_Icon: // fork_hooks.odin, above
 	}
 	app.ctx_menu.target_kind = .None
 }
@@ -3849,7 +3854,7 @@ draw_sidebar_agent_row :: proc(
 		case .Note:
 			draw_notes_icon(dl, icon_cx, mid_y, icon_col, 13.0)
 		case .Diff:
-			draw_ui_icon(dl, diff_pane_icon(), icon_cx, mid_y, 13.0, icon_col)
+			draw_ui_icon(dl, diff_page_icon(app, find_agent_idx_by_id(app, agent_id(a))), icon_cx, mid_y, 13.0, icon_col)
 		case .Terminal:
 			tui_agent_icon_draw(dl, row_term_agent(a), icon_cx, mid_y, icon_col, th)
 		}
@@ -5144,6 +5149,7 @@ app_frame :: proc "c" (
 					g_app.ctx_menu = Ctx_Menu_State{target_kind = .Split_Whole, target_idx = g.si, pos_x = ev.x, pos_y = ev.y}
 					opened_ctx = true
 				}
+				if !opened_ctx do opened_ctx = proj_icon_ctx(&g_app, &sg, ev.x, ev.y) // project_rows.odin
 				for ri in 0 ..< sg.row_count {
 					if opened_ctx do break
 					row := sg.rows[ri]
@@ -6946,6 +6952,7 @@ app_frame :: proc "c" (
 
 	sheet = lay.sheet_r
 	sb_toggle_r = Rect{sheet.x + lay.sheet_hdr_x, hdr_cy - 14.0, 28, 28}
+	diff_page_follow(&g_app) // git_pages.odin
 	is_home = g_app.active_agent < 0 || g_app.active_agent >= g_app.agent_count
 	active_is_term = !is_home && row_kind(&g_app.agents[g_app.active_agent]) == .Terminal
 	active_is_browser = !is_home && row_kind(&g_app.agents[g_app.active_agent]) == .Browser
@@ -7318,7 +7325,7 @@ app_frame :: proc "c" (
 						bc_right = git_tool_draw(&dl, &g_app, ws_btn_r, &th, mx, my, blocked) // git_history_ui.odin
 					}
 					if pr.y <= sheet.y + 0.5 && pr.x + pr.w >= sheet.x + sheet.w - 0.5 do bc_right = update_note_toolbar_room(&g_app, bc_x, bc_right, hdr_cy, row_kind(pa) == .Diff ? 400 : 160) // update_ready.odin
-					if row_kind(pa) == .Diff do bc_right = diff_view_draw_header(&dl, &th, bc_right, pr.y, hdr_h, mx, my, blocked) - 8.0
+					if row_kind(pa) == .Diff && !diff_page_parked(&g_app, ai) do bc_right = diff_view_draw_header(&dl, &th, bc_right, pr.y, hdr_h, mx, my, blocked) - 8.0
 					anim |= toolbar_pane_header(&dl, &g_app, pi, ai, bc_x, bc_right, pr.y, hdr_h, is_foc, false, &th, mx, my, blocked, dt)
 				}
 
@@ -7369,6 +7376,10 @@ app_frame :: proc "c" (
 
 				if row_kind(pa) == .Diff {
 					p_diff_vp := p_body
+					if diff_page_parked(&g_app, ai) { // git_pages.odin
+						diff_page_draw_waiting(&dl, &g_app, ai, p_diff_vp, &th)
+						continue
+					}
 					anim |= diff_view_draw(&dl, &th, &g_app, p_diff_vp, mx, my, is_foc, blocked, dt, is_foc ? out_ime_rect : nil)
 					continue
 				}

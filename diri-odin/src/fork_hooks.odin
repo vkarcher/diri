@@ -115,6 +115,8 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 		if kind == .Draft do sbc_close_draft(app, t) // sidebar_close.odin
 	case .Git_Act:
 		git_ctx_act(app, Git_Act(arg)) // git_history_ui.odin
+	case .Project_Icon:
+		if kind == .Group do proj_change_icon(app, t) // project_rows.odin
 	case .Card_Act:
 		card_act(app, Card_Act(arg), t) // agent_cards_ui.odin
 	case .Swap_Session:

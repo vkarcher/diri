@@ -785,6 +785,7 @@ dga_action_done :: proc "c" (_: rawptr) {
 		return
 	}
 
+	if !here do diff_pages_action_done(cwd) // git_pages.odin
 	if here {
 		dga_err_clear(cwd)
 		g_dga.mode = .None

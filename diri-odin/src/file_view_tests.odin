@@ -861,7 +861,7 @@ test_files_launcher :: proc(t: ^testing.T) {
 	fv_open("Makefile")
 	testing.expect_value(t, title(), "Makefile")
 	diff_view_set_mode(&g_app, .Changes)
-	testing.expect_value(t, title(), "Changes")
+	testing.expect_value(t, title(), "Git")
 	testing.expect_value(t, diff_pane_icon(), UI_Icon.Git_Branch_02)
 	diff_view_set_mode(&g_app, .Files)
 	testing.expect_value(t, title(), "Makefile")

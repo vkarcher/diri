@@ -366,7 +366,7 @@ diff_view_set_scope :: proc(scope: Diff_Scope) {
 
 diff_agent_idx :: proc(app: ^App_State) -> int {
 	for i in 0 ..< app.agent_count {
-		if row_kind(&app.agents[i]) == .Diff do return i
+		if row_kind(&app.agents[i]) == .Diff && !diff_page_parked(app, i) do return i // git_pages.odin
 	}
 	return -1
 }
@@ -377,7 +377,7 @@ diff_agent_alloc :: proc(app: ^App_State, group: int) -> int {
 	if di < 0 do return -1
 	a := &app.agents[di]
 	a^ = Agent_Thread{data = Diff_Data{}, group = group, sort_ts = diri_now_unix()}
-	ws_set(a.id_buf[:], &a.id_len, DIFF_AGENT_ID)
+	ws_set(a.id_buf[:], &a.id_len, diff_page_new_id(app)) // git_pages.odin
 	ws_set(a.title_buf[:], &a.title_len, diff_pane_title())
 	return di
 }
@@ -405,6 +405,7 @@ diff_view_open :: proc(app: ^App_State, cwd: string, prefer_branch: bool) {
 	src := app.active_agent
 	if src < 0 || src >= app.agent_count || row_kind(&app.agents[src]) == .Diff do return
 	src_id := strings.clone(agent_id(&app.agents[src]), context.temp_allocator)
+	_ = diff_page_pick(app, app.agents[src].group, clean, src_id) // git_pages.odin: the project's own page
 	same_target := diff_view_cwd() == clean && diff_view_tid() == src_id
 	scope := same_target && (g_dv.res != nil || g_dv.let_go) ? g_dv.scope : (prefer_branch ? Diff_Scope.Branch : Diff_Scope.Uncommitted)
 	diff_view_retarget(clean, src_id, scope)
@@ -413,6 +414,7 @@ diff_view_open :: proc(app: ^App_State, cwd: string, prefer_branch: bool) {
 	if di < 0 {
 		di = diff_agent_alloc(app, app.agents[src].group)
 		if di < 0 do return
+		diff_page_file_here(app, di) // git_pages.odin
 	} else {
 		si, _ := find_split_for_agent(app, di)
 		ssi, _ := find_split_for_agent(app, find_agent_idx_by_id(app, src_id))
@@ -1353,7 +1355,7 @@ diff_view_set_mode :: proc(app: ^App_State, mode: Diff_Mode) {
 
 // What the pane's row and header say: the file that is open, else which side of the pane shows.
 diff_pane_title :: proc() -> string {
-	if g_dv.mode != .Files do return "Changes"
+	if g_dv.mode != .Files do return "Git"
 	if g_fv.doc == nil do return "Files"
 	rel := g_fv.doc.rel
 	return rel[strings.last_index_byte(rel, '/') + 1:]

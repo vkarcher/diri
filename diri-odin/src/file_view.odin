@@ -367,7 +367,7 @@ fd_job_done :: proc "c" (_: rawptr) {
 	d := g_fd_out
 	g_fd_out = nil
 	h := runtime.heap_allocator()
-	if d != nil && string(g_fv.want_rel[:g_fv.want_rel_len]) == d.rel {
+	if d != nil && string(g_fv.want_rel[:g_fv.want_rel_len]) == d.rel && d.path == fv_abs_path(d.rel) { // or another project's, of the same name
 		d.reading = g_fv.goto_line <= 0 && d.kind == .Text && file_is_markdown_path(d.rel)
 		fv_adopt_doc(d)
 		g_fv.want_rel_len = 0

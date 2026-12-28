@@ -109,7 +109,6 @@ group_path :: proc(app: ^App_State, g: int) -> string {
 	return string(app.groups[g].path_buf[:app.groups[g].path_len])
 }
 
-@(private = "file")
 layout_group_by_path :: proc(app: ^App_State, path: string) -> int {
 	want := strings.trim_right(path, "/")
 	if len(want) == 0 do return -1
@@ -181,12 +180,15 @@ layout_write_agent :: proc(app: ^App_State, sb: ^strings.Builder, ai: int) {
 		}
 	case .Diff:
 		strings.write_string(sb, `{"k":"diff"`)
-		write_kv(sb, "cwd", diff_view_cwd())
-		write_kv(sb, "src", diff_view_tid())
-		fmt.sbprintf(sb, `,"scope":%d`, int(g_dv.scope))
-		if g_dv.mode == .Files {
+		p := diff_page_of(app, ai) // git_pages.odin
+		write_kv(sb, "cwd", p.cwd)
+		write_kv(sb, "src", p.tid)
+		write_kv(sb, "row", p.id)
+		write_kv(sb, "project", group_path(app, a.group))
+		fmt.sbprintf(sb, `,"scope":%d`, int(p.scope))
+		if p.mode == .Files {
 			strings.write_string(sb, `,"mode":"files"`)
-			if g_fv.doc != nil do write_kv(sb, "file", g_fv.doc.rel)
+			if len(p.file) > 0 do write_kv(sb, "file", p.file)
 		}
 	}
 	if a.named && row_kind(a) != .Chat {
@@ -258,6 +260,7 @@ layout_serialize :: proc(app: ^App_State, sb: ^strings.Builder) {
 	checkout_write_json(&app.checkout, sb) // checkout.odin: ,"checkouts":[...] when any
 	sbg_tree_write_json(app, sb) // sidebar_tree.odin: ,"collapsed_trees":[...] when any
 	if g_dv.list_hidden do strings.write_string(sb, `,"files_list_hidden":true`) // diff_view.odin
+	diff_pages_write_json(app, sb) // git_pages.odin: ,"git_pages":[...] when any
 	canvas_write_json(app, sb) // canvas.odin: the overview last left and where each tile is
 	strings.write_string(sb, "}\n")
 }
@@ -420,21 +423,24 @@ make_terminal :: proc(app: ^App_State, o: json.Object) -> string {
 
 @(private = "file")
 make_diff :: proc(app: ^App_State, o: json.Object) -> string {
-	if diff_agent_idx(app) >= 0 do return DIFF_AGENT_ID
 	cwd := json_obj_str(o, "cwd", "")
 	src := json_obj_str(o, "src", "")
 	si := find_agent_idx_by_id(app, src)
-	if len(cwd) == 0 || (si < 0 && len(src) > 0) do return ""
+	project := layout_group_by_path(app, json_obj_str(o, "project", "")) // kept while its terminal is not back yet
+	if len(cwd) == 0 || (si < 0 && len(src) > 0 && project < 0) do return ""
 	scope := json_obj_int(o, "scope", int(Diff_Scope.Uncommitted))
 	if scope < 0 || scope > int(max(Diff_Scope)) do scope = int(Diff_Scope.Uncommitted)
-	gidx := si >= 0 ? app.agents[si].group : layout_group_by_path(app, cwd) // no chat: opened on a project
+	gidx := si >= 0 ? app.agents[si].group : project >= 0 ? project : layout_group_by_path(app, cwd) // no chat: opened on a project
+	if di := diff_page_pick(app, gidx, cwd, src); di >= 0 do return strings.clone(agent_id(&app.agents[di]), context.temp_allocator) // git_pages.odin
 	diff_view_retarget(cwd, src, Diff_Scope(scope))
-	if diff_agent_alloc(app, gidx) < 0 do return ""
+	di := diff_agent_alloc(app, gidx)
+	if di < 0 do return ""
+	diff_page_take_id(app, di, json_obj_str(o, "row", ""))
 	if json_obj_str(o, "mode", "") == "files" {
 		diff_view_set_mode(app, .Files)
 		if f := json_obj_str(o, "file", ""); len(f) > 0 do fv_open(strings.clone(f, context.temp_allocator))
 	}
-	return DIFF_AGENT_ID
+	return strings.clone(agent_id(&app.agents[di]), context.temp_allocator)
 }
 
 layout_make_terminal :: proc(app: ^App_State, o: json.Object) -> string {
@@ -505,6 +511,7 @@ layout_restore :: proc(app: ^App_State, root: json.Object) {
 	if co, is_obj := root["canvas"].(json.Object); is_obj { // canvas.odin
 		canvas_read_json(co)
 	}
+	diff_pages_read_json(app, root) // git_pages.odin
 	ao, _ := root["active"].(json.Object)
 	active_k := json_obj_int(ao, "split", -1)
 

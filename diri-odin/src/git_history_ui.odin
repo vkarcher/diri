@@ -194,6 +194,15 @@ git_history_open :: proc(app: ^App_State, idx: int) {
 	select_agent(app, diff_agent_idx(app))
 }
 
+// git_pages.odin: the graph of `cwd` again, on the commit it was left on.
+git_history_back_to :: proc(cwd, commit: string, open: bool) {
+	if len(commit) == 0 do return
+	ws_set(g_dc.sel_hash[:], &g_dc.sel_hash_len, commit)
+	git_history_reset()
+	git_text_set(&g_gh.cwd, cwd)
+	g_gh.open = open
+}
+
 @(private = "file") g_term_dir: u64
 
 // True once when the terminal on screen is in another folder than at the last call: its branch is read again.

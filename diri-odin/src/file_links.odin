@@ -620,10 +620,11 @@ files_pick_project :: proc(app: ^App_State, group_idx: ^int) -> bool {
 files_open_project :: proc(app: ^App_State, group_idx: int, beside: string) {
 	root := strings.clone(strings.trim_right(group_path(app, group_idx), "/"), context.temp_allocator)
 	if len(root) == 0 do return
-	di := diff_agent_idx(app)
+	di := diff_page_pick(app, group_idx, root, "") // git_pages.odin
 	if di < 0 {
 		di = diff_agent_alloc(app, group_idx)
 		if di < 0 do return
+		diff_page_file_here(app, di) // git_pages.odin
 	} else {
 		app.agents[di].group = group_idx
 		app.agents[di].project_path_len = 0 // filled from the group again (sync_app_from_daemon)

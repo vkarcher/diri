@@ -122,6 +122,8 @@ Sbg_Row_Meta :: struct {
 	last:      bool,
 	in_folder: bool,
 	boxed:     bool, // in a folder (project_sections.odin), apart from its project's block
+	solo:      bool, // project_rows.odin: the project's only session, on the project's own line
+	git:       bool, // and its Git page can be folded under it
 	beside:    bool, // listed at this depth for the split it shares with a child, not as a child itself
 }
 
@@ -1085,6 +1087,11 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		prev_folder = true
 		g.folder_vis[grp] = true
 		sg.group_lbl_y[grp] = y
+		if solo := proj_solo(app, grp); solo >= 0 { // project_rows.odin
+			y = proj_solo_layout(app, sg, emit, &emitted_split, grp, solo, inner_x, inner_w, y, row_h, row_step, top_y, scroll)
+			sg.group_end_y[grp] = y
+			continue
+		}
 		sg.group_hdr_r[grp] = Rect{inner_x, y, inner_w, SBG_FOLDER_H}
 		sg.group_plus_r[grp] = sbg_new_word_rect(app, sg.group_hdr_r[grp])
 		y += SBG_FOLDER_H + SBG_FOLDER_GAP_IN
@@ -1373,7 +1380,7 @@ split_draw_map :: proc(dl: ^Draw_List, app: ^App_State, si: int, r: Rect, th: ^T
 @(private = "file")
 sbg_keeps_row :: proc(app: ^App_State, idx, prev: int) -> bool {
 	keeps :: proc(app: ^App_State, idx, prev: int) -> bool {
-		if g_proj_fold_all do return app.sbg.news[idx] && !is_agent_visible(app, idx) // project_rows.odin
+		if g_proj_rows do return app.sbg.news[idx] && !is_agent_visible(app, idx) // project_rows.odin
 		return app.sbg.play[idx] || idx == prev || is_agent_visible(app, idx)
 	}
 	if keeps(app, idx, prev) do return true
@@ -1546,6 +1553,7 @@ sbg_handle_click :: proc(app: ^App_State, sg: ^Sidebar_Geom, x, y: f32) -> bool 
 	}
 	if sched_button_click(app, g.sched_r, x, y) do return true // sched_button.odin
 	if project_style_header_click(app, sg, x, y) do return true // project_style.odin: tile -> icon picker
+	if proj_fold_click(app, sg, x, y) do return true // project_rows.odin
 	sb_anchor_click(app, sg, x, y) // sidebar_anchor.odin
 	if sbg_tree_handle_click(app, sg, x, y) do return true // sidebar_tree.odin
 	if psec_handle_click(app, sg, x, y) do return true // project_sections.odin
@@ -1957,7 +1965,11 @@ sbg_draw_row :: proc(dl: ^Draw_List, r: Rect, idx: int, m: Sbg_Row_Meta, act: Re
 		}
 	}
 	icon_col := emph ? th.text : th.text_muted
-	if sbg_tree_draw_toggle(dl, app, idx, r, m.depth, hov, emph, th) {
+	r := r
+	if m.solo {
+		proj_solo_draw(dl, app, idx, m, r, hov, emph, th) // project_rows.odin
+		r.w -= PROJ_AGENT_W // its mark and the close button stand before the agent's logo
+	} else if sbg_tree_draw_toggle(dl, app, idx, r, m.depth, hov, emph, th) {
 		// sidebar_tree.odin: collapse chevron in the icon slot
 	} else if m.depth == 0 && card_draw_session(dl, app, idx, r.x + 16, mid, 18, th) {
 		// agent_cards_ui.odin: the face of the session's agent
@@ -1980,7 +1992,7 @@ sbg_draw_row :: proc(dl: ^Draw_List, r: Rect, idx: int, m: Sbg_Row_Meta, act: Re
 		case .Note:
 			draw_notes_icon(dl, icx, mid, icon_col, 13.0)
 		case .Diff:
-			draw_ui_icon(dl, diff_pane_icon(), icx, mid, 13.0, icon_col)
+			draw_ui_icon(dl, diff_page_icon(app, idx), icx, mid, 13.0, icon_col)
 		case .Terminal:
 			term_row_draw_icon(dl, app, idx, icx, mid, icon_col, row_a, th)
 		}
@@ -2032,9 +2044,10 @@ sbg_draw_row :: proc(dl: ^Draw_List, r: Rect, idx: int, m: Sbg_Row_Meta, act: Re
 			tcol = th.text_secondary
 		}
 	}
+	if m.solo do return // named after its project
 	tcol = dim(tcol, row_a)
 	tmax := max(0, (r.x + r.w - 12 - slot_w) - tx)
-	title := agent_title(a, app.locale)
+	title := diff_page_title(app, idx, agent_title(a, app.locale)) // git_pages.odin
 	if split_row_of(app, idx) >= 0 do title = split_short_name(app, idx, title, tmax, sm.body_pt - 0.5, .Regular) // split_motion.odin
 	draw_text_ellipsized(dl, title, tx, r, tmax, sm.body_pt - 0.5, tcol, .Regular)
 	return

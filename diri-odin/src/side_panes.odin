@@ -285,6 +285,7 @@ side_panes_block :: proc(app: ^App_State, self_ai: int, hint := true, allocator 
 	lines := 0
 	for k in 0 ..< n {
 		pi := others[k]
+		if sp.panes[pi] >= 0 && diff_page_parked(app, sp.panes[pi]) do continue // git_pages.odin: not on screen
 		line := strings.builder_make(context.temp_allocator)
 		side_pane_line(app, sp.panes[pi], side_relation(sp, self_pi, pi), &line)
 		if strings.builder_len(line) == 0 do continue
@@ -454,7 +455,7 @@ side_pane_json :: proc(app: ^App_State, sb: ^strings.Builder, ai: int, rel: stri
 	case .Browser:  kind = "browser"
 	case .Phone:    kind = "phone"
 	case .Note:     kind = "note"
-	case .Diff:     kind = g_dv.mode == .Files ? "files" : "changes"
+	case .Diff:     kind = diff_page_of(app, ai).mode == .Files ? "files" : "changes"
 	}
 	strings.write_string(sb, `{"kind":`)
 	json_write_str(sb, kind)
@@ -462,6 +463,11 @@ side_pane_json :: proc(app: ^App_State, sb: ^strings.Builder, ai: int, rel: stri
 	fmt.sbprintf(sb, `,"focused":%v`, focused)
 	switch row_kind(a) {
 	case .Diff:
+		if diff_page_parked(app, ai) { // git_pages.odin: its folder only
+			side_kv(sb, "root", diff_page_of(app, ai).cwd)
+			strings.write_byte(sb, '}')
+			return
+		}
 		if g_dv.mode == .Files {
 			f := side_files_facts()
 			side_kv(sb, "root", f.root)
