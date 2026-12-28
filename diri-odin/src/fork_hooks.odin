@@ -80,11 +80,11 @@ fork_ctx_action :: proc(app: ^App_State, act: Ctx_Action, arg: int) -> bool {
 	case .Move_To_Section:
 		if kind == .Group do psec_move(app, t, arg)
 		else if on_agent && arg == PSEC_PROJECT_OUT do psec_move(app, app.agents[t].group, -1)
-		else if on_agent do psec_move_session(app, t, arg)
+		else if on_agent && !proj_move(app, t, arg) do psec_move_session(app, t, arg) // project_rows.odin
 	case .New_Section:
 		if kind == .Section do psec_new(app)
 		else if kind == .Group do psec_new(app, t)
-		else if on_agent do psec_new(app, app.agents[t].group, t)
+		else if on_agent do psec_new(app, app.agents[t].group, (proj_is_solo(app, t) || proj_page_host(app, t) >= 0) && len(psec_group_key(app, app.agents[t].group)) > 0 ? -1 : t)
 	case .New_Terminal:
 		if kind != .Section do return false
 		psec_new_terminal(app, t)

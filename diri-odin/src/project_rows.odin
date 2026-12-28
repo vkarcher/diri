@@ -1,5 +1,6 @@
 package diri
 
+import "core:hash"
 import "core:strings"
 
 // How a project reads in the sidebar (vkarcher fork): called by its repository's name alone. With one
@@ -9,6 +10,8 @@ import "core:strings"
 
 PROJ_ROW_INSET :: f32(16)
 PROJ_AGENT_W   :: f32(22) // the agent's logo, at the right end of a project's line
+PROJ_ROW_H     :: f32(30)
+PROJ_GAP       :: f32(4) // between two projects, over the space between two rows
 
 // Upstream has a header over every session, and its folded project keeps the open one and what is at work;
 // its tests expect that.
@@ -18,6 +21,10 @@ when ODIN_TEST {
 } else {
 	g_proj_rows := true
 }
+
+// The sidebar's rows are closer together than upstream's.
+proj_row_h :: proc(h: f32) -> f32 {return g_proj_rows ? min(h, PROJ_ROW_H) : h}
+proj_gap :: proc() -> f32 {return g_proj_rows ? PROJ_GAP : SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN}
 
 // "owner/repo" without its owner.
 proj_short_name :: proc(name: string) -> string {
@@ -76,22 +83,111 @@ proj_is_solo :: proc(app: ^App_State, idx: int) -> bool {
 	return true
 }
 
-// sbg_layout: the session on the project's line, then what is set in under it. Returns the y after them.
-proj_solo_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, emitted: ^[MAX_SPLITS]bool, grp, solo: int, x, w, y_in, row_h, row_step, top_y, scroll: f32) -> f32 {
-	c := &app.sbg
-	items := c.items[c.grp_start[grp]:][:c.grp_len[grp]]
-	folded := app.groups[grp].collapsed
+// The session whose line Git page `idx` is under; -1 = the page is a row like another.
+proj_page_host :: proc(app: ^App_State, idx: int) -> int {
+	a := &app.agents[idx]
+	if !g_proj_rows || a.group < 0 || row_kind(a) != .Diff || split_row_of(app, idx) >= 0 do return -1
+	for i in 0 ..< app.agent_count do if app.agents[i].group == a.group && row_kind(&app.agents[i]) != .Diff && !sbg_closed_now(app, i) do return app.sbg.section[i] == .Active && proj_is_solo(app, i) ? i : -1
+	return -1
+}
+
+// Puts the project whose line is `idx`, or whose Git page it is, in folder `si` (-1 = in none), with all it
+// has and will have. False when `idx` stands for itself only.
+proj_move :: proc(app: ^App_State, idx, si: int) -> bool {
+	at := proj_page_host(app, idx)
+	if at < 0 && proj_is_solo(app, idx) do at = idx
+	if at < 0 || len(psec_group_key(app, app.agents[at].group)) == 0 do return false
+	psec_move_session(app, at, -1) // placed by hand, it would not follow its project
+	psec_move(app, app.agents[at].group, si)
+	return true
+}
+
+// The folder project `grp` is listed in, -1 = none, with its line held where it is being dragged.
+proj_folder :: proc(app: ^App_State, grp: int) -> int {
+	d := &app.sb_drag
+	if g_folder_drop.on && d.kind == .Agent && sb_drag_lifted(d) && d.src_idx >= 0 && d.src_idx < app.agent_count && app.agents[d.src_idx].group == grp && proj_is_solo(app, d.src_idx) do return g_folder_drop.si
+	return psec_of_group(app, grp)
+}
+
+// A project's place while its line is dragged: where it was, where it is, and which one it is.
+Proj_Drag :: struct {
+	on:       bool,
+	from, at: int,
+	key:      u64,
+}
+
+when ODIN_TEST {
+	@(thread_local)
+	g_proj_drag: Proj_Drag
+} else {
+	g_proj_drag: Proj_Drag
+}
+
+@(private = "file")
+proj_key :: proc(app: ^App_State, grp: int) -> u64 {return hash.fnv64a(transmute([]u8)psec_group_key(app, grp))}
+
+// sbo_drop: let go in the list, the project stays there.
+proj_drag_keep :: proc(app: ^App_State) {
+	p := g_proj_drag
+	g_proj_drag = {}
+	if p.on && p.from != p.at && daemon_client_connected(&app.client) do daemon_client_reorder_group(&app.client, p.from, p.at)
+}
+
+// sbo_check: the drag went elsewhere, or ended without a drop: back where it was.
+proj_drag_check :: proc(app: ^App_State) {
+	p := g_proj_drag
+	if !p.on || (app.sb_drag.kind == .Agent && sb_drag_lifted(&app.sb_drag)) do return
+	g_proj_drag = {}
+	if p.from == p.at || p.at >= app.group_count || proj_key(app, p.at) != p.key do return // the daemon's list came in meanwhile
+	reorder_project_group_local(app, p.at, p.from)
+	if i := app.sb_drag.src_idx; app.sb_drag.phase != nil && app.sb_drag.kind == .Agent && i >= 0 && i < app.agent_count do app.sb_drag.src_group, app.sb_drag.orig_group = app.agents[i].group, app.agents[i].group
+	sbg_mark_dirty(app, true)
+}
+
+// sbo_drag: outside folders a project's line trades places with the other projects. `mine` when it is one.
+proj_drag :: proc(app: ^App_State, sg: ^Sidebar_Geom) -> (moved, mine: bool) {
+	d := &app.sb_drag
+	src := d.src_idx
+	if d.kind != .Agent || !sb_drag_lifted(d) || app.sbsel.drag_multi || src < 0 || src >= app.agent_count || !split_hold_reorders(app) do return
+	if app.sbg.section[src] != .Active || !proj_is_solo(app, src) || psec_row_folder(app, src) >= 0 do return
+	from := app.agents[src].group
+	mid := d.cur_y + d.block_h * 0.5
+	for dir in ([2]int{-1, 1}) {
+		to := from + dir
+		for to >= 0 && to < sg.group_count && !sg.sbg.folder_vis[to] do to += dir
+		if to < 0 || to >= sg.group_count do continue
+		its := (sg.group_lbl_y[to] + sg.group_end_y[to]) * 0.5
+		if dir < 0 ? mid >= its : mid <= its do continue
+		if !g_proj_drag.on do g_proj_drag = {on = true, from = from, key = proj_key(app, from)}
+		g_proj_drag.at = to
+		reorder_project_group_local(app, from, to)
+		d.src_group, d.orig_group = to, to
+		sbg_mark_dirty(app, true)
+		return true, true
+	}
+	return false, true
+}
+
+// The session of `items` on its project's line, then what is set in under it. Returns the y after them.
+proj_solo_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, emitted: ^[MAX_SPLITS]bool, items: []Sbg_Item, solo: int, folded: bool, x, w, y_in, row_h, row_step, top_y, scroll: f32, boxed := false) -> f32 {
+	grp := app.agents[solo].group
+	pages := 0
+	for it in items do if int(it.idx) != solo && app.agents[it.idx].group == grp do pages += 1
 	y := y_in
 	for it in items do if int(it.idx) == solo {
 		ri := sg.row_count
 		emit(app, sg, emitted, it, true, x, w, &y, row_h, row_step, top_y, scroll)
 		if sg.row_count == ri do break
 		m := &sg.sbg.meta[ri]
-		m.solo, m.git = true, len(items) > 1
+		m.solo, m.git, m.boxed = true, pages > 0, boxed
 		sg.sbg.act_r[ri].x -= PROJ_AGENT_W
 	}
-	y = home_draft_emit_row(app, sg, grp, folded, x + PROJ_ROW_INSET, w - PROJ_ROW_INSET, y, row_h, row_step)
-	if !folded do for it in items do if int(it.idx) != solo do emit(app, sg, emitted, it, true, x + PROJ_ROW_INSET, w - PROJ_ROW_INSET, &y, row_h, row_step, top_y, scroll)
+	if !boxed do y = home_draft_emit_row(app, sg, grp, folded, x + PROJ_ROW_INSET, w - PROJ_ROW_INSET, y, row_h, row_step) // a folder has its own place for it
+	if !folded do for it in items do if int(it.idx) != solo && app.agents[it.idx].group == grp {
+		ri := sg.row_count
+		emit(app, sg, emitted, it, true, x + PROJ_ROW_INSET, w - PROJ_ROW_INSET, &y, row_h, row_step, top_y, scroll)
+		if sg.row_count > ri do sg.sbg.meta[ri].boxed = boxed
+	}
 	return y
 }
 

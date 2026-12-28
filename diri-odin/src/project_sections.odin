@@ -189,8 +189,9 @@ psec_list_find_session :: proc(list: []Proj_Section, id: string) -> int {
 
 // The folder session `idx` is listed in, -1 = none; `own` when its id is placed there by hand.
 psec_of_agent :: proc(app: ^App_State, idx: int) -> (si: int, own: bool) {
+	if host := proj_page_host(app, idx); host >= 0 do return psec_of_agent(app, host) // project_rows.odin: under its project's line
 	if to, held := folder_drop_of(app, idx); held { // folder_drop.odin
-		if to >= 0 do return to, true
+		if to >= 0 || proj_is_solo(app, idx) do return to, to >= 0 // out of the folder its project is in, too
 	} else if id := agent_id(&app.agents[idx]); len(id) > 0 {
 		if si = psec_list_find_session(g_psec[:], id); si >= 0 do return si, true
 	}
@@ -591,7 +592,7 @@ psec_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, keeps: 
 		if prof_of_folder(si) != g_prof.active do continue // profiles.odin
 		at, rn := int(c.psec[si][0]), int(c.psec[si][1])
 		y0 := y
-		y += prev_folder^ ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
+		y += prev_folder^ ? proj_gap() : 6
 		top := y
 		if c.scope != 0 && rn == 0 && !(g_folder_drop.on && g_folder_drop.home == si) && !(psec_of_group(app, c.scope - 1) == si && home_draft_shows_folder(app, c.scope - 1)) {
 			y = y0 // the filter shows another project: no empty header
@@ -607,10 +608,15 @@ psec_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, emit: Psec_Emit, keeps: 
 		drafts := y > top + SBG_SHELF_H + 2
 		others := 0
 		for it in c.items[at:at + rn] {
+			if proj_page_host(app, int(it.idx)) >= 0 do continue // project_rows.odin: listed with its project's line, below
 			_, held := folder_drop_of(app, int(it.idx))
 			if !held do others += 1
 			if folded && c.scope == 0 && !held && !keeps(app, int(it.idx), prev) {
 				g.psec_n[si] += 1
+				continue
+			}
+			if proj_is_solo(app, int(it.idx)) {
+				y = proj_solo_layout(app, sg, emit, emitted, c.items[at:at + rn], int(it.idx), folded || app.groups[app.agents[it.idx].group].collapsed, inner_x, inner_w, y, row_h, row_step, top_y, scroll, boxed = true)
 				continue
 			}
 			rc := sg.row_count
@@ -683,6 +689,7 @@ psec_draw_headers :: proc(dl: ^Draw_List, sg: ^Sidebar_Geom, app: ^App_State, th
 psec_drag_sibling :: proc(app: ^App_State, sg: ^Sidebar_Geom, src, i: int, sib: []i16, sn: ^int) -> bool {
 	box, of := psec_row_folder(app, src), psec_row_folder(app, i)
 	if box < 0 && of < 0 do return false
+	if proj_page_host(app, i) >= 0 do return true // it goes with its project's line
 	if _, drawn := sidebar_find_agent_rect(sg, i); box == of && (drawn || i == src) {
 		sib[sn^] = i16(i)
 		sn^ += 1

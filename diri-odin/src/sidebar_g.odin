@@ -1075,7 +1075,7 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 	for grp in 0 ..< sg.group_count {
 		sg.group_lbl_y[grp] = y
 		sg.group_end_y[grp] = y
-		if psec_of_group(app, grp) >= 0 do continue // project_sections.odin
+		if proj_folder(app, grp) >= 0 do continue // project_rows.odin
 		gl := int(c.grp_len[grp])
 		if gl == 0 && c.scope != grp + 1 && !home_draft_shows_folder(app, grp) {
 			if !prof_project_elsewhere(app, grp) do quiet += 1 // profiles.odin
@@ -1083,12 +1083,12 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 		}
 		// The first project keeps its spacing under New; later ones open with a clear gap, so a header
 		// reads with the rows below it. The gap is outside both projects' [lbl_y, end_y] spans.
-		y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
+		y += prev_folder ? proj_gap() : 6
 		prev_folder = true
 		g.folder_vis[grp] = true
 		sg.group_lbl_y[grp] = y
 		if solo := proj_solo(app, grp); solo >= 0 { // project_rows.odin
-			y = proj_solo_layout(app, sg, emit, &emitted_split, grp, solo, inner_x, inner_w, y, row_h, row_step, top_y, scroll)
+			y = proj_solo_layout(app, sg, emit, &emitted_split, c.items[c.grp_start[grp]:][:c.grp_len[grp]], solo, app.groups[grp].collapsed, inner_x, inner_w, y, row_h, row_step, top_y, scroll)
 			sg.group_end_y[grp] = y
 			continue
 		}
@@ -1150,11 +1150,11 @@ sbg_layout :: proc(app: ^App_State, sg: ^Sidebar_Geom, inner_x, inner_w, y_in, t
 
 	// Projects with nothing open: a grey name each, one click from a new session there.
 	if quiet > 0 && c.scope == 0 {
-		y += prev_folder ? SBG_PROJECT_GAP - SBG_FOLDER_GAP_IN : 6
+		y += prev_folder ? proj_gap() : 6
 		left := c.quiet_all ? quiet : min(quiet, SBG_QUIET_FIRST)
 		g.quiet_more_n = i32(quiet - left)
 		for grp in 0 ..< sg.group_count {
-			if g.folder_vis[grp] || left == 0 || psec_of_group(app, grp) >= 0 || prof_project_elsewhere(app, grp) do continue
+			if g.folder_vis[grp] || left == 0 || proj_folder(app, grp) >= 0 || prof_project_elsewhere(app, grp) do continue
 			left -= 1
 			g.quiet_r[grp] = Rect{inner_x, y, inner_w, SBG_FOLDER_H}
 			y += SBG_FOLDER_H

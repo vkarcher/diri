@@ -3774,7 +3774,7 @@ compute_sidebar_geom_in_box :: proc(app: ^App_State, content_x, top_y, full_w, b
 	sg.list_vp_r = Rect{clip_r.x, top_y, clip_r.w, max(0, sg.footer_r.y - top_y - 4.0 - max(update_note_list_inset(), feature_tips_list_inset()))}
 
 	y := top_y - scroll_shown(&app.sidebar_scroll)
-	row_h := sm.row_h
+	row_h := proj_row_h(sm.row_h) // project_rows.odin
 	row_step := row_h + 2.0
 
 	y = prof_layout_row(&sg, inner_x, inner_w, y, row_h) // profiles.odin

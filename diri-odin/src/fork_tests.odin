@@ -36,6 +36,7 @@ fk_clear :: proc() {
 	g_card_form = {}
 	g_proj_rows = false
 	diff_pages_reset()
+	g_proj_drag = {}
 }
 
 // Runs `body` with a scratch HOME, the fixture sessions, and the profiles Pro and Perso (shown).
@@ -1631,6 +1632,114 @@ test_fork_project_line :: proc(t: ^testing.T) {
 		sc_settle(12)
 		testing.expect(t, sc_geom().group_hdr_r[0].w > 0)
 		sc_shot("line-two-sessions")
+	})
+}
+
+// A project's line is dragged with its Git page: into a folder, within it, out of it, and past another project.
+@(test)
+test_fork_project_line_folders :: proc(t: ^testing.T) {
+	fk_run(t, "fork-project-line-folders", proc(t: ^testing.T) {
+		g_proj_rows = true
+		for id in ([]string{"s-a", "s-b", "s-d", "s-e", "s-f", "s-h"}) do close_session_at(&g_app, find_agent_idx_by_id(&g_app, id), false)
+		row_of :: proc(id: string) -> (r: Rect, m: Sbg_Row_Meta) {
+			sg := sc_geom()
+			idx := find_agent_idx_by_id(&g_app, id)
+			for ri in 0 ..< sg.row_count do if sg.rows[ri].kind == .Agent && sg.rows[ri].agent_idx == idx do return sg.rows[ri].r, sg.sbg.meta[ri]
+			return
+		}
+		drag_to :: proc(id: string, y: f32) {
+			r, _ := row_of(id)
+			fk_drag(r.x + 60, r.y + r.h * 0.5, y - r.y - r.h * 0.5)
+		}
+		// A Git page on each project.
+		for id in ([]string{"s-c", "s-g"}) {
+			select_agent(&g_app, find_agent_idx_by_id(&g_app, id))
+			diff_view_open(&g_app, "/tmp", false)
+			di := diff_agent_idx(&g_app)
+			if si, pi := find_split_for_agent(&g_app, di); si >= 0 do split_remove_pane(&g_app, si, pi)
+		}
+		select_agent(&g_app, find_agent_idx_by_id(&g_app, "s-c"))
+		pc :: DIFF_AGENT_ID
+		pg :: DIFF_AGENT_ID + "-2"
+		psec_new(&g_app)
+		fk_type_name("Projects")
+		sc_settle(12)
+		sc_shot("fold-before")
+		c, cm := row_of("s-c")
+		g, _ := row_of("s-g")
+		testing.expect(t, cm.solo && c.h == PROJ_ROW_H && c.y < g.y)
+
+		// Past the other project and back, by its line.
+		drag_to("s-g", c.y + 4)
+		c, _ = row_of("s-c")
+		g, _ = row_of("s-g")
+		testing.expect(t, g.y < c.y, "the projects trade places")
+		drag_to("s-g", c.y + 40)
+		c, _ = row_of("s-c")
+		g, _ = row_of("s-g")
+		testing.expect(t, c.y < g.y, "and back")
+
+		// Carried out over the workspace, the project is back in its place.
+		order := g_app.agents[find_agent_idx_by_id(&g_app, "s-g")].group
+		sc_frame(Event{kind = .Mouse_Move, x = g.x + 60, y = g.y + 10})
+		sc_frame(Event{kind = .Mouse_Down, x = g.x + 60, y = g.y + 10, key = Key_Code(1)})
+		for k in 1 ..= 8 do sc_frame(Event{kind = .Mouse_Move, x = g.x + 60, y = g.y + 10 + (c.y - g.y - 4) * f32(k) / 8})
+		testing.expect(t, g_app.agents[find_agent_idx_by_id(&g_app, "s-g")].group != order, "it moves while held")
+		for k in 1 ..= 8 do sc_frame(Event{kind = .Mouse_Move, x = g.x + 60 + 60 * f32(k), y = c.y})
+		sc_settle(2)
+		testing.expect_value(t, g_app.agents[find_agent_idx_by_id(&g_app, "s-g")].group, order)
+		for k in 1 ..= 8 do sc_frame(Event{kind = .Mouse_Move, x = g.x + 540, y = c.y - 200 * f32(k)}) // off the window
+		sc_frame(Event{kind = .Mouse_Up, x = g.x + 540, y = c.y - 1600})
+		sc_settle(40)
+
+		// Into the folder, the Git page with it, even one placed by hand elsewhere before.
+		psec_new(&g_app)
+		fk_type_name("Other")
+		psec_move_session(&g_app, find_agent_idx_by_id(&g_app, pc), 1)
+		sc_settle(12)
+		pr, _ := row_of(pc)
+		cr, _ := row_of("s-c")
+		testing.expect_value(t, pr.y, cr.y + PROJ_ROW_H + 2)
+		in_folder :: proc(id: string) -> bool {
+			r, m := row_of(id)
+			b := sc_geom().sbg.psec_bg[0]
+			return m.boxed && r.y >= b.y && r.y + r.h <= b.y + b.h
+		}
+		for id in ([]string{"s-c", "s-g"}) {
+			b := sc_geom().sbg.psec_bg[0]
+			drag_to(id, b.y + b.h - 8)
+		}
+		testing.expect_value(t, len(g_psec[0].paths), 2)
+		testing.expect_value(t, len(g_psec[0].sessions), 0)
+		for id in ([]string{"s-c", "s-g", pc, pg}) do testing.expect(t, in_folder(id), id)
+		c, cm = row_of("s-c")
+		p, _ := row_of(pc)
+		testing.expect(t, cm.solo && cm.git && p.x == c.x + PROJ_ROW_INSET && p.y == c.y + PROJ_ROW_H + 2, "as it was outside")
+		sc_shot("fold-in")
+
+		// Their order in the folder is theirs to choose.
+		g, _ = row_of("s-g")
+		first, last := c.y < g.y ? "s-c" : "s-g", c.y < g.y ? "s-g" : "s-c"
+		top, _ := row_of(first)
+		drag_to(last, top.y + 2)
+		a, _ := row_of(last)
+		z, _ := row_of(first)
+		testing.expect(t, a.y < z.y && in_folder(pc) && in_folder(pg))
+
+		// Its menu takes the project out; so does a drag below the folder.
+		c, _ = row_of("s-c")
+		fk_press(c.x + 60, c.y + c.h * 0.5, right = true)
+		sc_shot("fold-menu")
+		fk_pick(t, .Move_To_Section, PSEC_PROJECT_OUT)
+		sc_settle(12)
+		testing.expect(t, len(g_psec[0].paths) == 1 && !in_folder("s-c") && !in_folder(pc))
+		b := sc_geom().sbg.psec_bg[0]
+		drag_to("s-g", b.y + b.h + 60)
+		testing.expect(t, len(g_psec[0].paths) == 0 && !in_folder("s-g") && !in_folder(pg))
+		for id in ([]string{"s-c", "s-g"}) {
+			v, _ := ui_view_get(&g_app.ui_view, id)
+			testing.expect_value(t, v.ord, 0)
+		}
 	})
 }
 

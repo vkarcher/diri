@@ -43,6 +43,7 @@ Sbo_Unit :: struct {
 // shown changed and the sidebar must be laid out again.
 sbo_drag :: proc(app: ^App_State, sg: ^Sidebar_Geom) -> bool {
 	if folder_drop_follow(app, sg) do return true // folder_drop.odin: into a folder or out of one
+	if moved, mine := proj_drag(app, sg); mine do return moved // project_rows.odin
 	d := &app.sb_drag
 	c := &app.sbg
 	src := d.src_idx
@@ -160,6 +161,7 @@ sbo_block :: proc(app: ^App_State, sg: ^Sidebar_Geom, u: Sbo_Unit) -> (top, bot:
 // Let go in the list: the order shown becomes the order kept.
 sbo_drop :: proc(app: ^App_State) {
 	folder_drop_keep(app) // folder_drop.odin
+	proj_drag_keep(app) // project_rows.odin
 	o := &app.sbg.order
 	if o.n == 0 || psec_drop_order(app) do return // project_sections.odin: a folder keeps its own order
 	for k in 0 ..< o.n {
@@ -176,6 +178,7 @@ sbo_drop :: proc(app: ^App_State) {
 // The drag went elsewhere or ended without a drop: back to the saved order.
 sbo_check :: proc(app: ^App_State) {
 	folder_drop_check(app) // folder_drop.odin
+	proj_drag_check(app) // project_rows.odin
 	if app.sbg.order.n == 0 || (app.sb_drag.kind != .Group && sb_drag_lifted(&app.sb_drag)) do return
 	app.sbg.order.n = 0
 	sbg_mark_dirty(app, true)

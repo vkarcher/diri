@@ -27,7 +27,7 @@ folder_drop_of :: proc(app: ^App_State, idx: int) -> (si: int, held: bool) {
 // A closed session held over the list goes back where it was before it closed (sidebar_drop_settle.odin).
 @(private = "file")
 folder_drop_takes :: proc(app: ^App_State, idx: int) -> bool {
-	return psec_can_hold(app, idx) && !sbg_settled_now(app, idx)
+	return psec_can_hold(app, idx) && !sbg_settled_now(app, idx) && proj_page_host(app, idx) < 0
 }
 
 // sbo_drag: follows the lifted row. True when it went in or out of a folder: the sidebar must be laid out again.
@@ -48,7 +48,7 @@ folder_drop_follow :: proc(app: ^App_State, sg: ^Sidebar_Geom) -> bool {
 			if b.w > 0 && mid >= b.y - pad && mid < b.y + b.h + pad && (over < 0 || (was.on && si == was.si)) do over = si
 		}
 		if over >= 0 && (over != home || app.sbsel.drag_multi) do now = {true, over, home}
-		else if over < 0 && own do now = {true, -1, home}
+		else if over < 0 && (own || (home >= 0 && proj_is_solo(app, src))) do now = {true, -1, home}
 	}
 	if now == was do return false
 	g_folder_drop = now
@@ -67,7 +67,7 @@ folder_drop_keep :: proc(app: ^App_State) {
 		sbsel_id_set(&c.order.ids[c.order.n], agent_id(&app.agents[it.idx]))
 		c.order.n += 1
 	}
-	for i in 0 ..< app.agent_count do if sbo_moving(app, i) && folder_drop_takes(app, i) do psec_move_session(app, i, si)
+	for i in 0 ..< app.agent_count do if sbo_moving(app, i) && folder_drop_takes(app, i) && !proj_move(app, i, si) do psec_move_session(app, i, si) // project_rows.odin
 }
 
 // sbo_check: the drag went elsewhere, or ended without a drop.
